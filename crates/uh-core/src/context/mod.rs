@@ -14,8 +14,8 @@
 mod block;
 
 pub use block::{
-    Block, BlockJournal, CompressionBlock, CompressionBlockState, COMPRESSION_BLOCK,
-    COMPRESSION_BLOCK_STATE,
+    claimed_block_id, max_block_ordinal, next_block_id, Block, BlockJournal, CompressionBlock,
+    CompressionBlockState, DuplicateBlockId, COMPRESSION_BLOCK, COMPRESSION_BLOCK_STATE,
 };
 
 use std::collections::HashSet;

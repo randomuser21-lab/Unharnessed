@@ -34,12 +34,26 @@ impl SessionManager {
         // `seq`, so the next ordinal is one past the highest one on disk —
         // a reload renumbers nothing and a later append cannot collide with
         // a row written by an earlier run.
-        self.next_seq = self
+        //
+        // The highest `seq` alone is not enough after a crash repair dropped
+        // torn rows: the ordinals those rows carried are gone from the file,
+        // yet a ref naming one may survive outside it (a summary quoting
+        // `m00132`, an operator note). The watermark row the attribution
+        // point journals (`custom/seq_watermark`) claims every ordinal up to
+        // a reserved bound, so the derivation never regresses below it.
+        let highest_seq = self
             .file_entries
             .iter()
             .filter_map(uh_types::session::FileEntry::seq)
             .max()
-            .map_or(1, |seq| seq + 1);
+            .unwrap_or(0);
+        let watermark = self
+            .file_entries
+            .iter()
+            .filter_map(crate::session::seq_watermark_through)
+            .max()
+            .unwrap_or(0);
+        self.next_seq = highest_seq.max(watermark) + 1;
         for (index, entry) in self.file_entries.iter().enumerate() {
             if matches!(entry, FileEntry::Header { .. }) {
                 continue;

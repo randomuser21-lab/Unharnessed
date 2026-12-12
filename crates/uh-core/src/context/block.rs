@@ -24,6 +24,8 @@ use uh_types::session::FileEntry;
 
 /// `customType` of a block row.
 pub const COMPRESSION_BLOCK: &str = "compression_block";
+/// The `data` key a block row and a transition both name their block by.
+const BLOCK_ID_KEY: &str = "blockId";
 /// `customType` of a journaled block transition (`expanded` / `retired`).
 pub const COMPRESSION_BLOCK_STATE: &str = "compression_block_state";
 
@@ -97,6 +99,73 @@ impl CompressionBlock {
     }
 }
 
+/// The block id a `compression_block` row claims, **whatever the rest of its
+/// payload looks like**: a row written by a later build, or degraded to
+/// `FileEntry::Unknown` on one field, still owns its id. `None` for every
+/// other row.
+#[must_use]
+pub fn claimed_block_id(entry: &FileEntry) -> Option<&str> {
+    let FileEntry::Custom { payload, .. } = entry else {
+        return None;
+    };
+    if payload.custom_type != COMPRESSION_BLOCK {
+        return None;
+    }
+    payload.data.as_ref()?.get(BLOCK_ID_KEY)?.as_str()
+}
+
+/// The highest block ordinal any row of `entries` claims, parsable or not.
+#[must_use]
+pub fn max_block_ordinal<'a>(entries: impl IntoIterator<Item = &'a FileEntry>) -> u64 {
+    entries
+        .into_iter()
+        .filter_map(claimed_block_id)
+        .filter_map(CompressionBlock::ordinal)
+        .max()
+        .unwrap_or(0)
+}
+
+/// The id the next block gets, allocated from a **whole session file**.
+///
+/// The suffix of a windowed resume is not an acceptable argument: it starts
+/// after the last compaction row, so every older `compression_block` row is
+/// invisible and the ordinal restarts at `b1` (see [`BlockJournal::scan`] and
+/// `SessionManager::next_compression_block_id`, which folds the file in).
+/// Rows whose payload no longer parses still claim their id through
+/// [`claimed_block_id`], so a degraded row cannot have its id handed out a
+/// second time either.
+#[must_use]
+pub fn next_block_id<'a>(entries: impl IntoIterator<Item = &'a FileEntry>) -> String {
+    format!("b{}", max_block_ordinal(entries) + 1)
+}
+
+/// A session file whose block journal cannot be folded: two
+/// `compression_block` rows claim the same id.
+///
+/// Duplicate ids are fatal, never reconciled: every transition and every
+/// `decompress bN` would resolve to one of the two blocks, and which one is
+/// an implementation detail of the fold. The allocator
+/// ([`next_block_id`]) is what keeps this from happening, so a duplicate
+/// means a writer allocated from a partial view — loud is the only safe
+/// answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DuplicateBlockId {
+    pub block_id: String,
+}
+
+impl std::fmt::Display for DuplicateBlockId {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "session journal holds two compression blocks with id {}: ids are \
+             allocated from the whole file and never reused (refusing to fold)",
+            self.block_id
+        )
+    }
+}
+
+impl std::error::Error for DuplicateBlockId {}
+
 impl CompressionBlockState {
     /// A `decompress` transition: this block stops masking.
     #[must_use]
@@ -151,11 +220,6 @@ pub struct Block {
 }
 
 impl Block {
-    #[must_use]
-    pub fn id(&self) -> &str {
-        &self.block.block_id
-    }
-
     /// A block masks its coverage only while it was neither decompressed nor
     /// retired.
     #[must_use]
@@ -163,10 +227,17 @@ impl Block {
         !self.expanded && !self.retired
     }
 
-    /// Whether `entry_id` is inside this block's coverage.
+    /// Whether the block's **own row** sits on the branch being built.
+    ///
+    /// The rebuild serves the fold line in place of the coverage *at the
+    /// block's position*, so a block whose row is off-branch (a rewind past
+    /// it: `branch(m3)` after a block covering `m1..m3`) has no position to
+    /// serve its summary at, and masking the coverage anyway would drop the
+    /// summary silently. A row with no `id` anchors nowhere: an empty
+    /// `entry_id` must never be treated as present.
     #[must_use]
-    pub fn covers(&self, entry_id: &str) -> bool {
-        self.block.coverage.iter().any(|id| id == entry_id)
+    pub fn is_anchored_on(&self, ids: &HashSet<&str>) -> bool {
+        !self.entry_id.is_empty() && ids.contains(self.entry_id.as_str())
     }
 
     /// Whether the whole coverage still sits on the branch being built: a
@@ -189,6 +260,12 @@ impl Block {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BlockJournal {
     blocks: Vec<Block>,
+    /// Block ids named by a `compression_block` row whose payload this build
+    /// cannot parse. The row owns its id even when it cannot be folded into
+    /// a [`Block`]: a transition naming it is *known* (and inert), not
+    /// unknown, so the journal never reports a block it holds a row for as
+    /// missing and never loses that transition to a warn.
+    tombstones: Vec<String>,
 }
 
 impl BlockJournal {
@@ -196,45 +273,88 @@ impl BlockJournal {
     /// blocks in file order, transitions applied to the block they name
     /// (a transition that arrives before its block still applies, because
     /// the fold runs in two passes).
-    #[must_use]
-    pub fn scan(entries: &[FileEntry]) -> Self {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DuplicateBlockId`] when two rows claim the same block id:
+    /// the fold would then have to pick one of them for every transition and
+    /// every `decompress`, and picking wrong unmasks the stale block while
+    /// the new one masks forever.
+    pub fn scan(entries: &[FileEntry]) -> Result<Self, DuplicateBlockId> {
         let mut blocks: Vec<Block> = Vec::new();
+        let mut tombstones: Vec<String> = Vec::new();
         let mut states: Vec<CompressionBlockState> = Vec::new();
         for entry in entries {
             if let Some(block) = CompressionBlock::from_entry(entry) {
+                if blocks
+                    .iter()
+                    .any(|known| known.block.block_id == block.block_id)
+                {
+                    return Err(DuplicateBlockId {
+                        block_id: block.block_id,
+                    });
+                }
                 blocks.push(Block {
                     block,
                     entry_id: entry.id().unwrap_or_default().to_string(),
                     expanded: false,
                     retired: false,
                 });
+            } else if let Some(block_id) = claimed_block_id(entry) {
+                // A `compression_block` row this build cannot parse: keep its
+                // id so a transition naming it is not reported unknown.
+                tombstones.push(block_id.to_string());
             } else if let Some(state) = CompressionBlockState::from_entry(entry) {
                 states.push(state);
             }
         }
-        let mut journal = Self { blocks };
+        let mut journal = Self {
+            blocks,
+            tombstones,
+        };
         for state in &states {
             journal.apply_state(state);
         }
-        journal
+        Ok(journal)
     }
 
-    /// Apply one journaled transition; `false` when no such block is known
-    /// (a transition for a block this file never wrote is ignored, not an
-    /// error: the journal is append-only and may hold rows of a cut branch).
+    /// Apply one journaled transition.
+    ///
+    /// Returns `false` when the file never held a block row with that id (a
+    /// transition written on a cut branch, or a hand-edited file): the
+    /// journal is append-only, so this is logged and ignored rather than an
+    /// error. A transition naming a block whose payload does not parse is
+    /// *known* (the row owns its id) and returns `true` — nothing masks
+    /// there, so there is nothing to apply.
+    ///
+    /// The **last** row of an id wins, both here and in [`Self::get`]: the
+    /// fold must never resolve an id to a stale row, because `decompress`
+    /// would unmask that one and a `retired` row would stop the wrong block.
     pub fn apply_state(&mut self, state: &CompressionBlockState) -> bool {
         let Some(block) = self
             .blocks
             .iter_mut()
+            .rev()
             .find(|block| block.block.block_id == state.block_id)
         else {
+            if self.tombstones.contains(&state.block_id) {
+                return true;
+            }
+            tracing::warn!(
+                event = "compression_block_unknown_state",
+                block_id = %state.block_id,
+                "compression block transition names a block this session never journaled"
+            );
             return false;
         };
-        if state.expanded == Some(true) {
-            block.expanded = true;
+        // Transitions are monotone: `decompress` sets `expanded`, and a
+        // re-compress of the same id sets it back to `false`. Ignoring the
+        // `false` would make the re-compress a no-op that still masks.
+        if let Some(expanded) = state.expanded {
+            block.expanded = expanded;
         }
-        if state.retired == Some(true) {
-            block.retired = true;
+        if let Some(retired) = state.retired {
+            block.retired = retired;
         }
         true
     }
@@ -249,34 +369,32 @@ impl BlockJournal {
         self.blocks.is_empty()
     }
 
+    /// The last block row that carries `block_id` (see [`Self::apply_state`]
+    /// for why the fold never resolves a stale one).
     #[must_use]
     pub fn get(&self, block_id: &str) -> Option<&Block> {
         self.blocks
             .iter()
+            .rev()
             .find(|block| block.block.block_id == block_id)
     }
 
-    /// The id the next block gets: one above every id this session ever
-    /// journaled, retired and expanded blocks included, so an id is never
-    /// reused.
+    /// The block ids a row of this journal owns but this build cannot parse.
     #[must_use]
-    pub fn next_block_id(&self) -> String {
-        let next = self
-            .blocks
-            .iter()
-            .filter_map(|block| CompressionBlock::ordinal(block.id()))
-            .max()
-            .map_or(1, |ordinal| ordinal + 1);
-        format!("b{next}")
+    pub fn tombstones(&self) -> &[String] {
+        &self.tombstones
     }
 
-    /// The blocks that mask rows on the branch holding exactly `ids`:
-    /// active, and covering rows that are all present on that branch.
+    /// The blocks that mask rows on the branch holding exactly `ids`: active,
+    /// anchored on that branch (their own row is on it), and covering rows
+    /// that are all present on that branch.
     #[must_use]
     pub fn active_on(&self, ids: &HashSet<&str>) -> Vec<&Block> {
         self.blocks
             .iter()
-            .filter(|block| block.is_active() && block.coverage_is_on(ids))
+            .filter(|block| {
+                block.is_active() && block.is_anchored_on(ids) && block.coverage_is_on(ids)
+            })
             .collect()
     }
 }
@@ -333,6 +451,10 @@ mod tests {
         }
     }
 
+    fn fold(entries: &[FileEntry]) -> BlockJournal {
+        BlockJournal::scan(entries).expect("the fixture journals no duplicate id")
+    }
+
     // Failure list this battery pins:
     // (a) a transition written AFTER the block row is lost (the block keeps
     //     masking what `decompress` unmasked);
@@ -340,14 +462,24 @@ mod tests {
     // (c) a block whose coverage is only partly on the branch still masks;
     // (d) a `compression_block` row with an invalid payload yields a block
     //     with invented fields;
-    // (e) the next id is reused after the block that held it was expanded.
+    // (e) the next id is reused after the block that held it was expanded;
+    // (f) a transition naming a block whose payload does not parse is
+    //     reported unknown (S4);
+    // (g) `expanded: false` is ignored, so a re-compressed block never
+    //     re-masks (S4);
+    // (h) two rows claim one block id and the fold silently picks the first
+    //     (B2);
+    // (i) allocation from a retained suffix hands `b1` out again (B2);
+    // (j) a block whose own row is off the branch still masks, though the
+    //     fold line has no position there (B3);
+    // (k) a block row without an `id` anchors on the empty string (B3/N2).
     #[test]
     fn a_transition_after_the_block_row_is_applied() {
         let entries = vec![
             block_row("b1", &["m1", "m2"]),
             state_row(&CompressionBlockState::expanded("b1")),
         ];
-        let journal = BlockJournal::scan(&entries);
+        let journal = fold(&entries);
         assert!(journal.get("b1").expect("block b1").expanded);
         assert!(!journal.get("b1").expect("block b1").is_active());
     }
@@ -355,24 +487,25 @@ mod tests {
     #[test]
     fn a_transition_for_an_unknown_block_is_ignored() {
         let entries = vec![state_row(&CompressionBlockState::retired("b9"))];
-        let journal = BlockJournal::scan(&entries);
+        let mut journal = fold(&entries);
         assert!(journal.is_empty());
-        let mut journal = journal;
         assert!(!journal.apply_state(&CompressionBlockState::retired("b9")));
     }
 
     #[test]
     fn a_partly_covered_block_is_inactive_on_that_branch() {
-        let journal = BlockJournal::scan(&[block_row("b1", &["m1", "m2"])]);
+        let journal = fold(&[block_row("b1", &["m1", "m2"])]);
         let block = journal.get("b1").expect("block b1");
-        let full: HashSet<&str> = ["m0", "m1", "m2"].into_iter().collect();
-        let partial: HashSet<&str> = ["m1", "m3"].into_iter().collect();
+        // The block's own row is on the branch: that is where its fold line
+        // is served (B3).
+        let full: HashSet<&str> = ["row-b1", "m0", "m1", "m2"].into_iter().collect();
+        let partial: HashSet<&str> = ["row-b1", "m1", "m3"].into_iter().collect();
         assert!(block.coverage_is_on(&full));
         assert!(!block.coverage_is_on(&partial));
         assert_eq!(journal.active_on(&full).len(), 1);
         assert_eq!(journal.active_on(&partial).len(), 0);
         // A block covering nothing covers nothing.
-        let empty = BlockJournal::scan(&[block_row("b1", &[])]);
+        let empty = fold(&[block_row("b1", &[])]);
         assert_eq!(empty.active_on(&full).len(), 0);
     }
 
@@ -393,18 +526,110 @@ mod tests {
             },
         };
         assert!(CompressionBlock::from_entry(&entry).is_none());
-        assert!(BlockJournal::scan(&[entry]).is_empty());
+        assert!(fold(&[entry]).is_empty());
     }
 
     #[test]
     fn the_next_id_is_above_every_journaled_id() {
-        let journal = BlockJournal::scan(&[
+        let entries = [
             block_row("b1", &["m1"]),
             block_row("b2", &["m2"]),
             state_row(&CompressionBlockState::expanded("b2")),
             state_row(&CompressionBlockState::retired("b1")),
-        ]);
-        assert_eq!(journal.next_block_id(), "b3");
-        assert_eq!(BlockJournal::default().next_block_id(), "b1");
+        ];
+        assert_eq!(next_block_id(entries.iter()), "b3");
+        assert_eq!(next_block_id(std::iter::empty()), "b1");
+    }
+
+    /// (f)/(g): a block row this build cannot parse still owns its id, and a
+    /// `false` transition re-masks.
+    #[test]
+    fn transitions_of_a_degraded_block_are_kept_and_false_re_masks() {
+        let degraded = FileEntry::Custom {
+            payload: uh_types::session::CustomEntry {
+                custom_type: COMPRESSION_BLOCK.to_string(),
+                data: Some(json!({"blockId": "b7"})),
+                rest: serde_json::Map::default(),
+            },
+            base: uh_types::session::EntryBase {
+                id: Some("row-b7".to_string()),
+                parent_id: None,
+                timestamp: None,
+                seq: Some(1),
+                rest: serde_json::Map::default(),
+            },
+        };
+        let entries = vec![
+            block_row("b1", &["m1"]),
+            degraded,
+            state_row(&CompressionBlockState::expanded("b7")),
+            state_row(&CompressionBlockState::expanded("b1")),
+            state_row(&CompressionBlockState {
+                block_id: "b1".to_string(),
+                expanded: Some(false),
+                retired: None,
+            }),
+        ];
+        let journal = fold(&entries);
+        assert_eq!(journal.tombstones(), ["b7".to_string()]);
+        assert!(
+            journal.get("b1").expect("block b1").is_active(),
+            "a re-compressed block masks again"
+        );
+        // A degraded row is not a block: nothing masks there.
+        assert!(journal.get("b7").is_none());
+    }
+
+    /// (h): two rows claiming one id are refused, never reconciled.
+    #[test]
+    fn a_duplicated_block_id_refuses_the_fold() {
+        let entries = vec![block_row("b1", &["m1"]), block_row("b1", &["m2"])];
+        let error = BlockJournal::scan(&entries).expect_err("a duplicate id is fatal");
+        assert_eq!(error.block_id, "b1");
+        assert!(error.to_string().contains("b1"));
+    }
+
+    /// (i): the allocator must see the whole file. A windowed resume keeps
+    /// the rows from its last compaction row on, so a block journaled before
+    /// that boundary is off-memory while the file still holds it.
+    #[test]
+    fn the_next_id_sees_the_rows_before_the_retained_suffix() {
+        let whole = [
+            block_row("b1", &["m1"]),
+            state_row(&CompressionBlockState::expanded("b1")),
+            block_row("b4", &["m2"]),
+        ];
+        let retained_suffix: &[FileEntry] = &[];
+        assert_eq!(
+            next_block_id(whole.iter()),
+            "b5",
+            "the whole file, retired and degraded rows included"
+        );
+        assert_eq!(
+            next_block_id(retained_suffix.iter()),
+            "b1",
+            "the suffix alone re-issues b1: that is the collision the \
+             manager's whole-file allocation avoids"
+        );
+    }
+
+    /// (j)/(k): a block off-branch (a rewind past it) has no position to
+    /// serve its summary at, and an id-less row anchors nowhere.
+    #[test]
+    fn a_block_whose_own_row_is_off_the_branch_does_not_mask() {
+        let journal = fold(&[block_row("b1", &["m1", "m2"])]);
+        // The coverage is intact, the block row itself was rewound past.
+        let after_rewind: HashSet<&str> = ["m1", "m2", "m4"].into_iter().collect();
+        assert!(
+            journal
+                .get("b1")
+                .expect("block b1")
+                .coverage_is_on(&after_rewind)
+        );
+        assert_eq!(journal.active_on(&after_rewind).len(), 0);
+        let mut anchorless = fold(&[block_row("b1", &["m1"])]);
+        anchorless.blocks[0].entry_id = String::new();
+        let with_empty_id: HashSet<&str> = ["", "m1"].into_iter().collect();
+        assert_eq!(anchorless.active_on(&with_empty_id).len(), 0);
     }
 }

@@ -150,6 +150,7 @@ impl SessionManager {
             leaf_id: None,
             unpersisted_leaf_id: None,
             next_seq: 1,
+            reserving_seq: false,
             persist_listeners: Vec::new(),
             context_cache: std::sync::OnceLock::new(),
             branch_cache: std::sync::OnceLock::new(),
@@ -176,6 +177,15 @@ impl SessionManager {
     }
 
     /// Open an existing session file (repair + migrate), or a fresh one.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the file exists but cannot be admitted (unreadable, or
+    /// written before the entry-ref format): returning an empty manager with
+    /// `session_file: None` would make every later append succeed in memory
+    /// and never reach the disk, which is the one ambiguity this layer must
+    /// not have. A resume that wants the refusal as an error goes through
+    /// [`Self::open_windowed`], which validates before calling this.
     #[must_use]
     pub fn open(cwd: &Path, session_dir: &Path, session_file: &Path) -> Self {
         Self::new_with(
@@ -299,16 +309,14 @@ impl SessionManager {
                 // (torn/zero row, generation mismatch, unterminated tail), so
                 // repairing here only duplicated the tail scan + parse on a
                 // clean resume. The fallback open repairs anyway.
-                let manager = Self::open(&cwd, &session_dir, &path);
-                // The full open reports a read failure by leaving the session
-                // file unset (`set_session_file` restores the previous one)
-                // and starting fresh. Re-read the refusal so a refused file
-                // fails the resume loudly instead of presenting an empty
-                // session the operator would then append to.
-                if manager.session_file.is_none() && path.exists() {
-                    load_entries_from_file(&path, false)?;
-                }
-                return Ok(manager);
+                // Read the file before building anything on top of it: the
+                // full open refuses a pre-ref or unreadable session by
+                // panicking (see [`Self::open`]), and a resume must surface
+                // that as an error instead of an empty session the operator
+                // would then append to. A file the loader admits (or an empty
+                // or missing one) opens normally here.
+                load_entries_from_file(&path, false)?;
+                return Ok(Self::open(&cwd, &session_dir, &path));
             };
             let mut manager = Self::persisted(&cwd, &session_dir);
             manager.session_id = match window.entries().first() {
@@ -367,12 +375,16 @@ impl SessionManager {
     ///
     /// The `unwrap` on the session file path is guarded by the existence
     /// check right above it, so it cannot fail.
+    ///
+    /// Panics when the existing file cannot be admitted (see [`Self::open`]):
+    /// the load failure used to be logged, the path unset and an in-memory
+    /// session returned, so the caller could not tell a resumed session from
+    /// a session that will never be written.
     pub fn set_session_file(
         &mut self,
         session_file: PathBuf,
         preloaded_entries: Option<Vec<FileEntry>>,
     ) {
-        let previous_file = self.session_file.clone();
         self.window = None;
         self.session_file = Some(session_file);
         if self.session_file.as_ref().is_some_and(|path| path.exists()) {
@@ -381,17 +393,14 @@ impl SessionManager {
                 Some(entries) => entries,
                 None => match load_entries_from_file(&path, self.persist) {
                     Ok(entries) => entries,
-                    Err(error) => {
-                        // Unreadable is not empty: truncating here would
-                        // destroy the transcription over a transient EIO.
-                        tracing::warn!(
-                            event = "session_load_failed",
-                            path = %path.display(),
-                            "session load failed: {error}"
-                        );
-                        self.session_file = previous_file;
-                        return;
-                    }
+                    // Unreadable is not empty: truncating here would destroy
+                    // the transcription over a transient EIO, and starting a
+                    // silent in-memory session would fake a successful resume.
+                    // The refusal is therefore unstoppable on this path too.
+                    Err(error) => panic!(
+                        "refusing to open session {}: {error}",
+                        path.display()
+                    ),
                 },
             };
             self.refresh_has_assistant_entry(&entries);

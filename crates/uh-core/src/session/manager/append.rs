@@ -3,9 +3,19 @@
 //! attributions, session info/state - and the leaf/label mutators.
 
 use super::{
-    format_iso_now, generate_id, AgentMessage, ChildUsageOrigin, EntryBase, FileEntry,
-    SessionManager,
+    format_iso_now, generate_id, load_entries_from_file, AgentMessage, ChildUsageOrigin, EntryBase,
+    FileEntry, SessionManager, SEQ_WATERMARK,
 };
+
+/// How many entry ordinals one [`SEQ_WATERMARK`] row reserves.
+///
+/// The reservation is what makes an ordinal unreusable across a crash repair:
+/// it claims every ordinal of its chunk *before* any of them is handed out,
+/// and it costs one row per chunk instead of one row per entry. The trade is
+/// that a resumed session skips the unused tail of the last chunk, which is a
+/// gap in the refs — allowed (a gap is never a collision), while a reuse
+/// would silently rename a row a summary quotes.
+const SEQ_RESERVATION: u64 = 64;
 
 impl SessionManager {
     pub(crate) fn append_entry(&mut self, entry: FileEntry) -> std::io::Result<()> {
@@ -54,6 +64,7 @@ impl SessionManager {
     /// and never reused (a row whose write failed still consumed its `seq`,
     /// which leaves a gap, never a collision).
     pub(crate) fn next_base(&mut self) -> EntryBase {
+        self.reserve_seq_ordinals();
         let seq = self.next_seq;
         self.next_seq += 1;
         EntryBase {
@@ -66,6 +77,37 @@ impl SessionManager {
             timestamp: Some(format_iso_now()),
             seq: Some(seq),
             rest: uh_types::JsonMap::new(),
+        }
+    }
+
+    /// Journal the ordinal reservation for the chunk `next_seq` falls in.
+    ///
+    /// Called from `next_base`, the single attribution point, so no ordinal is
+    /// ever handed out without a durable claim covering it. Failure list:
+    /// (a) repair drops the rows above the highest surviving `seq`, so
+    ///     `next_seq` regresses and a resumed session re-issues an ordinal a
+    ///     summary already quotes; (b) the reservation row itself consumes an
+    ///     ordinal of the chunk it claims and must not recurse; (c) a failed
+    ///     write must leave `next_seq` usable (the reservation is retried on
+    ///     the next chunk) rather than lose the append.
+    fn reserve_seq_ordinals(&mut self) {
+        // An in-memory session has no file to repair and never outlives the
+        // process, so it needs no reservation (and must not grow rows for one).
+        if !self.persist || self.reserving_seq || !self.next_seq.is_multiple_of(SEQ_RESERVATION) {
+            return;
+        }
+        self.reserving_seq = true;
+        let through = self.next_seq + SEQ_RESERVATION - 1;
+        let data = serde_json::json!({ "through": through });
+        let result = self.append_custom_entry(SEQ_WATERMARK, Some(data));
+        self.reserving_seq = false;
+        if let Err(error) = result {
+            tracing::warn!(
+                event = "session_seq_watermark_failed",
+                session_id = %self.session_id,
+                through,
+                "could not journal the entry-ordinal watermark: {error}"
+            );
         }
     }
 
@@ -244,6 +286,37 @@ impl SessionManager {
             std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string())
         })?;
         self.append_custom_entry(crate::context::COMPRESSION_BLOCK, Some(data))
+    }
+
+    /// The id the next compression block gets, allocated from the **whole
+    /// session file**, never from the retained suffix.
+    ///
+    /// A windowed resume keeps only the rows from the last compaction row on,
+    /// so `file_entries` is blind to every older `compression_block` row:
+    /// allocating from it alone hands out `b1` a second time. From then on a
+    /// `decompress b1` unmasks the stale block while the new one masks
+    /// forever, and a `retired b1` disables the old one instead of the new.
+    /// The rows on disk are therefore folded in, so the answer covers every
+    /// id the file ever journaled (retired, expanded and unparsable rows
+    /// included).
+    #[must_use]
+    pub fn next_compression_block_id(&self) -> String {
+        let mut highest = crate::context::max_block_ordinal(self.file_entries.iter());
+        if let Some(path) = self.session_file.as_deref() {
+            // `repair: false`: allocating an id must not rewrite the file.
+            match load_entries_from_file(path, false) {
+                Ok(entries) => {
+                    highest = highest.max(crate::context::max_block_ordinal(entries.iter()));
+                }
+                Err(error) => tracing::warn!(
+                    event = "session_block_id_scan_failed",
+                    path = %path.display(),
+                    "cannot read the whole session file while allocating a block id: \
+                     {error}"
+                ),
+            }
+        }
+        format!("b{}", highest + 1)
     }
 
     /// Journal a block transition (`expanded` / `retired`): a block is never
