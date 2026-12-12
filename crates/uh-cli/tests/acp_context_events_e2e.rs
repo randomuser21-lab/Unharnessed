@@ -377,10 +377,20 @@ fn a_compress_outside_the_window_is_refused_and_writes_nothing() {
 #[allow(clippy::too_many_lines)]
 fn a_fold_inside_the_window_passes_and_refreshes_the_credit() {
     // Two ten-thousand-token prompts and one small one, each answered: the
-    // estimate lands at ~82 % of a 41 000-token window on the third turn (the
-    // eager band, under the combined ceiling), and the opening rows sit well
-    // outside the plan's protected tail (3 messages + 5 000 tokens).
-    let window = 41_000;
+    // estimate lands at ~77 % of a 44 000-token window on the third turn (the
+    // eager band, under the effective threshold), and the opening rows sit
+    // well outside the plan's protected tail (3 messages + 5 000 tokens).
+    //
+    // F1 raised this window from 41 000 (a declared fixture change): under
+    // the old CRITICAL-band-only gate the base arm never fired here, but F1
+    // gates it on the EFFECTIVE threshold at any band, and on the old window
+    // the threshold (32 808 = 41 000 - output reserve - headroom) sat BELOW
+    // the fixture's own context (measured: est 33 869) — the arm compacted at
+    // the fold turn's admission and the summarizer consumed the scripted
+    // compress call. At 44 000 the threshold (35 808) sits above the context
+    // and the eager floor (33 000) below it: the nudge fires, the arm does
+    // not, and both have real margin.
+    let window = 44_000;
     let summary_one = "## Summary\nThe opening: the user asked for the first two tasks and \
                        the assistant acknowledged both. Nothing else matters here.";
     let summary_two = "## Summary\nThe assistant's acknowledgement of the second task; the \

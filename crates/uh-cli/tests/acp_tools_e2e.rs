@@ -222,14 +222,25 @@ fn decompress_restores_the_context_byte_for_byte_and_survives_a_restart() {
     let control = tempfile::TempDir::new().unwrap();
     write_agent_driven_settings(control.path());
 
-    // Three 3 000-token exchanges: the protected tail (last 3 messages / 5 000
+    // Three ~4 100-token exchanges: the protected tail (last 3 messages / 5 000
     // tokens) keeps the newest rows visible, so the opening ones fold.
-    let first = blob("FIRST PROMPT", "folded-row-1", 10_000);
-    let first_answer = blob("FIRST ANSWER", "folded-row-2", 10_000);
-    let second = blob("SECOND PROMPT", "folded-row-3", 10_000);
-    let second_answer = blob("SECOND ANSWER", "visible-answer", 10_000);
-    let third = blob("THIRD PROMPT", "visible-prompt", 10_000);
-    let third_answer = blob("THIRD ANSWER", "later-answer", 10_000);
+    //
+    // F1 resized this fixture (declared): the blobs went 10 000 -> 16 450
+    // chars and the window 26 500 -> 44 000, because the effective threshold
+    // (window - output reserve - headroom) must sit ABOVE the context at the
+    // fold turn while the context itself sits IN the eager band (the only band
+    // whose nudge opens the fold window without a growth gate). On the old
+    // numbers the context (measured: est 20 847) was ABOVE the threshold
+    // (18 308), so F1's arm compacted at the fold turn's admission and the
+    // summarizer consumed the scripted compress call. On the new ones the
+    // threshold (35 808) sits above the context (~34 300) and the eager floor
+    // (33 000) below it.
+    let first = blob("FIRST PROMPT", "folded-row-1", 16_450);
+    let first_answer = blob("FIRST ANSWER", "folded-row-2", 16_450);
+    let second = blob("SECOND PROMPT", "folded-row-3", 16_450);
+    let second_answer = blob("SECOND ANSWER", "visible-answer", 16_450);
+    let third = blob("THIRD PROMPT", "visible-prompt", 16_450);
+    let third_answer = blob("THIRD ANSWER", "later-answer", 16_450);
     let bodies = [
         ("folded-row-1", &first),
         ("folded-row-2", &first_answer),
@@ -238,6 +249,9 @@ fn decompress_restores_the_context_byte_for_byte_and_survives_a_restart() {
         ("visible-prompt", &third),
         ("later-answer", &third_answer),
     ];
+    // No `contextWindow` here ON PURPOSE: the base run must stay windowless
+    // (band decisions all see `None`), so no nudge and no forced turn fire
+    // inside it — the fold run below pins the window and opens the fold there.
     let script = serde_json::json!({
         "responses": [
             { "text": first_answer },
@@ -261,7 +275,7 @@ fn decompress_restores_the_context_byte_for_byte_and_survives_a_restart() {
         FIRST ANSWER, and the second prompt was acknowledged; the FRENCH-OMELETTE is mentioned \
         nowhere else.";
     let script = serde_json::json!({
-        "contextWindow": 26_500,
+        "contextWindow": 44_000,
         "maxTokens": 512,
         "responses": [
             call("compress", &serde_json::json!({ "content": format!("{range} the opening\n{summary}") })),
@@ -501,12 +515,17 @@ fn search_context_finds_a_motif_that_only_exists_in_a_folded_entry() {
     let home = tempfile::TempDir::new().unwrap();
     write_agent_driven_settings(home.path());
 
-    let first = blob("FIRST PROMPT", "needle-in-the-original", 10_000);
-    let answer = blob("FIRST ANSWER", "folded-row-2", 10_000);
-    let second = blob("SECOND PROMPT", "folded-row-3", 10_000);
-    let second_answer = blob("SECOND ANSWER", "visible-answer", 10_000);
-    let third = blob("THIRD PROMPT", "visible-prompt", 10_000);
-    let third_answer = blob("THIRD ANSWER", "later-answer", 10_000);
+    // F1 resized this fixture exactly like `decompress_restores` above
+    // (declared): blobs 10 000 -> 16 450 chars, window 26 500 -> 44 000 — the
+    // effective threshold (35 808) must sit above the context (~31 000) at the
+    // fold turn, or F1's arm compacts at its admission and the summarizer
+    // consumes the scripted compress call.
+    let first = blob("FIRST PROMPT", "needle-in-the-original", 16_450);
+    let answer = blob("FIRST ANSWER", "folded-row-2", 16_450);
+    let second = blob("SECOND PROMPT", "folded-row-3", 16_450);
+    let second_answer = blob("SECOND ANSWER", "visible-answer", 16_450);
+    let third = blob("THIRD PROMPT", "visible-prompt", 16_450);
+    let third_answer = blob("THIRD ANSWER", "later-answer", 16_450);
     let script = serde_json::json!({
         "responses": [
             { "text": answer },
@@ -523,7 +542,7 @@ fn search_context_finds_a_motif_that_only_exists_in_a_folded_entry() {
     let (range, _covered) = foldable_range(home.path(), "how is the context?");
     // The fold, whose summary mentions a motif the ORIGINALS do not carry.
     let script = serde_json::json!({
-        "contextWindow": 26_500,
+        "contextWindow": 44_000,
         "maxTokens": 512,
         "responses": [
             call("compress", &serde_json::json!({ "content": format!(
@@ -603,11 +622,19 @@ fn an_in_run_fold_never_tags_a_row_with_another_rows_ref() {
     write_agent_driven_settings(home.path());
 
     // Five exchanges, one distinctive filler per row.
+    //
+    // F1 resized this fixture (declared): the blobs went 8 000 -> 10 500 chars
+    // and the fold run's window 33 000 -> 44 000. On the old numbers the
+    // fold turn's admission sat ABOVE the effective threshold (measured:
+    // est 26 071 vs 24 808), so F1's arm compacted there and the summarizer
+    // consumed the scripted compress call; on the new ones the threshold
+    // (35 808) sits above the context (~34 200). The base run stays
+    // windowless on purpose (see `decompress_restores`).
     let prompts: Vec<String> = (1..=5)
-        .map(|index| blob(&format!("PROMPT{index} WORD{index}"), &format!("user-row-{index}"), 8_000))
+        .map(|index| blob(&format!("PROMPT{index} WORD{index}"), &format!("user-row-{index}"), 10_500))
         .collect();
     let answers: Vec<String> = (1..=5)
-        .map(|index| blob(&format!("ANSWER{index} WORD{index}"), &format!("answer-row-{index}"), 8_000))
+        .map(|index| blob(&format!("ANSWER{index} WORD{index}"), &format!("answer-row-{index}"), 10_500))
         .collect();
     let script = serde_json::json!({
         "responses": answers.iter().map(|answer| serde_json::json!({ "text": answer })).collect::<Vec<_>>()
@@ -627,7 +654,7 @@ fn an_in_run_fold_never_tags_a_row_with_another_rows_ref() {
     let summary = "## Summary\nThe conversation opened with PROMPT1 through PROMPT5 and their \
         answers; no other motif matters here.";
     let script = serde_json::json!({
-        "contextWindow": 33_000,
+        "contextWindow": 44_000,
         "maxTokens": 512,
         "responses": [
             call("compress", &serde_json::json!({ "content": format!("{range} the opening\n{summary}") })),
