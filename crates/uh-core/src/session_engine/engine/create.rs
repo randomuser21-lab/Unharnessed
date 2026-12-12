@@ -90,8 +90,14 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
 
     let settings = crate::settings::SettingsManager::create(&cwd, &config.agent_dir);
     let service_tier_preference = settings.get_default_service_tier();
-    // Captured before `settings` moves into the resource loader.
+    // Captured before `settings` moves into the resource loader. The preset
+    // (`compaction.preset`) is consumed HERE, once: it supplies the two folding
+    // budgets as defaults, and an explicitly set knob always wins over it, so
+    // every consumer below (the agent-driven runtime, the engine's resolved
+    // settings, the `acp_status` readout) reads the same numbers.
     let compaction_settings = settings.settings().compaction.clone().unwrap_or_default();
+    let resolved_compaction =
+        crate::session_engine::compaction::resolve_settings(&compaction_settings);
     // Isolated ipython cells and detached jobs share one permit budget; the
     // setting is fixed for the session, like the other resource bounds.
     let max_parallel_cells = crate::session_engine::ipython_jobs::resolve_max_parallel_cells(
@@ -353,9 +359,7 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
         // as the live trigger (`_meta.unharnessed.usage.compactAt`): the
         // configured reserve and the request's output budget, never the
         // default reserve and a zero output budget.
-        let acp_reserve_tokens = compaction_settings
-            .reserve_tokens
-            .unwrap_or(crate::session_engine::compaction::DEFAULT_RESERVE_TOKENS);
+        let acp_reserve_tokens = resolved_compaction.reserve_tokens;
         let acp_output_tokens = config.model_info.as_ref().map_or(0, |full| {
             crate::session_engine::compaction::output_reserve(
                 full,
@@ -368,9 +372,7 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
             crate::session_engine::compact_session::acp::AcpRuntime::new(
                 wiring.session.clone(),
                 model.context_window,
-                compaction_settings
-                    .keep_recent_tokens
-                    .unwrap_or(crate::session_engine::compaction::DEFAULT_KEEP_RECENT_TOKENS),
+                resolved_compaction.keep_recent_tokens,
             )
             .with_threshold(acp_reserve_tokens, acp_output_tokens),
         ))
@@ -644,15 +646,7 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
     session.install_stop_after_turn(config.queued_steering_probe.take());
     // Every compaction path reads the session's resolved compaction
     // settings (TS `getCompactionSettings`).
-    session.set_compaction_settings(crate::session_engine::compaction::CompactionSettings {
-        enabled: compaction_settings.enabled.unwrap_or(true),
-        reserve_tokens: compaction_settings
-            .reserve_tokens
-            .unwrap_or(crate::session_engine::compaction::DEFAULT_RESERVE_TOKENS),
-        keep_recent_tokens: compaction_settings
-            .keep_recent_tokens
-            .unwrap_or(crate::session_engine::compaction::DEFAULT_KEEP_RECENT_TOKENS),
-    });
+    session.set_compaction_settings(resolved_compaction);
     session.set_cost_cap(cost_cap);
     // TS #2411: the session's summarizer passes (compaction summaries;
     // branch summaries route through the same context at the daemon seam)

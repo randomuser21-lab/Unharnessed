@@ -79,6 +79,7 @@ fn faux_registration() -> uh_ai::faux::FauxProviderRegistration {
 // keep the children's `super::super::` path literals resolving
 // unchanged.
 mod auxiliary_model;
+mod block_cut;
 mod cut_math;
 mod execute_compaction;
 mod prepare_compaction;
