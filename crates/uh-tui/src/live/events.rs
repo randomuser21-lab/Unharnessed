@@ -88,7 +88,11 @@ impl Session {
             line
         };
         let ui = &mut self.desk.ui;
-        if let Some(history) = &mut ui.history {
+        if let Some((_, draft)) = (ui.sheet.as_mut()).and_then(|sheet| sheet.typing.as_mut()) {
+            // A count takes its digits: what else was pasted is left out.
+            let digits: String = line.chars().filter(char::is_ascii_digit).collect();
+            draft.insert(&digits);
+        } else if let Some(history) = &mut ui.history {
             history.query.insert(&line);
             history.searched();
         } else if let Some(Pick::Models(models) | Pick::Setting { models, .. }) = &mut ui.pick {

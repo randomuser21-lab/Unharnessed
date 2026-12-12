@@ -437,6 +437,19 @@ mod tests {
         assert_eq!(row_marks(&rows[1]), (false, false));
     }
 
+    /// What the screen drew, all of it, its padding and its wraps taken out:
+    /// a message that wrapped is found whole, and in the order it was drawn.
+    fn flat(canvas: &Canvas) -> String {
+        (canvas.text(0, 0, 100, 30).split_whitespace()).collect::<Vec<_>>().join(" ")
+    }
+
+    /// The screen's rows, each as its line read, its padding taken out.
+    fn rows(canvas: &Canvas) -> Vec<String> {
+        (canvas.text(0, 0, 100, 30).lines())
+            .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+            .collect()
+    }
+
     /// Whether the row's line carries the `default` and `restart` marks.
     fn row_marks(row: &Row) -> (bool, bool) {
         let drawn = page_row(row, &Ui::default(), false, 40);
@@ -447,6 +460,67 @@ mod tests {
             text.contains("default"),
             text.contains("restart"),
         )
+    }
+
+    // What must not happen with a file the agent could not read: the screen
+    // showing defaults as if nothing was ever set. The load error is drawn
+    // before any row, in the agent's words.
+    #[test]
+    fn a_broken_file_is_said_before_the_rows() {
+        let mut view = view(
+            &json!({ "compaction.enabled": null }),
+            &json!({ "compaction.enabled": true }),
+        );
+        view.errors = vec![super::super::LoadError {
+            scope: "global".to_string(),
+            message: "key must be a string at line 1 column 3".to_string(),
+        }];
+        let mut chat = Chat::default();
+        chat.settings.view = Some(view);
+        let mut canvas = Canvas::new(100, 30);
+        draw(&mut canvas, &chat, &Ui::default(), &Sheet::default());
+        let shown = flat(&canvas);
+        let error = (shown.find("could not be read whole"))
+            .unwrap_or_else(|| panic!("no load error on the screen:\n{shown}"));
+        let row = (shown.find("compaction.enabled"))
+            .unwrap_or_else(|| panic!("no row on the screen:\n{shown}"));
+        assert!(error < row, "the error comes before the rows:\n{shown}");
+        assert!(
+            shown.contains("key must be a string at line 1 column 3"),
+            "the agent's own words:\n{shown}"
+        );
+    }
+
+    // A refusal of a write must be shown under the row it belongs to, and
+    // the row must still show the value it had: the agent refused, so
+    // nothing changed.
+    #[test]
+    fn a_refusal_is_shown_under_its_row_and_the_value_stays() {
+        let view = view(
+            &json!({ "compaction.preset": "aggressive", "images.blockImages": false }),
+            &json!({ "compaction.preset": "balanced" }),
+        );
+        let mut chat = Chat::default();
+        chat.settings.view = Some(view);
+        chat.settings.refused.insert(
+            "compaction.preset".to_string(),
+            "compaction.preset takes one of: balanced, aggressive, conservative".to_string(),
+        );
+        let mut canvas = Canvas::new(100, 30);
+        draw(&mut canvas, &chat, &Ui::default(), &Sheet::default());
+        let shown = flat(&canvas);
+        let row = (shown.find("compaction.preset"))
+            .unwrap_or_else(|| panic!("no row on the screen:\n{shown}"));
+        let refused = (shown.find("takes one of: balanced, aggressive, conservative"))
+            .unwrap_or_else(|| panic!("no refusal on the screen:\n{shown}"));
+        assert!(row < refused, "the refusal is under its row:\n{shown}");
+        // The value the file had is still the row's, and it is not one by default.
+        let drawn = rows(&canvas);
+        let line = (drawn.iter())
+            .find(|line| line.starts_with("compaction.preset "))
+            .unwrap_or_else(|| panic!("no row's line in {drawn:?}"));
+        assert!(line.contains("aggressive"), "{line:?}");
+        assert!(!line.contains("default"), "{line:?}");
     }
 
     // The arrows walk every row, ends included, and Enter is on the chosen
