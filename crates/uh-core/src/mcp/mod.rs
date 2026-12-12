@@ -16,7 +16,7 @@ pub(crate) mod manager;
 mod plugin_views;
 
 pub use config::{AcpMcpServerConfig, EnvRef, McpServerConfig};
-pub use manager::{remove_mcp_connection, McpManager, McpManagerOptions};
+pub use manager::{McpManager, McpManagerOptions};
 pub use plugin_views::ViewSource;
 
 fn uses_oauth(config: &McpServerConfig) -> bool {

@@ -2,22 +2,30 @@ use std::collections::HashMap;
 
 use serde_json::json;
 
-use crate::auth::manager::AuthStorage;
 use crate::kernel::shared::HostRequestHandlers;
 use crate::mcp::config::{AcpMcpServerConfig, McpServerConfig};
 
 use super::{is_generic_server_name, McpManager, McpManagerOptions};
 
-fn test_auth_storage() -> AuthStorage {
-    AuthStorage::in_memory(&crate::auth::types::AuthStorageData::default())
-}
-
 fn manager_with(user_servers: Option<HashMap<String, McpServerConfig>>) -> McpManager {
     McpManager::new(McpManagerOptions {
-        auth_storage: test_auth_storage(),
         get_user_servers: Box::new(move || user_servers.clone()),
         agent_dir: None,
     })
+}
+
+fn stdio_config(command: &str) -> McpServerConfig {
+    McpServerConfig::Stdio {
+        command: command.to_string(),
+        args: None,
+        cwd: None,
+        env: None,
+        enabled: None,
+        enabled_tools: None,
+        disabled_tools: None,
+        startup_timeout_ms: None,
+        call_timeout_ms: None,
+    }
 }
 
 fn http_config(url: &str, oauth: Option<bool>, env_var: Option<&str>) -> McpServerConfig {
@@ -287,4 +295,100 @@ async fn list_connections_host_handler_serves_the_inventory() {
     for entry in connections {
         assert_ne!(entry["status"], json!("setup_required"));
     }
+}
+
+/// How it can fail: `mcp.config` serves the ACP session server for a name
+/// the user also declared, while the connection views reserve that id for
+/// the user server - the kernel would dispatch the session server's config
+/// under the user's id.
+#[tokio::test]
+async fn config_host_handler_prefers_the_user_server_over_acp() {
+    let mut user_servers = HashMap::new();
+    user_servers.insert("session-tool".to_string(), stdio_config("user-run"));
+    let manager = std::sync::Arc::new(std::sync::Mutex::new(manager_with(Some(user_servers))));
+    manager
+        .lock()
+        .unwrap()
+        .replace_acp_servers(
+            &[AcpMcpServerConfig::Stdio {
+                name: "session-tool".to_string(),
+                command: "acp-run".to_string(),
+                args: vec![],
+                cwd: "/tmp".to_string(),
+                env: HashMap::new(),
+            }],
+            "client-a",
+        )
+        .unwrap();
+    let mut handlers = HostRequestHandlers::default();
+    McpManager::register_host_handlers(&manager, &mut handlers);
+    let config = handlers.get("mcp.config").unwrap().clone();
+    let result = config(crate::kernel::shared::HostRequestPayload {
+        data: json!({ "server": "session-tool" }),
+        cell_source_code: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(result["command"], "user-run", "the user server owns the id");
+    assert!(result.get("credentialSource").is_none());
+}
+
+/// How it can fail: the views re-read settings instead of serving the
+/// session's snapshot, so a mid-session edit changes what the running
+/// session reports.
+#[test]
+fn views_serve_the_construction_snapshot() {
+    let servers = std::sync::Arc::new(std::sync::Mutex::new(HashMap::from([(
+        "first".to_string(),
+        stdio_config("run"),
+    )])));
+    let source = std::sync::Arc::clone(&servers);
+    let manager = McpManager::new(McpManagerOptions {
+        get_user_servers: Box::new(move || Some(source.lock().unwrap().clone())),
+        agent_dir: None,
+    });
+    // A settings edit after construction must not leak into the views.
+    servers
+        .lock()
+        .unwrap()
+        .insert("second".to_string(), stdio_config("run"));
+    let ids: Vec<String> = manager
+        .plugin_views()
+        .into_iter()
+        .map(|view| view.service_id)
+        .collect();
+    assert_eq!(ids, vec!["first".to_string()]);
+}
+
+/// How it can fail: `records_by_id` serves the store's open-time cache,
+/// so a record written by another process after the manager started is
+/// invisible until a restart.
+#[test]
+fn records_by_id_reloads_the_connections_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = McpManager::new(McpManagerOptions {
+        get_user_servers: Box::new(|| None),
+        agent_dir: Some(dir.path().to_path_buf()),
+    });
+    assert!(manager.records_by_id().is_empty());
+    std::fs::write(
+        dir.path().join("mcp-connections.json"),
+        json!({
+            "version": 1,
+            "connections": {
+                "fresh": {
+                    "connectionId": "fresh",
+                    "serviceId": "fresh",
+                    "endpoint": "https://fresh.example/mcp",
+                    "label": "Fresh",
+                    "status": "connected",
+                    "createdAt": 1,
+                    "updatedAt": 2
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert!(manager.records_by_id().contains_key("fresh"));
 }

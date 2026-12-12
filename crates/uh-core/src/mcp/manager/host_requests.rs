@@ -47,6 +47,13 @@ impl McpManager {
                     if server.is_empty() {
                         return Err(anyhow::anyhow!("mcp.config requires a server"));
                     }
+                    // One rule with the connection views: the user's declared
+                    // server owns its id, so a same-named ACP session server is
+                    // shadowed here too.
+                    if let Some(integration) = integrations.get(&server) {
+                        return serde_json::to_value(&integration.config)
+                            .map_err(anyhow::Error::new);
+                    }
                     let acp = acp_servers.lock().unwrap().get(&server).cloned();
                     if let Some(acp) = acp {
                         let mut config = serde_json::to_value(acp).unwrap_or(Value::Null);
@@ -55,10 +62,7 @@ impl McpManager {
                         }
                         return Ok(config);
                     }
-                    let Some(integration) = integrations.get(&server) else {
-                        return Ok(json!({}));
-                    };
-                    serde_json::to_value(&integration.config).map_err(anyhow::Error::new)
+                    Ok(json!({}))
                 })
             }),
         );

@@ -21,28 +21,31 @@ pub fn deep_merge(base: &Settings, overrides: &Settings) -> Settings {
     // such as `enabled`) keeps the generic field merge, so the global server
     // stays whole instead of vanishing on the next load.
     if let Some(overrides_servers) = &overrides.mcp_servers {
-        let merged_servers = merged.mcp_servers.get_or_insert_with(Default::default);
         let base_servers = base.mcp_servers.as_ref();
-        for (server, value) in overrides_servers {
-            // `null` is unset (see `merge_values`): it never overrides a
-            // real global entry.
-            if value.is_null() {
-                continue;
-            }
-            let identity_changed = match value.as_object() {
-                Some(entry) => IDENTITY_KEYS.iter().any(|key| {
-                    entry.get(*key).is_some_and(|field| {
-                        !field.is_null()
-                            && base_servers
-                                .and_then(|servers| servers.get(server))
-                                .and_then(|base| base.get(*key))
-                                != Some(field)
-                    })
-                }),
-                None => true,
-            };
-            if identity_changed {
-                merged_servers.insert(server.clone(), value.clone());
+        // `None` only when no base entry exists and every override is
+        // `null`: nothing to re-apply, and no empty map is invented.
+        if let Some(merged_servers) = merged.mcp_servers.as_mut() {
+            for (server, value) in overrides_servers {
+                // `null` is unset (see `merge_values`): it never overrides a
+                // real global entry.
+                if value.is_null() {
+                    continue;
+                }
+                let identity_changed = match value.as_object() {
+                    Some(entry) => IDENTITY_KEYS.iter().any(|key| {
+                        entry.get(*key).is_some_and(|field| {
+                            !field.is_null()
+                                && base_servers
+                                    .and_then(|servers| servers.get(server))
+                                    .and_then(|base| base.get(*key))
+                                    != Some(field)
+                        })
+                    }),
+                    None => true,
+                };
+                if identity_changed {
+                    merged_servers.insert(server.clone(), value.clone());
+                }
             }
         }
     }

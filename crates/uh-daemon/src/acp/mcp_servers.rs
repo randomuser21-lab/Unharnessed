@@ -3,14 +3,13 @@
 //! so they show what the agent will use when it next starts.
 //!
 //! - `_unharnessed/mcp/list` answers `{ servers }`: the `mcpServers`
-//!   servers, connected first, each `{ id, label, source, status,
-//!   signIn, signedIn, hint? }`. `source` is always `user`; `status`
-//!   is `connected`, `pending`, `not_connected`, `setup_required`,
-//!   `disabled` or `error`, and `hint` says why. `signIn` and
-//!   `signedIn` are always false: MCP OAuth sign-in and token pasting
-//!   were removed and there is no credential store, so a service that
-//!   requires an auth credential is not configurable yet.
-//!   (The external service catalog was removed: no Marketplace rows.)
+//!   servers, connected first, each `{ id, label, source, status, hint? }`.
+//!   `source` is always `user`; `status` is `connected`, `pending`,
+//!   `not_connected`, `disabled` or `error`, and `hint` says why. There is
+//!   no sign-in: MCP OAuth sign-in and token pasting were removed and
+//!   there is no credential store, so a service that requires an auth
+//!   credential is not configurable yet. (The external service catalog was
+//!   removed: no Marketplace rows.)
 //! - `_unharnessed/mcp/logout` `{ id }` removes the server's connection
 //!   record, and answers like `list`.
 //!   (`_unharnessed/mcp/set_token` was removed with the paste flow.)
@@ -84,8 +83,7 @@ async fn serve(
                 let (cwd, agent_dir) = (Arc::clone(&cwd), Arc::clone(&agent_dir));
                 move || -> Result<(), String> {
                     let manager = McpManager::from_settings(&cwd, &agent_dir);
-                    let handles = manager.connection_handles();
-                    uh_core::mcp::remove_mcp_connection(&handles, &server)?;
+                    manager.remove_connection(&server)?;
                     // The logout cleared `mcp-connections.json`: drop any
                     // memoized list so the answer below reflects it.
                     invalidate_list_cache(&agent_dir);
@@ -119,9 +117,6 @@ fn list(cwd: &Path, agent_dir: &Path) -> Vec<Value> {
                 "label": view.label,
                 "source": "user",
                 "status": view.connection_status.as_str(),
-                "signIn": false,
-                // No credential store exists: nothing can be signed in.
-                "signedIn": false,
             });
             if let Some(hint) = view.setup_hint {
                 server["hint"] = json!(hint);
@@ -192,23 +187,24 @@ fn invalidate_list_cache(agent_dir: &Path) {
 /// [`McpManager`]. The cached rows are exactly what [`list`] produced, so
 /// the answer stays byte-identical to a fresh build.
 async fn memoized_list(cwd: Arc<PathBuf>, agent_dir: Arc<PathBuf>) -> Result<Vec<Value>, String> {
-    // The key stats the settings/connection files: blocking I/O, off the loop.
-    let key = off_loop({
-        let (cwd, agent_dir) = (Arc::clone(&cwd), Arc::clone(&agent_dir));
-        move || list_cache_key(&cwd, &agent_dir)
+    // The key stats the settings/connection files and a miss rebuilds the
+    // whole manager: one blocking task does the stat, the cache check and
+    // the build.
+    off_loop(move || {
+        let key = list_cache_key(&cwd, &agent_dir);
+        if let Some(rows) = list_cache().lock().unwrap().get(&key) {
+            return rows.clone();
+        }
+        let rows = list(&cwd, &agent_dir);
+        // Bound the memo: keep only the key just built. A warm list returns
+        // above without reaching here, so a single entry still serves the
+        // common case, while repeated settings saves cannot grow the map.
+        let mut cache = list_cache().lock().unwrap();
+        cache.clear();
+        cache.insert(key, rows.clone());
+        rows
     })
-    .await?;
-    if let Some(rows) = list_cache().lock().unwrap().get(&key) {
-        return Ok(rows.clone());
-    }
-    let rows = off_loop(move || list(&cwd, &agent_dir)).await?;
-    // Bound the memo: keep only the key just built. A warm list returns
-    // above without reaching here, so a single entry still serves the
-    // common case, while repeated settings saves cannot grow the map.
-    let mut cache = list_cache().lock().unwrap();
-    cache.clear();
-    cache.insert(key, rows.clone());
-    Ok(rows)
+    .await
 }
 
 #[cfg(test)]
@@ -217,31 +213,137 @@ mod tests {
 
     use super::*;
 
-    /// How it can fail: the memo key ignores the project settings document,
-    /// so editing `cwd/.unharnessed/settings.json` keeps serving stale rows.
-    #[test]
-    fn list_key_tracks_the_project_settings_mtime() {
+    /// The list memo is process-global: serialize the tests that touch it.
+    async fn cache_guard() -> tokio::sync::MutexGuard<'static, ()> {
+        static GUARD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        GUARD.lock().await
+    }
+
+    fn temp_dirs() -> (tempfile::TempDir, Arc<PathBuf>, Arc<PathBuf>) {
         let dir = tempfile::tempdir().unwrap();
         let (cwd, agent_dir) = (dir.path().join("project"), dir.path().join("agent"));
         std::fs::create_dir_all(&agent_dir).unwrap();
-        let project_settings = cwd
-            .join(uh_core::settings::CONFIG_DIR_NAME)
-            .join("settings.json");
-        std::fs::create_dir_all(project_settings.parent().unwrap()).unwrap();
-        std::fs::write(&project_settings, "{}").unwrap();
-        let file = std::fs::File::options()
+        (dir, Arc::new(cwd), Arc::new(agent_dir))
+    }
+
+    fn project_settings(cwd: &Path) -> PathBuf {
+        cwd.join(uh_core::settings::CONFIG_DIR_NAME)
+            .join("settings.json")
+    }
+
+    /// Write `content` and pin its mtime, so the memo key moves even on a
+    /// filesystem with a coarse clock.
+    fn write_with_mtime(path: &Path, content: &str, seconds: u64) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+        std::fs::File::options()
             .write(true)
-            .open(&project_settings)
+            .open(path)
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(seconds))
             .unwrap();
-        file.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1))
-            .unwrap();
-        let first = list_cache_key(&cwd, &agent_dir);
-        file.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(2))
-            .unwrap();
-        let second = list_cache_key(&cwd, &agent_dir);
-        assert!(
-            first != second,
-            "a project settings edit must move the memo key"
+    }
+
+    /// How it can fail: the memo key ignores the project settings document,
+    /// so editing `cwd/.unharnessed/settings.json` keeps serving stale rows.
+    #[tokio::test]
+    async fn memoized_list_rebuilds_after_a_project_settings_edit() {
+        let _guard = cache_guard().await;
+        let (_dir, cwd, agent_dir) = temp_dirs();
+        let settings = project_settings(&cwd);
+        write_with_mtime(
+            &settings,
+            &json!({ "mcpServers": { "before": { "type": "stdio", "command": "run" } } })
+                .to_string(),
+            1,
         );
+        let rows = memoized_list(Arc::clone(&cwd), Arc::clone(&agent_dir))
+            .await
+            .unwrap();
+        assert_eq!(rows[0]["id"], json!("before"));
+        write_with_mtime(
+            &settings,
+            &json!({ "mcpServers": { "project-tool": { "type": "stdio", "command": "run" } } })
+                .to_string(),
+            2,
+        );
+        let rows = memoized_list(Arc::clone(&cwd), Arc::clone(&agent_dir))
+            .await
+            .unwrap();
+        assert_eq!(rows[0]["id"], json!("project-tool"));
+    }
+
+    /// How it can fail: logout leaves the record behind, so the relisted
+    /// rows keep reporting the old verification state.
+    #[tokio::test]
+    async fn logout_removes_the_record_and_relists() {
+        let _guard = cache_guard().await;
+        let (_dir, cwd, agent_dir) = temp_dirs();
+        // A declared no-auth HTTP server: its status follows the record.
+        std::fs::write(
+            agent_dir.join("settings.json"),
+            json!({ "mcpServers": { "remote": { "type": "http", "url": "https://example.test/mcp" } } })
+                .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            agent_dir.join("mcp-connections.json"),
+            json!({
+                "version": 1,
+                "connections": { "remote": {
+                    "connectionId": "remote",
+                    "serviceId": "remote",
+                    "endpoint": "https://example.test/mcp",
+                    "label": "Remote",
+                    "status": "error",
+                    "createdAt": 1,
+                    "updatedAt": 2,
+                    "lastError": "handshake failed"
+                }}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let rows = memoized_list(Arc::clone(&cwd), Arc::clone(&agent_dir))
+            .await
+            .unwrap();
+        assert_eq!(rows[0]["status"], json!("error"));
+        let rows = serve(
+            Some(Change::Logout("remote".to_string())),
+            Arc::clone(&cwd),
+            Arc::clone(&agent_dir),
+        )
+        .await
+        .unwrap();
+        assert_eq!(rows[0]["status"], json!("connected"));
+        let stored = std::fs::read_to_string(agent_dir.join("mcp-connections.json")).unwrap();
+        assert!(
+            !stored.contains("\"remote\""),
+            "the record is gone: {stored}"
+        );
+    }
+
+    /// How it can fail: invalidation drops every memoized list (not just the
+    /// agent dir's), or none at all.
+    #[tokio::test]
+    async fn invalidate_list_cache_drops_only_the_agent_dirs_rows() {
+        let _guard = cache_guard().await;
+        let key = |agent_dir: &str| ListKey {
+            cwd: PathBuf::from("project"),
+            agent_dir: PathBuf::from(agent_dir),
+            settings: None,
+            project_settings: None,
+            connections: None,
+        };
+        {
+            let mut cache = list_cache().lock().unwrap();
+            cache.clear();
+            cache.insert(key("a"), vec![]);
+            cache.insert(key("b"), vec![]);
+        }
+        invalidate_list_cache(Path::new("a"));
+        let cache = list_cache().lock().unwrap();
+        assert!(!cache.contains_key(&key("a")));
+        assert!(cache.contains_key(&key("b")));
     }
 }
