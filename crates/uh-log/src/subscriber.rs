@@ -64,6 +64,30 @@ impl HarnessSubscriber {
         self.writer.path.clone()
     }
 
+    /// Report the directives the filter could not parse, as one warning line.
+    /// The sink writes to a file only and is installed before anything else
+    /// can report it, so the log itself is the only channel for a mistyped
+    /// `UNHARNESSED_LOG`.
+    pub(crate) fn report_rejected(&self, rejected: &[String]) {
+        let mut entry = Map::new();
+        entry.insert("ts".to_string(), Value::String(timestamp()));
+        entry.insert("level".to_string(), Value::String("warn".to_string()));
+        entry.insert("target".to_string(), Value::String("uh_log".to_string()));
+        entry.insert(
+            "event".to_string(),
+            Value::String("log_config_rejected".to_string()),
+        );
+        entry.insert(
+            "rejected".to_string(),
+            Value::Array(rejected.iter().cloned().map(Value::String).collect()),
+        );
+        let Ok(mut line) = serde_json::to_string(&Value::Object(entry)) else {
+            return;
+        };
+        line.push('\n');
+        self.writer.append(&line);
+    }
+
     /// The open spans. A panic under the lock (a caller's `Debug` that
     /// panicked while its fields were being recorded) poisons the mutex; the
     /// map is still consistent — only the entry being filled is partial — so

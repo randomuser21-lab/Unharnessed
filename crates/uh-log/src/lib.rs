@@ -159,6 +159,7 @@ fn install(filter: Filter, writer: Arc<Writer>) -> Option<PathBuf> {
     if filter.is_off() {
         return claim(Installed::Off);
     }
+    let rejected = filter.rejected.clone();
     let subscriber = Arc::new(HarnessSubscriber::new(filter, writer));
     // The global default is a one-shot slot owned by `tracing`: when another
     // subscriber already holds it (an embedding host, a test harness), ours
@@ -167,7 +168,16 @@ fn install(filter: Filter, writer: Arc<Writer>) -> Option<PathBuf> {
     if tracing::subscriber::set_global_default(Arc::clone(&subscriber)).is_err() {
         return None;
     }
-    claim(Installed::On(subscriber))
+    let installed = claim(Installed::On(subscriber));
+    if !rejected.is_empty() {
+        // A directive the filter could not parse would otherwise disappear in
+        // silence, leaving the process logging something other than what the
+        // environment asked for.
+        if let Some(Installed::On(subscriber)) = INSTALLED.get() {
+            subscriber.report_rejected(&rejected);
+        }
+    }
+    installed
 }
 
 /// The log file's path, resolved against the working directory the process

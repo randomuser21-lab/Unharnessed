@@ -14,28 +14,39 @@ use tracing::Metadata;
 pub(crate) struct Filter {
     pub(crate) default: LevelFilter,
     pub(crate) directives: Vec<(String, LevelFilter)>,
+    /// The directives `parse` could not use, in the order they appeared. The
+    /// sink reports them in its own log: a directive dropped in silence turns
+    /// a typo (`debu`, `of`) into a different log than the one asked for.
+    pub(crate) rejected: Vec<String>,
 }
 
 impl Filter {
     pub(crate) fn parse(spec: &str) -> Self {
         let mut default = None;
         let mut directives = Vec::new();
+        let mut rejected = Vec::new();
         for part in spec.split(',') {
             let part = part.trim();
             if part.is_empty() {
                 continue;
             }
             if let Some((target, level)) = part.split_once('=') {
-                if let Some(level) = parse_level(level.trim()) {
-                    directives.push((target.trim().to_string(), level));
+                match parse_level(level.trim()) {
+                    Some(level) => directives.push((target.trim().to_string(), level)),
+                    None => rejected.push(part.to_string()),
                 }
             } else if let Some(level) = parse_level(part) {
                 default = Some(level);
+            } else {
+                // A bare word that is not a level: a typo, or EnvFilter's
+                // bare-target form, which this sink does not support.
+                rejected.push(part.to_string());
             }
         }
         Self {
             default: default.unwrap_or(LevelFilter::INFO),
             directives,
+            rejected,
         }
     }
 
