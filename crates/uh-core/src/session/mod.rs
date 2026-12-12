@@ -258,11 +258,37 @@ pub struct SessionContext {
     /// row's persisted `seq`, so the same session state renders the same refs
     /// before and after a restart.
     pub rows: Vec<ContextRow>,
+    /// The rows an ACTIVE block hides from the served view, in branch order.
+    ///
+    /// They are not served (so they are not in [`Self::rows`] and cannot drift
+    /// its pairing), but they keep their persisted ref and they stay
+    /// addressable: `compress` resolves its ranges against the served rows
+    /// **plus** these, which is what lets a resubmitted range be the documented
+    /// success no-op (`Nothing failed and nothing needed redoing`) and a range
+    /// straddling a block be refused by block name instead of reported as an
+    /// unknown ref.
+    pub folded: Vec<FoldedRow>,
     pub thinking_level: String,
     pub service_tier: Option<uh_types::ai::ServiceTier>,
     pub model: Option<(String, String)>,
 }
 
+/// One row hidden from the served view by an active compression block.
+#[derive(Debug, Clone)]
+pub struct FoldedRow {
+    /// The row's persisted ref, `mNNNNN` (same shape as [`ContextRow`]).
+    pub reference: Option<String>,
+    /// Entry id of the row (what a block's `coverage` names).
+    pub entry_id: String,
+    /// The block whose coverage hides this row.
+    pub block_id: String,
+    /// The message the row would serve if it were visible.
+    pub message: AgentMessage,
+    /// Where the row sits in the branch walk (the same ordinal a served
+    /// [`ContextRow`] carries), so a caller can merge the two lists back into
+    /// branch order without walking the session again.
+    pub position: usize,
+}
 /// One served row of the model context: its stable ref, the entry id it came
 /// from, and where its message sits in [`SessionContext::messages`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -276,6 +302,10 @@ pub struct ContextRow {
     pub entry_id: String,
     /// Index of this row's message in [`SessionContext::messages`].
     pub message_index: usize,
+    /// Ordinal of this row in the branch walk (root-first). A row hidden by an
+    /// active block keeps its ordinal in [`FoldedRow::position`], so the two
+    /// lists interleave back into journal order.
+    pub position: usize,
 }
 
 impl SessionContext {
@@ -296,7 +326,8 @@ impl SessionContext {
 /// The masking state of one served branch: which rows an active block hides,
 /// and the one inline line each active block serves at its own position.
 struct BlockMasks {
-    covered: std::collections::HashSet<String>,
+    /// Covered entry id -> the block that covers it.
+    covered: HashMap<String, String>,
     folds: HashMap<String, String>,
 }
 
@@ -304,7 +335,7 @@ impl BlockMasks {
     /// No masking: no block journal, or a journal this build refuses to fold.
     fn none() -> Self {
         Self {
-            covered: std::collections::HashSet::new(),
+            covered: HashMap::new(),
             folds: HashMap::new(),
         }
     }
@@ -360,7 +391,9 @@ impl BlockMasks {
                 block.entry_id.clone(),
                 format!("{header}\n\n{}", block.block.summary),
             );
-            masks.covered.extend(block.block.coverage.iter().cloned());
+            for id in &block.block.coverage {
+                masks.covered.insert(id.clone(), block.block.block_id.clone());
+            }
         }
         masks
     }
@@ -430,6 +463,8 @@ pub fn build_session_context(entries: &[FileEntry], leaf_id: Option<&str>) -> Se
     let masks = BlockMasks::for_branch(entries, &branch);
     let mut messages: Vec<AgentMessage> = Vec::new();
     let mut rows: Vec<ContextRow> = Vec::new();
+    let mut folded: Vec<FoldedRow> = Vec::new();
+    let mut walk = 0usize;
 
     if let Some(compaction_index) = compaction {
         let payload = match &entries[compaction_index] {
@@ -452,6 +487,8 @@ pub fn build_session_context(entries: &[FileEntry], leaf_id: Option<&str>) -> Se
                     &masks,
                     &mut retained_messages,
                     &mut retained_rows,
+                    &mut folded,
+                    &mut walk,
                 );
             }
         }
@@ -473,7 +510,9 @@ pub fn build_session_context(entries: &[FileEntry], leaf_id: Option<&str>) -> Se
                 .unwrap_or_default()
                 .to_string(),
             message_index: messages.len() - 1,
+            position: walk,
         });
+        walk += 1;
         let retained_offset = messages.len();
         messages.extend(retained_messages);
         rows.extend(retained_rows.into_iter().map(|mut row| {
@@ -481,11 +520,25 @@ pub fn build_session_context(entries: &[FileEntry], leaf_id: Option<&str>) -> Se
             row
         }));
         for &index in &path[path.partition_point(|&i| i <= compaction_index)..] {
-            push_context_row(&entries[index], &masks, &mut messages, &mut rows);
+            push_context_row(
+                &entries[index],
+                &masks,
+                &mut messages,
+                &mut rows,
+                &mut folded,
+                &mut walk,
+            );
         }
     } else {
         for &index in &path {
-            push_context_row(&entries[index], &masks, &mut messages, &mut rows);
+            push_context_row(
+                &entries[index],
+                &masks,
+                &mut messages,
+                &mut rows,
+                &mut folded,
+                &mut walk,
+            );
         }
     }
 
@@ -497,6 +550,7 @@ pub fn build_session_context(entries: &[FileEntry], leaf_id: Option<&str>) -> Se
     SessionContext {
         messages,
         rows,
+        folded,
         thinking_level,
         service_tier,
         model,
@@ -511,7 +565,11 @@ fn push_context_row(
     masks: &BlockMasks,
     messages: &mut Vec<AgentMessage>,
     rows: &mut Vec<ContextRow>,
+    folded: &mut Vec<FoldedRow>,
+    walk: &mut usize,
 ) {
+    let position = *walk;
+    *walk += 1;
     let entry_id = entry.id().unwrap_or_default();
     if let Some(fold) = masks.folds.get(entry_id) {
         messages.push(AgentMessage::Custom(CustomMessage {
@@ -526,24 +584,34 @@ fn push_context_row(
             reference: None,
             entry_id: entry_id.to_string(),
             message_index: messages.len() - 1,
+            position,
         });
         return;
     }
-    if masks.covered.contains(entry_id) {
+    if let Some(block_id) = masks.covered.get(entry_id) {
+        // Hidden, not gone: the row stays addressable so a `compress` range
+        // that names it is answered by block name (`AlreadyFolded`) or as the
+        // documented success no-op, never as an unknown ref.
+        if let Some(message) = served_message(entry) {
+            folded.push(FoldedRow {
+                reference: entry.ref_id(),
+                entry_id: entry_id.to_string(),
+                block_id: block_id.clone(),
+                message,
+                position,
+            });
+        }
         return;
     }
-    let message = match entry {
-        FileEntry::Message { message, .. } => message.clone(),
-        FileEntry::CustomMessage { payload, .. } => {
-            AgentMessage::Custom(create_custom_message(payload, entry))
-        }
-        _ => return,
+    let Some(message) = served_message(entry) else {
+        return;
     };
     messages.push(message);
     rows.push(ContextRow {
         reference: entry.ref_id(),
         entry_id: entry_id.to_string(),
         message_index: messages.len() - 1,
+        position,
     });
 }
 
@@ -561,10 +629,23 @@ pub(crate) fn create_custom_message(
     }
 }
 
+/// The session message one row serves, or `None` for a row that is not a
+/// message (a settings change, a block row, ...).
+fn served_message(entry: &FileEntry) -> Option<AgentMessage> {
+    match entry {
+        FileEntry::Message { message, .. } => Some(message.clone()),
+        FileEntry::CustomMessage { payload, .. } => {
+            Some(AgentMessage::Custom(create_custom_message(payload, entry)))
+        }
+        _ => None,
+    }
+}
+
 fn empty_context() -> SessionContext {
     SessionContext {
         messages: Vec::new(),
         rows: Vec::new(),
+        folded: Vec::new(),
         thinking_level: "off".to_string(),
         service_tier: None,
         model: None,

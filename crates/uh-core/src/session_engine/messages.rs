@@ -1382,6 +1382,7 @@ state
             reference: reference.map(str::to_string),
             entry_id: entry_id.to_string(),
             message_index: index,
+            position: index,
         }
     }
 
@@ -1389,6 +1390,7 @@ state
         crate::session::SessionContext {
             messages,
             rows,
+            folded: Vec::new(),
             thinking_level: "off".to_string(),
             service_tier: None,
             model: None,
