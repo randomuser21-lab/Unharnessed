@@ -350,11 +350,27 @@ fn the_three_events_and_the_context_meta_are_published_once() {
     assert!(!body.contains('%'), "the forced turn leaks a percentage:\n{body}");
 
     // The next turn calls `compress` with an empty body, so the call is
-    // REFUSED — and a refusal is never announced as a fold.
+    // REFUSED — and a refusal is never announced as a fold. The absence of a
+    // fold event alone was satisfied by a `[Compression no-op: …]` (or by a
+    // "Compressed 0 message(s)" receipt): the file's own header promises "a
+    // refusal is never announced as a fold", which says nothing about a refusal
+    // being a SUCCESS. The receipt is what the model reads, so it is asserted.
     let updates = prompt(&mut client, &session_id, "continue");
     assert!(
         metas(&updates, "context_fold").is_empty(),
         "a refusal is not a fold event: {updates:?}"
+    );
+    let refusal = tool_results(&updates)
+        .into_iter()
+        .find(|text| text.starts_with("[Compression"))
+        .unwrap_or_else(|| panic!("a compression receipt: {updates:?}"));
+    assert!(
+        refusal.starts_with("[Compression refused"),
+        "a refused call answers as a refusal, not as a no-op or a fold: {refusal}"
+    );
+    assert!(
+        refusal.contains("nothing was folded"),
+        "the refusal carries its reason: {refusal}"
     );
 
     // One crossing, one forced turn: nothing replays later.

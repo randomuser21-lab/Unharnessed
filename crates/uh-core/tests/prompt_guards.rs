@@ -442,15 +442,18 @@ fn core_layer_documents_the_real_tool_surface() {
         "surface extraction produced nothing; the guard would be vacuous"
     );
 
-    // Nothing phantom: every documented token exists on the real surface
-    // (as the exact token, or an entry point of an allowed module).
+    // Nothing phantom: every documented token exists on the real surface, by
+    // its exact name. Two tolerant clauses used to sit here and both accepted
+    // every invented member of a known module — `allowed.contains(root)` (the
+    // root `mcp` is itself an allowed token) and `allowed.iter().any(|c|
+    // c.starts_with("{root}."))` — so a `- \`mcp.teleport(ship)\` — invented
+    // tool` bullet in the REPL section reached the model on every request and
+    // the guard whose whole reason to exist is "the core layer documents
+    // nothing phantom" stayed green. The tolerant direction is the OTHER loop
+    // (surface -> prose, where a module's member counts as documented); here
+    // the documented token must exist as itself.
     for token in &documented {
-        let root = token.split('.').next().expect("non-empty token");
-        let known = allowed.contains(token)
-            || allowed.contains(root)
-            || allowed
-                .iter()
-                .any(|candidate| candidate.starts_with(&format!("{root}.")));
+        let known = allowed.contains(token);
         assert!(
             known,
             "prompt documents unknown tool {token:?}: a tool-surface change must \
