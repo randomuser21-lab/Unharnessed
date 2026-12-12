@@ -223,7 +223,7 @@ impl Subscriber for HarnessSubscriber {
         entry.insert("ts".to_string(), Value::String(timestamp()));
         entry.insert(
             "level".to_string(),
-            Value::String(metadata.level().as_str().to_ascii_lowercase()),
+            Value::String(level_name(*metadata.level()).to_string()),
         );
         entry.insert(
             "target".to_string(),
@@ -252,6 +252,19 @@ impl Subscriber for HarnessSubscriber {
         };
         line.push('\n');
         self.writer.append(&line);
+    }
+}
+
+/// The event line's `level`, lowercase. `Level::as_str` is upper case and
+/// lowercasing it allocated a `String` on every event written by the emitting
+/// thread.
+fn level_name(level: tracing::Level) -> &'static str {
+    match level {
+        tracing::Level::ERROR => "error",
+        tracing::Level::WARN => "warn",
+        tracing::Level::INFO => "info",
+        tracing::Level::DEBUG => "debug",
+        tracing::Level::TRACE => "trace",
     }
 }
 
