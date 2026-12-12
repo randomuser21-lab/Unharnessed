@@ -141,7 +141,16 @@ impl Subscriber for HarnessSubscriber {
         };
         // The span's last reference is gone: emit one `span_end` line with
         // its duration, then report the span as closed.
+        // The span's own fields go in first and the sink's keys last:
+        // `serde_json::Map::insert` replaces, so a span field named `event`,
+        // `name` or `duration_ms` would otherwise rewrite the line's own
+        // discriminator, its span name or its duration.
         let mut entry = Map::new();
+        for (key, value) in data.fields {
+            if !is_reserved(&key) {
+                entry.insert(key, value);
+            }
+        }
         entry.insert("ts".to_string(), Value::String(timestamp()));
         entry.insert("event".to_string(), Value::String("span_end".to_string()));
         entry.insert("name".to_string(), Value::String(data.name));
@@ -149,11 +158,6 @@ impl Subscriber for HarnessSubscriber {
             "duration_ms".to_string(),
             Value::from(data.start.elapsed().as_secs_f64() * 1000.0),
         );
-        for (key, value) in data.fields {
-            if !is_reserved(&key) {
-                entry.insert(key, value);
-            }
-        }
         if let Ok(mut line) = serde_json::to_string(&Value::Object(entry)) {
             line.push('\n');
             self.writer.append(&line);
