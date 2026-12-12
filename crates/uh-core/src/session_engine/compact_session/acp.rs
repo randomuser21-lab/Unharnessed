@@ -254,6 +254,7 @@ pub async fn acp_compress(
     if let Some(fold) = &receipt.fold {
         rt.notifications().push(AcpNotification::Fold {
             block_id: fold.block_id.clone(),
+            run_id: fold.run_id.clone(),
             refs: fold.refs.clone(),
             tokens_before: fold.tokens_before,
             tokens_after: fold.tokens_after,

@@ -99,6 +99,10 @@ pub struct Receipt {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FoldEvent {
     pub block_id: String,
+    /// The tool call id that produced the block (the block row's `runId`):
+    /// the only identity that ties a fold event to the receipt and to the
+    /// journal row a later audit reads (errors C5).
+    pub run_id: String,
     /// The covered rows' persisted refs, in branch order.
     pub refs: Vec<String>,
     /// The covered rows' token estimate.
@@ -175,9 +179,35 @@ pub fn execute(
     // refuse the whole journal, so no block masks anything and the receipt's
     // "the next turn serves one line" would be false. `decompress` refuses the
     // same journal with the same words; a fold must not write into it.
-    if let Err(duplicate) = BlockJournal::scan(session.retained_entries()) {
-        return Ok(Receipt::refused(duplicate));
+    let journal = match BlockJournal::scan(session.retained_entries()) {
+        Ok(journal) => journal,
+        Err(duplicate) => return Ok(Receipt::refused(duplicate)),
+    };
+    // ... and it must be a journal this build can SERVE (arch C6). `tier` was
+    // written as 0 and read by nothing, so a row carrying `"tier": 7` (a future
+    // tiered build, or a hand edit) was accepted, folded and served exactly as
+    // if it were tier 0 — no error, no log. The field now has a reader on the
+    // fold path: a tier this build does not implement refuses the fold by name
+    // instead of silently inheriting its semantics. (Rebuilding a session that
+    // already holds such a block lives in `session::`, outside this file: this
+    // closes the fold side, and a reader of the format now gets the truth.)
+    if let Some(unsupported) = journal
+        .blocks()
+        .iter()
+        .find(|block| block.block.tier != 0)
+    {
+        return Ok(Receipt::refused(format!(
+            "this session's journal holds block {} at tier {}, and this build implements tier 0 \
+             only: folding into it would hide rows behind a summary with semantics it cannot \
+             serve. Nothing was folded.",
+            unsupported.block.block_id, unsupported.block.tier
+        )));
     }
+    // `compressed_tokens` stays in the payload: it is the covered stretch's own
+    // size AT FOLD TIME, the one number the journal cannot recompute once a
+    // rewind has dropped rows from the branch, and the pagoda wave reads it as
+    // the cost of a subtree. Nothing reads it yet — which is why it is
+    // documented here instead of removed.
     let request = match content::parse(content) {
         Ok(request) => request,
         Err(error) => return Ok(Receipt::refused(error)),
@@ -239,6 +269,19 @@ pub fn execute(
     // event report; the net-gain GATE keeps using the model's own summary
     // (refinement F: handles never count against the batch).
     let stored_tokens = content::tokens(&summary);
+    // WHAT THE NEXT TURN ACTUALLY PAYS (errors C7). The rebuild does not serve
+    // the summary alone: it serves a fold LINE — the `<context-fold bN refs>`
+    // header, a blank separator and the summary's own bracket — so the event
+    // reports that line. Counting only the summary overstated every gain by
+    // its header (a constant for one span, and one span more for every hole in
+    // a torn coverage), while `acp_status` measured the whole line: two
+    // surfaces of one saving disagreed by exactly that term.
+    let served_line = crate::context::fold_line(
+        &crate::context::fold_header(&block_id, &plan.covered_ids),
+        &summary,
+        true,
+    );
+    let served_tokens = u64::from(content::tokens(&served_line));
     let block = CompressionBlock {
         block_id: block_id.clone(),
         run_id: call_id.to_string(),
@@ -257,17 +300,18 @@ pub fn execute(
     // this one. (A refusal returned above leaves the credit untouched.)
     window.open();
     Ok(Receipt {
-        text: fold_receipt(&block_id, &plan, stored_tokens),
+        text: fold_receipt(&block_id, &plan, stored_tokens, served_tokens),
         applied: true,
         fold: Some(FoldEvent {
             block_id,
+            run_id: call_id.to_string(),
             refs: plan.covered_ids.clone(),
             tokens_before: u64::from(plan.covered_tokens),
-            tokens_after: u64::from(stored_tokens),
-            // What the served bytes save: derived from the STORED summary, so
-            // the event adds up on its own (the gate above uses the model's
+            tokens_after: served_tokens,
+            // What the served bytes save: derived from the SERVED fold line,
+            // so the event adds up on its own (the gate above uses the model's
             // summary, refinement F).
-            gain: u64::from(plan.covered_tokens).saturating_sub(u64::from(stored_tokens)),
+            gain: u64::from(plan.covered_tokens).saturating_sub(served_tokens),
         }),
     })
 }
@@ -363,15 +407,20 @@ fn handle_tokens(plan: &plan::FoldPlan, stored_tokens: u32) -> u32 {
 /// included), not the size of the text the model wrote: the fold line the next
 /// turn pays for carries the handles, so reporting the model's summary would
 /// name an "after" smaller than what is served.
-fn fold_receipt(block_id: &str, plan: &plan::FoldPlan, stored_tokens: u32) -> String {
+fn fold_receipt(
+    block_id: &str,
+    plan: &plan::FoldPlan,
+    stored_tokens: u32,
+    served_tokens: u64,
+) -> String {
     let refs: Vec<String> = plan.covered_ids.clone();
     let header = crate::context::fold_header(block_id, &refs);
     let entries = refs.len();
     let handles = handle_tokens(plan, stored_tokens);
-    let saved = u64::from(plan.covered_tokens).saturating_sub(u64::from(stored_tokens));
+    let saved = u64::from(plan.covered_tokens).saturating_sub(served_tokens);
     let mut text = format!(
-        "Compressed {entries} message(s) into {block_id} ({header}): {} tokens → {stored_tokens} \
-         tokens of stored summary, {saved} saved.",
+        "Compressed {entries} message(s) into {block_id} ({header}): {} tokens → {served_tokens} \
+         tokens served (the fold line, its header included), {saved} saved.",
         plan.covered_tokens
     );
     if handles > 0 {
@@ -964,9 +1013,20 @@ mod tests {
         );
     }
 
-    // 19 (T5): the receipt and the fold event count the summary AS STORED, so
-    // the "after" is what the fold line really costs (media handles included),
-    // and the handles are named instead of silently inflating the gain.
+    // 19 (T5, and errors C7): the receipt and the fold event count what the
+    // next turn actually SERVES — the stored summary including its media
+    // handles, on the fold line its header and bracket make — and the handles
+    // are named instead of silently inflating the gain.
+    //
+    // Failure list for the C7 half (before the code):
+    //  a. the event reports the bare summary, so it overstates the gain by the
+    //     header (`<context-fold b1 m00001–m00003>`, one span per hole in a
+    //     torn coverage) plus the summary bracket — the state at HEAD;
+    //  b. the event counts the header but not the bracket, leaving a residual
+    //     constant offset against `acp_status`, which measures the whole line;
+    //  c. the event's own arithmetic breaks (`tokensBefore - tokensAfter !=
+    //     gain`);
+    //  d. the receipt and the event disagree, so one saving has two numbers.
     #[test]
     fn e19_the_receipt_counts_the_stored_summary_with_handles() {
         let mut handled = serde_json::Map::new();
@@ -992,9 +1052,22 @@ mod tests {
             stored_tokens > event.tokens_before / 100,
             "the fixture must produce a summary of a plausible size"
         );
+        // (a) to (d): the served fold LINE — stored summary and handles
+        // included — is the "after", so `acp_status` (which measures the whole
+        // line) and the event agree on one saving.
+        let served_line = crate::context::fold_line(
+            &crate::context::fold_header(&event.block_id, &event.refs),
+            &stored,
+            true,
+        );
+        let served_tokens = u64::from(crate::tools::compress::content::tokens(&served_line));
+        assert!(
+            served_tokens > stored_tokens,
+            "the fixture must exercise the header term: {served_tokens} vs {stored_tokens}"
+        );
         assert_eq!(
-            event.tokens_after, stored_tokens,
-            "the event must count the STORED summary (handles included), not the model's text"
+            event.tokens_after, served_tokens,
+            "the event must count the SERVED fold line (header and bracket included), not the bare summary"
         );
         assert_eq!(
             event.gain,
@@ -1004,7 +1077,7 @@ mod tests {
         assert!(
             receipt
                 .text
-                .contains(&format!("→ {stored_tokens} tokens of stored summary")),
+                .contains(&format!("→ {served_tokens} tokens served")),
             "{}",
             receipt.text
         );
@@ -1057,6 +1130,60 @@ mod tests {
             block_rows(&session),
             before,
             "nothing was written into a journal that cannot be folded"
+        );
+        assert_eq!(receipt.fold, None);
+    }
+
+    // 23 (arch C6): a journal block at a tier this build does not implement
+    // refuses the fold by name, instead of being served as if it were tier 0.
+    //
+    // Failure list (before the code):
+    //  1. a `"tier": 7` journal folds anyway and its block is served exactly
+    //     like a tier-0 one — no error, no log (the state at HEAD);
+    //  2. the refusal writes a block row before it decides;
+    //  3. it does not name the block or the tier, so an operator cannot find
+    //     what wrote an unimplemented tier;
+    //  4. it over-refuses: a tier-0 journal is refused too.
+    #[test]
+    fn e23_an_unimplemented_tier_refuses_the_fold() {
+        let (mut session, refs) = foldable();
+        session
+            .append_compression_block(&CompressionBlock {
+                block_id: "b1".to_string(),
+                run_id: "run-from-a-later-build".to_string(),
+                tier: 7,
+                topic: "future".to_string(),
+                summary: "a summary this build must not pretend to understand".to_string(),
+                coverage: Vec::new(),
+                compressed_tokens: 0,
+                created_at: "1970-01-01T00:00:00Z".to_string(),
+            })
+            .expect("append the tier-7 row");
+        let before = block_rows(&session);
+        let receipt = fold(
+            &mut session,
+            "call-1",
+            &format!("{}–{}", refs[0], refs[1]),
+            "the first two messages, summarised",
+        );
+        // 1 and 4: refused, and the refusal is about the tier.
+        assert!(!receipt.applied, "{}", receipt.text);
+        assert!(
+            receipt.text.starts_with("[Compression refused:"),
+            "{}",
+            receipt.text
+        );
+        // 3: it names the block and the tier.
+        assert!(
+            receipt.text.contains("block b1 at tier 7"),
+            "the refusal names what it cannot serve: {}",
+            receipt.text
+        );
+        // 2: nothing was written.
+        assert_eq!(
+            block_rows(&session),
+            before,
+            "a fold into an unservable journal writes nothing"
         );
         assert_eq!(receipt.fold, None);
     }

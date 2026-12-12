@@ -44,11 +44,20 @@ pub use block::{
     COMPRESSION_BLOCK_STATE,
 };
 
+#[cfg(test)]
 use std::collections::HashSet;
 
+#[cfg(test)]
 use uh_types::session::FileEntry;
 
 /// The entry ids of one served branch, root-first.
+///
+/// Test-only (arch C6): production reads the ids the branch RENDERS through
+/// `SessionContext::branch_entry_ids`, which is the domain the fold rules are
+/// written against; this helper has no caller outside the batteries, and a
+/// second, narrower notion of "on the branch" next to the real one is how a
+/// rewind ends up judged by the wrong set.
+#[cfg(test)]
 #[must_use]
 pub fn branch_ids<'a>(branch: &[&'a FileEntry]) -> HashSet<&'a str> {
     branch.iter().filter_map(|entry| entry.id()).collect()
