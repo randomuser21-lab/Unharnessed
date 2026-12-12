@@ -18,7 +18,7 @@ use std::collections::HashMap;
 use uh_types::session::FileEntry;
 
 use super::super::compaction::cut_point_at_or_before;
-use super::{CutPointResult, message_from_entry};
+use super::{message_from_entry, CutPointResult};
 
 /// What the cut will be, and which active blocks it must retire because no
 /// legal earlier cut keeps them whole.
