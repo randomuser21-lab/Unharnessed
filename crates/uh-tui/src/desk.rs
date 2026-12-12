@@ -403,7 +403,7 @@ impl Desk {
             .then(|| slash::offer(text, &ui.commands))
             .flatten();
         let listing = offer.as_ref().is_some_and(|offer| offer.written.is_none());
-        let word = (ui.live && !listing)
+        let word = (!listing)
             .then(|| mention::word_at(text, ui.draft.caret()))
             .flatten();
         let written = offer.as_ref().and_then(|offer| offer.written);

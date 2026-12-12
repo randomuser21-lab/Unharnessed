@@ -25,7 +25,6 @@ over an agent process of its own.
   caret, then the message as it is written, and its bar with the model,
   the reasoning effort as a track lit up to its level, how much of the
   context is used and, while the agent works, the mark of what stops it.
-  On top of it, while the conversation has a goal, the goal.
   On the wordmark's row, in a live session, what leads to a new
   conversation and to the saved ones.
   Surfaces are whole cells, so their corners are square in every terminal
@@ -56,11 +55,10 @@ over an agent process of its own.
   shows its messages without the links the agent kept under them.
 - **The commands** (`slash.rs`): in a live session a `/` first in the
   message opens, over the message box, what the agent lists
-  (`available_commands_update`): `/compact` and `/goal`, the prompt
+  (`available_commands_update`): `/compact`, the prompt
   templates, the skills under the name the agent has for them
   (`/skill:<name>`; its built-in ones are its own business), then the
-  screen's own (`/new`, `/history`, `/model`, `/effort`, `/settings`,
-  `/quit`). A row each: the name, what it takes, what it does. What is
+  screen's own (`/new`, `/history`, `/model`, `/effort`, `/quit`). A row each: the name, what it takes, what it does. What is
   typed keeps the ones whose name has it, those that start with it first;
   a skill is found by its short name too, `/history` and `/quit` by
   `/resume` and `/exit`. The arrows choose one; Tab writes its name and a
@@ -128,19 +126,6 @@ over an agent process of its own.
   else the platform's). With more rows than the screen, the panel keeps
   its last one to say how many are under it, and the wheel over it
   scrolls it; elsewhere the wheel scrolls the conversation.
-- **The goal** (`goal.rs`), from what the agent's updates say of it
-  (`_meta.unharnessed.goal`): the message box's first row has its mark,
-  where it stands (Goal, Paused, Blocked, Budget reached, Done, Failed),
-  what it is after (blocked: why) and the `×` that ends it; the bar has
-  its time, which counts while it is active. While it is active the bar's
-  square, and `Esc`, stop the turn and make the goal wait (`/goal pause`);
-  a goal that waits has `▶` there, which lets it go on (`/goal resume`);
-  the `×` stops the turn and clears it (`/goal clear`), and one reached or
-  failed just leaves the box, as it does with the next message. These
-  commands go as prompts the user did not write (marked so in the frame):
-  they show no message, and go before the ones that
-  wait. Each change of the goal is a line of the conversation. A goal
-  comes back with its conversation.
 - **What moves** (`motion.rs`): the streaming wave that brings the words in
   (the soft wave); the reasoning's words come in as bright as
   the answer's, then cool to their grey (from the page to grey alone, the
@@ -185,35 +170,11 @@ over an agent process of its own.
   agent's `_unharnessed/providers/list` for the model pickers (each
   provider's name, whether a credential is configured for it, and a local
   server's models). There is no providers' screen and no `/login`: the API
-  key lives in the user's `models.json`, edited by hand, and a
-  `_unharnessed/providers/reload` re-reads the catalog when it changed in
-  another agent.
-- **The settings** (`settings.rs`, `prefs/`), over the agent's `_unharnessed/settings/*`, `mcp/*`
-  and `skills/*` methods: "Settings" on the wordmark's row, `Ctrl+S` or
-  `/settings` opens their screen in the conversation's place, a tab each.
-  *General*: compaction, retries, switching providers, usage limits,
-  images; a switch flips at Enter, Space or a click, a number is typed in
-  its unit in its row (seconds and hours are stored as the file's
-  milliseconds; emptied, the default is back and the key leaves the file),
-  a model is picked from a list under its row (the image model among those
-  that read images); a group's other settings dim while its switch is off.
-  *MCP*: the user's servers (the `mcpServers` setting, each with how it
-  stands, where it is and its switch; a form to add or change one, reached
-  by a URL with its sign-in or by a command with the variables it gets,
-  what the form does not show of an entry kept; removed once asked again),
-  the catalog's services signed in to, and the Marketplace, searched,
-  whose services are added by a token (written as dots, left out of a
-  token entry). *Skills*: the skills the agent finds, the user's with a
-  switch, a form that makes one (its file is told), the folders added to
-  the ones it reads. *Instructions*: the groups of the
-  `modelInstructions` setting, each a list of models to check and a text;
-  the models of providers that are not connected stay in the file unseen.
-  A change is written at once and shows before the agent answers; refused,
-  why shows under its row. What the agent reads when it starts is told
-  from what its first answer said: "Restart agent" then starts another
-  agent on the conversation, the settings staying on the screen. The
-  arrows choose a row, Enter acts on it, Tab goes through the tabs (in a
-  form: through its fields and buttons), Esc steps back.
+  key lives in the user's `models.json`, edited by hand.
+- **The settings** (`settings.rs`), from the agent's `_unharnessed/settings/get`:
+  the effective settings and their defaults, read where they are used (the
+  image model, whether images are blocked, whether they are shrunk). Their
+  screen is gone; the file is edited by hand.
 - **The model and the effort** (`pick.rs`, `models.rs`), over the session's `model` and `thought_level` options
   (`session/set_config_option`). A click on the bar's model, `Ctrl+P` or
   `/model` opens the models over the message box: each with its
@@ -279,26 +240,18 @@ over an agent process of its own.
   panel.
 ## Non-goals, for now
 
-On the providers' screen, a server of this machine (Ollama, LM Studio)
-cannot be added or have its models picked again, only removed; the
-credentials another agent changed meanwhile show once the screen is opened
-again. No fast mode switch. A restart stops the turn that runs, as leaving
+No fast mode switch. A restart stops the turn that runs, as leaving
 a conversation does. An image is never shrunk here: one past the agent's
 limit is refused while `images.autoResize` is on. Images show by their
 names, not as pictures, and a conversation that comes back has lost the
 names. `Cmd+V` on an image alone does nothing in a terminal that sends
 nothing for it (Terminal.app): `Ctrl+V` does. A message that waits its turn cannot be changed, only brought back
-with the others by `Esc`. A goal's commands sent from the
-box's buttons come back as the user's messages with a saved conversation
-(the agent keeps them as prompts), and its time is counted from what the
-agent last said of it, not from the clock: a goal left active overnight
-does not count the night. A conversation left
+with the others by `Esc`. A conversation left
 does not go on working in the background: its
 turn stops. The saved conversations are the session's folder's only, and
 none says that another process holds it before it is opened. An agent
 that stopped is not started again on its conversation: the saved
-conversations bring it back. The `/` menu leaves out the agent's
-`/goal` (it runs typed), and shows a dozen
+conversations bring it back. The `/` menu shows a dozen
 rows at a time: the arrows bring the others in, the wheel does not. A
 skill's command comes back, with a saved conversation, as what the agent
 made of it (its `<skill>` block, also the conversation's title among the
@@ -329,5 +282,5 @@ Everything else is crate-private.
 
 ## Depends on
 
-No other crate of the workspace: the agent is a process, started by its
-path.
+`uh-core`, for the types the client and the agent both speak; the agent
+itself is a process, started by its path.

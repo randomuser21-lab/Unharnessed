@@ -147,11 +147,6 @@ pub(crate) struct Ui {
     /// When the effort's track last moved, and the level it moved from
     /// (`None`: it opened, and fills from nothing).
     pub slid: Option<(f64, Option<usize>)>,
-    /// The screen is a live session's: an `@` in the message box opens the
-    /// folder's files, the session's options can be set (the bar's model
-    /// and effort open their menus), and its conversation left for another
-    /// (the wordmark's row leads to a new one and to the saved ones).
-    pub live: bool,
     /// What the pointer is on, of what a click acts on.
     pub over: Option<Spot>,
     /// The screen's own clock, in seconds: what the user moves follows it.
@@ -188,7 +183,6 @@ impl Default for Ui {
             pick: None,
             todo: false,
             slid: None,
-            live: false,
             over: None,
             wall: 0.0,
             clock: 0,

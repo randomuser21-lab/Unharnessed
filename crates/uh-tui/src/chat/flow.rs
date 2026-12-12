@@ -1,6 +1,6 @@
 use super::{
     clean, history, image, message, why, without_links, Asked, Chat, Kind, Message, Tone, Turn,
-    TurnState, Value, KILL, LONG_AGO, QUIET, REWIND, STEER, UNNAMED,
+    TurnState, Value, KILL, LONG_AGO, REWIND, STEER, UNNAMED,
 };
 
 impl Chat {
@@ -53,12 +53,11 @@ impl Chat {
                 self.asked.insert(id, Asked::Steer);
             }
             Some("session/prompt") => {
-                let quiet = frame.pointer(QUIET) == Some(&Value::Bool(true));
                 let side = params
                     .and_then(|params| params.pointer("/_meta/unharnessedTui/side"))
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                self.prompted(now, id, quiet, side, params);
+                self.prompted(now, id, side, params);
             }
             Some("_unharnessed/kernel/tail") => {
                 if let Some(command) = params
@@ -95,19 +94,11 @@ impl Chat {
         }
     }
 
-    /// Our prompt, sent at `now` as request `id`: its turn starts. `quiet`:
-    /// the user did not write it, and it shows no message.
-    pub(super) fn prompted(
-        &mut self,
-        now: f64,
-        id: i64,
-        quiet: bool,
-        side: bool,
-        params: Option<&Value>,
-    ) {
+    /// Our prompt, sent at `now` as request `id`: its turn starts.
+    pub(super) fn prompted(&mut self, now: f64, id: i64, side: bool, params: Option<&Value>) {
         let Message { text, images } = message(params);
         self.turns.push(Turn {
-            prompt: (!quiet).then_some(text),
+            prompt: Some(text),
             images,
             rewind: None,
             wake: None,
