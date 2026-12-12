@@ -2,9 +2,7 @@
 //! reasoning) and which of them the user opened or closed. A fold moves
 //! over the screen's own clock.
 
-use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
-use std::hash::{Hash, Hasher};
 
 use crate::motion::{progress, FOLD};
 
@@ -45,6 +43,16 @@ pub(crate) struct Folds {
     all: bool,
     /// What the user set: open or closed, and when.
     set: HashMap<Fold, (bool, f64)>,
+    /// Each turn's [`print`](Folds::print), kept beside the set it is read
+    /// from, so the key a frame asks for costs a lookup rather than a walk of
+    /// every fold ever set.
+    prints: HashMap<usize, u64>,
+    /// The number `prints` last gave a turn: always new, so a turn's key
+    /// changed whenever a fold of it is set again.
+    last: u64,
+    /// The latest time anything was set: whether some fold is still on its
+    /// way is read from it, without walking the set once a frame.
+    newest: Option<f64>,
 }
 
 impl Folds {
@@ -81,13 +89,41 @@ impl Folds {
     pub(crate) fn toggle(&mut self, fold: Fold, wall: f64) {
         let open = self.open(fold);
         self.set.insert(fold, (!open, wall));
+        self.newest = Some(self.newest.map_or(wall, |newest| newest.max(wall)));
+        if let Some(turn) = fold.turn() {
+            self.bump(turn);
+        }
+    }
+
+    /// The folds of the panel are dropped, or none is left: `newest` is read
+    /// off what the set still holds, which only a change here makes wrong.
+    fn read_newest(&mut self) {
+        self.newest = (self.set.values())
+            .map(|&(_, since)| since)
+            .fold(None, |newest: Option<f64>, since| {
+                Some(newest.map_or(since, |newest| newest.max(since)))
+            });
     }
 
     /// Everything in the conversation opens, or closes; the panel's rows stay as they are.
+    /// Every turn's print follows `all`, which [`print`](Folds::print) mixes in.
     pub(crate) fn toggle_all(&mut self) {
         self.all = !self.all;
+        // What the user had set in the conversation goes: the turns it was set
+        // on are another page from here, whether or not `all` moves again.
+        let gone: Vec<usize> = (self.set.keys()).filter_map(|fold| fold.turn()).collect();
         self.set
             .retain(|fold, _| matches!(fold, Fold::Command(_) | Fold::Variable(_)));
+        self.read_newest();
+        for turn in gone {
+            self.bump(turn);
+        }
+    }
+
+    /// Turn `turn`'s print is a number it has never had: its key changes.
+    fn bump(&mut self, turn: usize) {
+        self.last += 1;
+        self.prints.insert(turn, self.last);
     }
 
     /// A fold of turn `turn` is on its way at `wall`.
@@ -98,31 +134,122 @@ impl Folds {
             .any(|(fold, &(_, since))| fold.turn() == Some(turn) && wall - since < FOLD)
     }
 
-    /// What is set for turn `turn`'s folds, as one number: the same while none of them changes.
+    /// What is set for turn `turn`'s folds, as one number: the same while none
+    /// of them changes, another as soon as one does. Nothing of the set is
+    /// walked: each turn's number was taken when it changed.
     #[must_use]
     pub(crate) fn print(&self, turn: usize) -> u64 {
-        let mut print = u64::from(self.all);
-        for (fold, (open, _)) in &self.set {
-            if fold.turn() == Some(turn) {
-                let mut hasher = DefaultHasher::new();
-                (fold, open).hash(&mut hasher);
-                // Whatever the order they are met in.
-                print = print.wrapping_add(hasher.finish() | 1);
-            }
-        }
-        print
+        // A turn nothing was ever set on is 0; `all` moves every turn's key.
+        let print = self.prints.get(&turn).copied().unwrap_or(0);
+        (print << 1) | u64::from(self.all)
     }
 
     /// The conversation went back to before turn `turn`: what was set for
     /// that turn and the ones after is forgotten, others take their place.
     pub(crate) fn forget_from(&mut self, turn: usize) {
+        let gone: Vec<usize> = (self.set.keys())
+            .filter_map(|fold| fold.turn())
+            .filter(|of| *of >= turn)
+            .collect();
         self.set
             .retain(|fold, _| fold.turn().is_none_or(|of| of < turn));
+        self.read_newest();
+        // What a turn had set is gone with the turns it was set on; a turn that
+        // comes back at that place is a new one, and its key must differ.
+        self.prints.retain(|of, _| *of < turn);
+        for of in gone {
+            self.bump(of);
+        }
     }
 
     /// A fold is on its way at `wall`.
     #[must_use]
     pub(crate) fn moving(&self, wall: f64) -> bool {
-        self.set.values().any(|&(_, since)| wall - since < FOLD)
+        // The newest fold set is the only one that can still be on its way: no
+        // walk of the set, which a long session makes long.
+        self.newest.is_some_and(|since| wall - since < FOLD)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Fold, Folds};
+
+    /// The key a turn's kept rows are drawn from must change when, and only
+    /// when, what is set for that turn changes: a key that stays the same
+    /// keeps rows that are no longer right (a fold shown open, shut), and one
+    /// that changes for nothing lays a turn out again every frame.
+    #[test]
+    fn a_turn_s_key_is_its_own_folds() {
+        let mut folds = Folds::default();
+        let (mine, other) = (Fold::Item(1, 0), Fold::Item(2, 0));
+        let untouched = folds.print(1);
+        // Nothing set: nothing to tell apart, and no walk to tell it with.
+        assert_eq!(folds.print(1), untouched);
+        assert_eq!(folds.print(2), untouched);
+
+        // A fold of this turn: this turn's key changes, the next one's does not.
+        folds.toggle(mine, 0.0);
+        assert_ne!(folds.print(1), untouched, "a fold set on the turn it is in");
+        assert_eq!(folds.print(2), untouched, "a fold of another turn");
+
+        // Closed again: another key again, not the one it had when it was open
+        // first. A key that came back would keep the rows of that first state.
+        let open = folds.print(1);
+        folds.toggle(mine, 1.0);
+        assert_ne!(folds.print(1), open, "closed again");
+
+        // The panel's rows are not a turn's: setting them moves no key.
+        let before = folds.print(1);
+        folds.toggle(Fold::Command(1), 2.0);
+        folds.toggle(Fold::Variable(1), 3.0);
+        assert_eq!(folds.print(1), before, "the panel's rows");
+
+        // Everything opens: every turn's key follows, what is in the panel does not.
+        let before = (folds.print(1), folds.print(2));
+        folds.toggle_all();
+        assert_ne!(folds.print(1), before.0);
+        assert_ne!(folds.print(2), before.1);
+        // Open everything, then shut it again: `all` is back where it started
+        // and what the user had set is gone with the first opening, so the
+        // folds are not: the key must not come back to what it was.
+        folds.toggle_all();
+        assert_ne!(
+            folds.print(1),
+            before.0,
+            "back where it was, it is not the same key"
+        );
+
+        // The conversation goes back to before turn 2: what turn 2 had is gone
+        // with it, and a turn that comes back there is not the one that left.
+        folds.toggle(other, 4.0);
+        let left = folds.print(2);
+        folds.forget_from(2);
+        assert_ne!(folds.print(2), left, "the turn after it");
+        let before_turn_one = folds.print(1);
+        assert_eq!(folds.print(1), before_turn_one, "the turns before it");
+    }
+
+    /// Whether a fold is still on its way is read without walking the set the
+    /// session has been setting folds in for hours: the answer must not depend
+    /// on which of them was set last.
+    #[test]
+    fn a_fold_on_its_way_is_the_newest_one_set() {
+        let mut folds = Folds::default();
+        assert!(!folds.moving(0.0), "nothing was ever set");
+        folds.toggle(Fold::Item(1, 0), 10.0);
+        assert!(folds.moving(10.0), "it was just set");
+        assert!(!folds.moving(10.0 + super::FOLD * 2.0), "it has settled");
+
+        // An older fold set again is the newest, whatever else the set holds.
+        folds.toggle(Fold::Item(1, 1), 100.0);
+        assert!(folds.moving(100.0));
+        assert!(folds.moving(100.0 + super::FOLD / 2.0));
+        assert!(!folds.moving(100.0 + super::FOLD * 2.0));
+
+        // What the set loses, it no longer answers for: the only fold set is
+        // forgotten, so nothing is on its way any more.
+        folds.forget_from(0);
+        assert!(!folds.moving(100.0), "the fold it was set on is gone");
     }
 }

@@ -43,7 +43,7 @@ mod in_process_config;
 mod jsonrpc;
 mod kernel;
 mod mcp;
-mod meta;
+pub(crate) use uh_types::acp::{meta, types};
 mod producer;
 mod prompt;
 mod providers;
@@ -56,7 +56,6 @@ mod steer;
 #[cfg(test)]
 mod test_bed;
 mod transport;
-mod types;
 mod usage;
 
 use std::path::{Path, PathBuf};

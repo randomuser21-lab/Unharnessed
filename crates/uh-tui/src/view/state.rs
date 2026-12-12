@@ -12,6 +12,8 @@ use crate::message::Attached;
 use crate::message::Message;
 use crate::past::Past;
 use crate::pick::Pick;
+use crate::settings::Sheet;
+use crate::skills;
 use crate::slash::{self, Slash};
 
 /// The files offered for the `@` word being written in the message box.
@@ -140,18 +142,17 @@ pub(crate) struct Ui {
     pub hover: Option<Fold>,
     /// The saved conversations' screen, while it does.
     pub history: Option<History>,
+    /// The agent's settings, in the conversation's place (`/settings`).
+    pub sheet: Option<Sheet>,
+    /// The agent's skills, in the conversation's place (`/skills`).
+    pub skills: Option<skills::Sheet>,
     /// The menu open over the message box: the models, or the reasoning effort.
     pub pick: Option<Pick>,
-    /// The read-only plan panel is open over the conversation (`/todo`, Ctrl+Y).
+    /// The read-only plan panel is open over the conversation (`/todo`).
     pub todo: bool,
     /// When the effort's track last moved, and the level it moved from
     /// (`None`: it opened, and fills from nothing).
     pub slid: Option<(f64, Option<usize>)>,
-    /// The screen is a live session's: an `@` in the message box opens the
-    /// folder's files, the session's options can be set (the bar's model
-    /// and effort open their menus), and its conversation left for another
-    /// (the wordmark's row leads to a new one and to the saved ones).
-    pub live: bool,
     /// What the pointer is on, of what a click acts on.
     pub over: Option<Spot>,
     /// The screen's own clock, in seconds: what the user moves follows it.
@@ -185,10 +186,11 @@ impl Default for Ui {
             top: None,
             hover: None,
             history: None,
+            sheet: None,
+            skills: None,
             pick: None,
             todo: false,
             slid: None,
-            live: false,
             over: None,
             wall: 0.0,
             clock: 0,

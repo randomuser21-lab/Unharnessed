@@ -1,6 +1,8 @@
+use uh_types::acp::types::JsonRpcError;
+
 use super::{
-    chat, files, json, mention, providers, settings, slash, Arc, Attached, Came, Duration, Message,
-    Path, PathBuf, Paths, Session, Stage, Value, REWIND, STEER, TAIL_LINES, UNNAMED,
+    chat, files, history, json, mention, providers, settings, slash, Arc, Attached, Came, Duration,
+    Message, Path, PathBuf, Paths, Session, Stage, Value, REWIND, STEER, TAIL_LINES, UNNAMED,
 };
 
 impl Session {
@@ -10,10 +12,13 @@ impl Session {
         match self.stage {
             Stage::Starting(id) if answers == Some(id) => {
                 if let Some(error) = frame.get("error") {
-                    let message = error.get("message").and_then(Value::as_str);
+                    // The error member is the contract's; a frame whose error it
+                    // cannot read is a refusal that did not say why.
+                    let message = (serde_json::from_value::<JsonRpcError>(error.clone()).ok())
+                        .map(|error| error.message);
                     let why = format!(
                         "The agent refused to start: {}",
-                        message.unwrap_or("it did not say why")
+                        message.as_deref().unwrap_or("it did not say why")
                     );
                     self.chat.stopped(now, &why, &[]);
                     self.stage = Stage::Over;
@@ -25,24 +30,21 @@ impl Session {
                 if self.start.resumes {
                     // Whatever folder it was started in: a file given by its path may be from another.
                     let id = self.ask("session/list", &json!({}));
+                    // What it asks: which conversation the agent holds — not
+                    // the folder's saved ones, whatever the request carries.
+                    self.chat.holding(id);
                     self.stage = Stage::Finding(id);
                 } else {
                     self.open_session(None);
                 }
             }
             Stage::Finding(id) if answers == Some(id) => {
-                // The conversation the agent holds, once something was asked in it.
-                let held = frame
-                    .pointer("/result/sessions")
-                    .and_then(Value::as_array)
+                // The conversation the agent holds, once something was asked in it:
+                // the same rows the conversations' screen reads.
+                let held = (frame.get("result").map_or_default(history::rows))
                     .into_iter()
-                    .flatten()
-                    .find(|session| {
-                        session.pointer("/_meta/unharnessed/current") == Some(&json!(true))
-                    })
-                    .and_then(|session| session.get("sessionId"))
-                    .and_then(Value::as_str)
-                    .map(str::to_string);
+                    .find(|row| (row.meta.as_ref()).is_some_and(|meta| meta.unharnessed.current))
+                    .map(|row| row.session_id);
                 self.open_session(held.as_deref());
             }
             _ => {
@@ -51,10 +53,12 @@ impl Session {
                 if let Stage::Opening(id) = self.stage {
                     if answers == Some(id) {
                         if let Some(error) = frame.get("error") {
-                            let message = error.get("message").and_then(Value::as_str);
+                            let message = (serde_json::from_value::<JsonRpcError>(error.clone())
+                                .ok())
+                            .map(|error| error.message);
                             let why = format!(
                                 "The session could not open: {}",
-                                message.unwrap_or("it did not say why")
+                                message.as_deref().unwrap_or("it did not say why")
                             );
                             self.chat.stopped(now, &why, &[]);
                             self.stage = Stage::Over;
@@ -63,6 +67,11 @@ impl Session {
                     }
                 }
                 self.chat.received(now, frame);
+                // A write the screen made was taken: what the agent now has
+                // is read from it, not from what the screen hoped.
+                if self.chat.settings.takes_reread() {
+                    self.read_settings();
+                }
                 self.offer();
                 self.rewound(now);
                 if matches!(self.stage, Stage::Opening(_)) {
@@ -113,6 +122,12 @@ impl Session {
         self.ask(settings::GET, &json!({}));
     }
 
+    /// The skills the agent resolves are asked for: the skills screen shows
+    /// them, and every toggle answers with them again.
+    pub(super) fn read_skills(&mut self) {
+        self.ask(crate::skills::LIST, &json!({}));
+    }
+
     /// The `/` menu offers what the agent now lists, and the screen's own:
     /// a new agent lists its commands again.
     pub(super) fn offer(&mut self) {
@@ -125,24 +140,27 @@ impl Session {
     }
 
     /// The session's folder is listed again, for the `@` menu and the
-    /// mentions it marks: from a thread, a large folder takes a moment.
+    /// mentions it marks: from a thread, a large folder takes a moment — the
+    /// walk, and the ranking read off it both.
     pub(super) fn list(&mut self) {
         if std::mem::replace(&mut self.reading.folder, true) {
             return;
         }
         let (folder, tell) = (PathBuf::from(&self.start.cwd), self.tell.clone());
         std::thread::spawn(move || {
-            let _ = tell.send(Came::Files(files::list(&folder)));
+            let files = Paths::of(files::list(&folder));
+            let _ = tell.send(Came::Files(Arc::new(files)));
         });
     }
 
     /// The folder's files, as just listed.
-    pub(super) fn listed(&mut self, files: Vec<String>) {
+    pub(super) fn listed(&mut self, files: Arc<Paths>) {
         self.reading.folder = false;
-        let files = Paths::of(files);
         let ui = &mut self.desk.ui;
-        if ui.files.as_deref() != Some(&files) {
-            ui.files = Some(Arc::new(files));
+        // The same folder listed again keeps the listing it has: its ranking,
+        // and the menu's place in it, are still good.
+        if !ui.files.as_ref().is_some_and(|known| known.same_as(&files)) {
+            ui.files = Some(files);
             ui.listed += 1;
         }
         self.desk.suggest();
@@ -282,13 +300,13 @@ impl Session {
     /// Send a side question (`/btw`): the agent answers it without adding it to
     /// the session. The request is marked so the turn leaves no row in the log.
     pub(super) fn side(&mut self, session: &str, question: &str) {
-        self.ask(
-            "session/prompt",
+        self.ask_prompt(
             &json!({
                 "sessionId": session,
                 "prompt": [{ "type": "text", "text": question }],
                 "_meta": { "unharnessedTui": { "side": true } },
             }),
+            true,
         );
         // The conversation follows what comes.
         self.desk.ui.top = None;
@@ -297,8 +315,23 @@ impl Session {
     pub(super) fn prompt(&mut self, session: &str, message: &Message) {
         let mut params = self.blocks(message);
         params["sessionId"] = json!(session);
-        self.ask("session/prompt", &params);
+        self.ask_prompt(&params, false);
         // The conversation follows what comes.
         self.desk.ui.top = None;
+    }
+
+    /// Sends a prompt, stating with its id whether it is a side question: the
+    /// frame says it too (the agent reads that), but the screen keeps the
+    /// meaning it gave the request, so nothing is read back out of the frame.
+    fn ask_prompt(&mut self, params: &Value, side: bool) -> i64 {
+        self.asked += 1;
+        let id = self.asked;
+        if side {
+            self.chat.siding(id);
+        }
+        let frame =
+            json!({ "jsonrpc": "2.0", "id": id, "method": "session/prompt", "params": params });
+        self.out(&frame);
+        id
     }
 }

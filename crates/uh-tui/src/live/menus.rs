@@ -1,5 +1,6 @@
 use super::{
-    json, pick, typed_query, KeyCode, KeyEvent, KeyModifiers, Models, Pick, Session, Spot, KILL,
+    json, pick, providers, typed_query, KeyCode, KeyEvent, KeyModifiers, Models, Pick, Session,
+    Spot, KILL,
 };
 
 impl Session {
@@ -8,6 +9,12 @@ impl Session {
         let open = matches!(self.desk.ui.pick, Some(Pick::Models(_)));
         let can = self.open().is_some() && !self.chat.models.is_empty();
         self.desk.ui.pick = (!open && can).then(|| Pick::Models(Models::on(&self.chat)));
+        // The catalog is re-read as the menu opens, and the menu follows the
+        // answer: a `models.toml` edited by hand — the only way to add a key or
+        // a local model — is seen here, not only on the next conversation.
+        if !open && can {
+            self.ask(providers::RELOAD, &json!({}));
+        }
     }
 
     /// The reasoning effort's menu opens over the message box, or closes:
@@ -30,15 +37,35 @@ impl Session {
         }
     }
 
-    /// The model at place `at` of the menu becomes the session's; the menu closes.
+    /// The model at place `at` of the menu becomes the session's, or is
+    /// written to the setting the menu was opened for; the menu closes.
     pub(super) fn choose(&mut self, at: usize) {
-        let Some(Pick::Models(models)) = &self.desk.ui.pick else {
+        let Some(pick) = self.desk.ui.pick.take() else {
             return;
         };
-        let value = (models.shown(&self.chat).get(at)).map(|model| model.value.clone());
-        self.desk.ui.pick = None;
-        if let Some(value) = value.filter(|value| Some(value) != self.chat.chosen.as_ref()) {
-            self.set("model", &value);
+        let models = match &pick {
+            Pick::Models(models) | Pick::Setting { models, .. } => models,
+            Pick::Effort => return,
+        };
+        let model = (models.shown(&self.chat).get(at)).map(|model| (*model).clone());
+        match pick {
+            Pick::Models(_) => {
+                let value = model.map(|model| model.value);
+                if let Some(value) = value.filter(|value| Some(value) != self.chat.chosen.as_ref())
+                {
+                    self.set("model", &value);
+                }
+            }
+            // A setting names a model as `provider/model-id`, not as the
+            // option's JSON pair: written as the pair, the agent would take
+            // it (it checks that a model reference is not empty) and never
+            // load it.
+            Pick::Setting { key, .. } => {
+                if let Some(model) = model {
+                    self.write(&key, &json!(crate::models::reference(&model)));
+                }
+            }
+            Pick::Effort => {}
         }
     }
 
@@ -68,7 +95,7 @@ impl Session {
         match (pick, key.code) {
             (_, KeyCode::Char('q')) if ctrl => return false,
             (_, KeyCode::Esc) => self.desk.ui.pick = None,
-            (Pick::Models(models), code) => {
+            (Pick::Models(models) | Pick::Setting { models, .. }, code) => {
                 let count = models.shown(&self.chat).len();
                 let page = pick::ROWS.cast_signed() - 1;
                 match code {
@@ -79,7 +106,6 @@ impl Session {
                         models.query.take();
                         models.searched();
                     }
-                    KeyCode::Char('p') if ctrl => self.desk.ui.pick = None,
                     KeyCode::Enter => {
                         let at = models.at;
                         self.choose(at);
@@ -126,7 +152,17 @@ impl Session {
     /// Answers whether the session goes on: a click on `/quit` leaves.
     pub(super) fn spot(&mut self, spot: Spot) -> bool {
         match spot {
-            Spot::Back => self.desk.ui.history = None,
+            Spot::Back => {
+                (
+                    self.desk.ui.history,
+                    self.desk.ui.sheet,
+                    self.desk.ui.skills,
+                ) = (None, None, None);
+            }
+            Spot::Setting(key) => {
+                self.act(&key);
+            }
+            Spot::Skill(path) => self.act_skill(&path),
             Spot::Detach(at) => {
                 let images = &mut self.desk.ui.images;
                 if at < images.len() {
@@ -136,7 +172,6 @@ impl Session {
             Spot::Keep => {
                 self.desk.keep();
             }
-            Spot::Queue => self.desk.ui.toggle_queue(),
             Spot::Resume => self.desk.ui.queue.paused = false,
             Spot::Waiting(id) | Spot::Hold(id) => self.hold(id),
             Spot::Rush(id) => self.rush(id),
@@ -164,8 +199,8 @@ impl Session {
                 }
             }
             Spot::Port(port) => (self.start.open)(&format!("http://localhost:{port}/")),
-            // The desk opens and closes the panel itself.
-            Spot::Panel => self.desk.toggle_panel(),
+            // The desk's click runs these itself, before it asks here.
+            Spot::Queue | Spot::Panel => {}
         }
         true
     }

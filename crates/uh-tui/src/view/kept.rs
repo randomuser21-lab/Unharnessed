@@ -13,6 +13,10 @@ use crate::view::Ui;
 /// is in, what folded is folded.
 const CALM: f64 = 2.0;
 
+/// A row the pointer can lift, as a pass drew it: its cell, its row, the width
+/// it was drawn in, and the row itself.
+pub(crate) type Head = (u16, u16, u16, Line);
+
 /// What a turn that no longer moves drew, kept from one frame to the next:
 /// how many rows it takes, and the rows themselves while they are in view.
 /// A long conversation is then laid out once, not at every frame.
@@ -26,6 +30,14 @@ pub(crate) struct Kept {
     /// The markdown pages rendered lately: a streaming answer is the same
     /// text at the same width from one frame to the next.
     pub(super) pages: Pages,
+    /// Every row of the page the pointer can lift, as the last pass drew it:
+    /// its cell, its row, the width it was drawn in, and the row itself, as
+    /// it was drawn unlifted. A frame that only moves the pointer paints
+    /// these again rather than laying the page out a second time.
+    pub(super) heads: Vec<Head>,
+    /// The first row of the conversation something else was drawn over (the
+    /// plan panel, a menu): the rows from there down are not its to repaint.
+    pub(super) covered: Option<u16>,
 }
 
 /// What a turn's rows were drawn from: they are kept while it stays the same.
@@ -80,6 +92,28 @@ impl Kept {
             .unwrap_or(&[])
     }
 
+    /// The rows the pointer left and the rows it reached, as the last pass drew
+    /// them: `None` when one of them is not the page's to paint again, where a
+    /// menu or the plan panel lies over it.
+    pub(crate) fn lifting(&self, was: Option<Fold>, now: Option<Fold>) -> Option<Vec<Head>> {
+        // What the pointer reaches must be a row this pass drew: a fold with
+        // none is not on the page, or went under something else.
+        if let Some(now) = now {
+            let drawn = (self.heads.iter()).any(|(.., line)| line.fold == Some(now));
+            if !drawn {
+                return None;
+            }
+        }
+        let rows: Vec<Head> = (self.heads.iter())
+            .filter(|(.., line)| line.fold.is_some() && (line.fold == was || line.fold == now))
+            .cloned()
+            .collect();
+        let covered = self
+            .covered
+            .is_some_and(|covered| (rows.iter()).any(|(_, y, _, _)| *y >= covered));
+        (!covered).then_some(rows)
+    }
+
     /// Turn `index` is out of view: its rows are let go of, their count kept.
     pub(super) fn rest(&mut self, index: usize) {
         if let Some(turn) = self.turns.get_mut(&index) {
@@ -88,13 +122,13 @@ impl Kept {
     }
 }
 
-/// Nothing of the turn moves at `now`: it ended a while ago, no fold of it
-/// is on its way, the pointer is not on it.
+/// Nothing of the turn moves at `now`: it ended a while ago, and no fold of it
+/// is on its way. The pointer being on it is not one of these: a fold it rests
+/// on is lifted when the row is painted, so its rows are the same either way.
 pub(super) fn still(turn: &Turn, index: usize, ui: &Ui, now: f64, folds_moving: bool) -> bool {
     turn.ended.is_some_and(|ended| now - ended > CALM)
         && now - turn.at > CALM
         // When no fold is on its way anywhere, none is on its way in this turn:
         // the whole set is then looked at once a frame, not once a turn.
         && (!folds_moving || !ui.folds.moving_in(index, ui.wall))
-        && ui.hover.and_then(Fold::turn) != Some(index)
 }

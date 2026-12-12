@@ -22,6 +22,7 @@ mod connect;
 mod desk;
 mod draft;
 mod files;
+mod float;
 mod fold;
 mod history;
 mod json;
@@ -37,9 +38,10 @@ mod motion;
 mod past;
 mod pick;
 mod providers;
-// The agent's effective settings are still read here: the chat and the
-// renderer consult them for images. Only the settings *screen* was removed.
+// The agent's effective settings: read by the chat and the renderer for
+// images, and written by the screen over them (`/settings`).
 mod settings;
+mod skills;
 mod slash;
 mod text;
 mod theme;

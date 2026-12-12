@@ -1,7 +1,8 @@
 //! The terminal as the conversation's screen for a live session: raw mode,
-//! the alternate screen and the pastes; the mouse only when asked for
-//! (`UH_MOUSE=1`), so the terminal's own selection — tmux's included —
-//! copies by default;
+//! the alternate screen and the pastes; the mouse, unless it is handed back
+//! (`UH_MOUSE=0`: only `0` gives it up, so unset, empty, `1`, `yes` all keep
+//! it), and the terminal's own selection — tmux's included — reached by
+//! Shift+drag either way;
 //! what the user writes in the message box (with the files an `@` offers,
 //! the commands a `/` offers, the messages sent before, and an earlier
 //! message brought back to be changed), what they scroll (the conversation, or
@@ -318,6 +319,14 @@ impl Desk {
             history.show(to);
             return;
         }
+        if let Some(sheet) = &mut self.ui.sheet {
+            sheet.show(to);
+            return;
+        }
+        if let Some(skills) = &mut self.ui.skills {
+            skills.show(to);
+            return;
+        }
         // At its end, it follows what comes.
         self.ui.top = (to < self.screen.most).then_some(to);
     }
@@ -403,7 +412,7 @@ impl Desk {
             .then(|| slash::offer(text, &ui.commands))
             .flatten();
         let listing = offer.as_ref().is_some_and(|offer| offer.written.is_none());
-        let word = (ui.live && !listing)
+        let word = (!listing)
             .then(|| mention::word_at(text, ui.draft.caret()))
             .flatten();
         let written = offer.as_ref().and_then(|offer| offer.written);
@@ -676,8 +685,14 @@ impl Desk {
     }
 
     /// The line under the pointer, what it is over, and the screen's place,
-    /// read off `self.screen`; answers whether they moved from what `ui` held.
-    fn read_screen(&mut self) -> bool {
+    /// read off `self.screen`; answers whether they moved from what `ui` held,
+    /// and the page must be laid out again.
+    ///
+    /// `drawn` says the page in `self.scratch` was just laid out from
+    /// `self.screen`: a pointer that only moved to another line then needs no
+    /// new page, since a fold's lift is painted on its row rather than laid
+    /// out with it — those rows, and only those, are painted again.
+    fn read_screen(&mut self, drawn: bool) -> bool {
         // The panel's rows left, or closed: it shows no further than its last.
         let most = self.screen.panel.map_or(0, |(_, most)| most);
         self.ui.panel_top = self.ui.panel_top.min(most);
@@ -692,10 +707,38 @@ impl Desk {
         let over = (self.pointer)
             .and_then(|(x, y)| self.screen.spot_at(x, y))
             .cloned();
-        let moved = hover != self.ui.hover || over != self.ui.over || self.ui.top != top;
+        // Only the pointer's ink moved: the rows it left and the rows it
+        // reached are painted again, and the page is not laid out once more.
+        let relaid = drawn
+            && self.ui.top == top
+            && over == self.ui.over
+            && hover != self.ui.hover
+            && self.relift(self.ui.hover, hover);
+        let moved =
+            (hover != self.ui.hover && !relaid) || over != self.ui.over || self.ui.top != top;
         self.ui.hover = hover;
         self.ui.over = over;
         moved
+    }
+
+    /// The rows the pointer left and the rows it reached are painted again,
+    /// lifted or not, from the rows the last pass drew: answers whether the
+    /// page is settled without being laid out again.
+    fn relift(&mut self, was: Option<Fold>, now: Option<Fold>) -> bool {
+        // Dragging a selection: the rows it lights are not the rows to paint
+        // again, and the page is cheap enough to lay out whole while it lasts.
+        if self.select.is_some() {
+            return false;
+        }
+        // Rows under the plan panel or a menu are not the conversation's to
+        // paint: laying the page out again is then what keeps it right.
+        let Some(rows) = self.kept.lifting(was, now) else {
+            return false;
+        };
+        for (x, y, width, line) in rows {
+            self.scratch.line(x, y, width, &line.under(now));
+        }
+        true
     }
 
     /// The conversation at `now`, on the terminal.
@@ -706,7 +749,7 @@ impl Desk {
     pub(crate) fn draw(
         &mut self,
         terminal: &mut ratatui::DefaultTerminal,
-        chat: &Chat,
+        chat: &mut Chat,
         now: f64,
     ) -> io::Result<()> {
         let size = terminal.size()?;
@@ -724,7 +767,7 @@ impl Desk {
             // The first pass reads the pointer and place off the screen as it
             // stands; a pass after it reads them off the page it just drew.
             if pass == 0 {
-                self.read_screen();
+                self.read_screen(false);
             }
             self.scratch.reset(width, height);
             self.screen = view::draw(&mut self.scratch, chat, &self.ui, now, &mut self.kept);
@@ -733,9 +776,10 @@ impl Desk {
                 self.scratch
                     .highlight(select.from.0, select.from.1, select.to.0, select.to.1);
             }
-            // Did the page just drawn leave the pointer or the place elsewhere
-            // than what it was drawn with? Then it is laid out once more.
-            again = self.read_screen();
+            // Did the page just drawn leave the place, or what the pointer is
+            // over, elsewhere than what it was drawn with? Then it is laid out
+            // once more; a pointer that only moved to another line is not.
+            again = self.read_screen(true);
         }
         // Only a frame that differs from the last goes to the terminal, and
         // then whole: the page it replaces is the scratch for the next one.
@@ -745,6 +789,8 @@ impl Desk {
             .is_none_or(|shown| !shown.same_as(&self.scratch))
         {
             io::stdout().execute(BeginSynchronizedUpdate)?;
+            // The page the terminal already shows: only the rows this frame
+            // changed are written into its buffer.
             terminal.draw(|frame| self.scratch.render(frame.buffer_mut(), self.depth))?;
             io::stdout().execute(EndSynchronizedUpdate)?;
             // Keep the drawn page as what the terminal shows; the page it
@@ -758,7 +804,166 @@ impl Desk {
 
 #[cfg(test)]
 mod tests {
-    use super::capture_mouse;
+    use crate::chat::{Chat, Item, Kind, Ran, Stream, ToolStatus, Turn, TurnState};
+    use crate::view::{self, Ui};
+
+    use super::{capture_mouse, Desk};
+
+    const W: u16 = 120;
+    const H: u16 = 40;
+
+    /// A conversation of `turns` turns that ended a while ago, each one cell
+    /// and then words: the work line a pointer can rest on.
+    fn conversation(turns: usize) -> Chat {
+        let mut chat = Chat::default();
+        for index in 0..turns {
+            let at = index as f64 * 10.0;
+            let mut stream = Stream::default();
+            stream.text = "the page is laid out once and the rows are kept beside it ".repeat(20);
+            chat.turns.push(Turn {
+                prompt: Some(format!("question {index}")),
+                images: Vec::new(),
+                rewind: Some(format!("rewind-{index}")),
+                wake: None,
+                state: TurnState::Done,
+                items: vec![
+                    Item {
+                        at,
+                        kind: Kind::Tool {
+                            id: "call-1".to_string(),
+                            title: "Python cell".to_string(),
+                            ran: Ran::Python,
+                            status: ToolStatus::Done,
+                            input: "print(1)".to_string(),
+                            output: Some("1".to_string()),
+                            error: None,
+                            images: 0,
+                        },
+                    },
+                    Item {
+                        at,
+                        kind: Kind::Text(stream),
+                    },
+                ],
+                at,
+                began: at,
+                ended: Some(at + 5.0),
+                replayed: false,
+                side: false,
+            });
+        }
+        chat
+    }
+
+    /// A frame, as `draw` lays one out (the terminal left out): answers how
+    /// many times the page was laid out.
+    fn frame(desk: &mut Desk, chat: &mut Chat, now: f64) -> usize {
+        let mut passes = 0;
+        let mut again = false;
+        for pass in 0..2 {
+            if pass > 0 && !again {
+                break;
+            }
+            if pass == 0 {
+                desk.read_screen(false);
+            }
+            desk.scratch.reset(W, H);
+            desk.screen = view::draw(&mut desk.scratch, chat, &desk.ui, now, &mut desk.kept);
+            passes += 1;
+            again = desk.read_screen(true);
+        }
+        passes
+    }
+
+    /// Where the page drawn has a fold under the pointer.
+    fn fold_cell(desk: &Desk) -> Option<(u16, u16)> {
+        for y in 0..H {
+            for x in 0..W {
+                if desk.screen.fold_at(x, y).is_some() {
+                    return Some((x, y));
+                }
+            }
+        }
+        None
+    }
+
+    /// A conversation at rest with the pointer on a fold, as a fresh screen
+    /// lays it out: `top` is the place it shows, and `pointer` where it rests.
+    fn laid_out(
+        chat: &mut Chat,
+        ui: &Ui,
+        top: Option<usize>,
+        pointer: Option<(u16, u16)>,
+        now: f64,
+    ) -> Desk {
+        let mut desk = Desk::new(ui.clone());
+        // The place and the pointer are set once the page has been laid out
+        // once: until then the screen knows neither.
+        for _ in 0..3 {
+            frame(&mut desk, chat, now);
+        }
+        desk.ui.top = top;
+        desk.pointer = pointer;
+        for _ in 0..2 {
+            frame(&mut desk, chat, now);
+        }
+        desk
+    }
+
+    // The pointer's ink is put on the row as it is painted, not laid out with
+    // it, so a frame where the page moves under the pointer paints those rows
+    // again instead of laying the page out a second time. Woe to it if that
+    // page is not the one a full layout would have drawn: the fold under the
+    // pointer would read as the one it left.
+    #[test]
+    fn a_page_that_moves_under_the_pointer_is_drawn_once_and_is_the_same_page() {
+        let now = 1000.0;
+        let ui = Ui {
+            wall: now,
+            editable: true,
+            ..Ui::default()
+        };
+        // A fresh conversation at rest, the pointer on a fold, then scrolled:
+        // the page moves under a pointer that stays where it is.
+        let mut chat = conversation(4);
+        let mut moved = laid_out(&mut chat, &ui, None, None, now);
+        moved.show(moved.screen.most / 2);
+        frame(&mut moved, &mut chat, now);
+        let cell = fold_cell(&moved).expect("a fold in view");
+        moved.pointer = Some(cell);
+        frame(&mut moved, &mut chat, now);
+        let before = moved.ui.hover;
+        assert!(before.is_some(), "the pointer rests on a fold");
+        // Scrolling until the page under the pointer is another fold.
+        let (passes, after) = loop {
+            let top = moved.ui.top;
+            moved.scroll(-1);
+            assert!(moved.ui.top != top, "the conversation does not scroll");
+            let passes = frame(&mut moved, &mut chat, now);
+            // Another fold under the pointer, not nothing: the lift must show.
+            if moved.ui.hover.is_some_and(|now| Some(now) != before) {
+                break (passes, moved.ui.hover);
+            }
+        };
+        assert_eq!(
+            passes, 1,
+            "the page moved under the pointer, and is laid out once"
+        );
+        // What a full layout makes of that page: the same place, the same fold
+        // under the pointer, drawn from nothing (so it settles in two passes).
+        let reference = laid_out(&mut chat, &ui, moved.ui.top, Some(cell), now);
+        assert_eq!(reference.ui.hover, after, "the same fold under the pointer");
+        assert!(
+            reference.scratch.same_as(&moved.scratch),
+            "a row painted again must be the row a full layout would have drawn"
+        );
+        // And the lift is worth getting right: without it the page differs.
+        let plain = laid_out(&mut chat, &ui, moved.ui.top, None, now);
+        assert!(
+            !plain.scratch.same_as(&moved.scratch),
+            "the fold under the pointer is lifted at all"
+        );
+    }
 
     // How the mouse can be taken when it should not be: unset in tmux (the
     // terminal then cannot select to copy), or set to a value that is not

@@ -8,6 +8,10 @@
 use unicode_width::UnicodeWidthStr;
 
 use serde_json::Value;
+use uh_types::acp::meta::{
+    command_kind, skill_source, UnharnessedCommandListMeta, UNHARNESSED_META_NAMESPACE,
+};
+use uh_types::acp::types::AvailableCommand;
 
 use crate::canvas::Canvas;
 use crate::connect::Spot;
@@ -60,24 +64,62 @@ const TOLD: [(&str, &str, &str, &str); 3] = [
          already unfolded changes nothing; an unknown id is an error.",
     ),
 ];
-/// The screen's own commands: the name of each, the other names it goes
-/// by, and what it does.
-const OWN: [(&str, &[&str], &str); 7] = [
-    ("new", &[], "Starts a new conversation."),
+/// The screen's own commands, as the dispatcher knows them: the menu takes
+/// the name and the about from the table below, `submit` matches on this
+/// and runs it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Own {
+    New,
+    History,
+    Model,
+    Effort,
+    Todo,
+    Panel,
+    Settings,
+    Skills,
+    Btw,
+    Quit,
+}
+
+/// The screen's own commands: which one each is, the name of each, the other
+/// names it goes by, and what it does. The one list: the menu reads it, and
+/// so does the dispatcher (`runs`).
+const OWN: [(Own, &str, &[&str], &str); 10] = [
+    (Own::New, "new", &[], "Starts a new conversation."),
     (
+        Own::History,
         "history",
         &["resume"],
         "Opens a saved conversation of this folder.",
     ),
-    ("model", &[], "Chooses the model."),
-    ("effort", &[], "Sets the reasoning effort."),
-    ("todo", &[], "Shows the plan and its steps."),
+    (Own::Model, "model", &[], "Chooses the model."),
+    (Own::Effort, "effort", &[], "Sets the reasoning effort."),
+    (Own::Todo, "todo", &[], "Shows the plan and its steps."),
     (
+        Own::Panel,
+        "panel",
+        &[],
+        "Shows the kernel's servers and variables.",
+    ),
+    (
+        Own::Settings,
+        "settings",
+        &[],
+        "Shows the agent's settings, and writes them.",
+    ),
+    (
+        Own::Skills,
+        "skills",
+        &[],
+        "Shows the skills, and turns them on or off.",
+    ),
+    (
+        Own::Btw,
         "btw",
         &["side"],
         "Asks a side question without adding it to the session.",
     ),
-    ("quit", &["exit"], "Leaves Unharnessed."),
+    (Own::Quit, "quit", &["exit"], "Leaves Unharnessed."),
 ];
 /// What a skill takes after its name.
 const TAKES: &str = "instructions";
@@ -125,8 +167,8 @@ impl Command {
         match self.kind {
             Kind::Skill => names.extend(self.name.strip_prefix(SKILL)),
             Kind::Own => {
-                let own = OWN.iter().filter(|own| own.0 == self.name);
-                names.extend(own.flat_map(|own| own.1.iter().copied()));
+                let own = OWN.iter().filter(|own| own.1 == self.name);
+                names.extend(own.flat_map(|own| own.2.iter().copied()));
             }
             Kind::Command | Kind::Prompt => {}
         }
@@ -134,30 +176,46 @@ impl Command {
     }
 }
 
+/// What the agent says of a command, on one line and made safe to show.
+///
+/// The contract names the fields; this is only what the screen does with
+/// them: an escape sequence never reaches a row, and a word wrapped over
+/// two lines counts as one.
+fn saying(text: Option<&str>) -> Option<String> {
+    let said = clean(text?);
+    let said = said.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!said.is_empty()).then_some(said)
+}
+
 /// The commands an `available_commands_update` lists: the agent's
 /// commands, the prompt templates and the skills, in its order. Its
 /// built-in skills are its own business.
 #[must_use]
 pub(crate) fn listed(update: &Value) -> Vec<Command> {
-    let entries = update.get("availableCommands").and_then(Value::as_array);
-    let commands = entries.into_iter().flatten().filter_map(|entry| {
-        let meta = entry.pointer("/_meta/unharnessed");
-        let said = |from: Option<&Value>, key: &str| {
-            let said = clean(from?.get(key)?.as_str()?);
-            let said = said.split_whitespace().collect::<Vec<_>>().join(" ");
-            (!said.is_empty()).then_some(said)
-        };
-        if said(meta, "source").as_deref() == Some("builtin") {
+    // The update's own key is the envelope the chat lot dispatches on; the
+    // entries are the contract's, read one at a time so an entry it cannot
+    // read is left out rather than costing the list.
+    let entries = (update.get("availableCommands").and_then(Value::as_array))
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| serde_json::from_value::<AvailableCommand>(entry.clone()).ok());
+    let commands = (entries).filter_map(|entry| {
+        let meta = (entry.meta.get(UNHARNESSED_META_NAMESPACE)).and_then(|meta| {
+            serde_json::from_value::<UnharnessedCommandListMeta>(meta.clone()).ok()
+        });
+        if saying((meta.as_ref()).and_then(|meta| meta.source.as_deref())).as_deref()
+            == Some(skill_source::BUILTIN)
+        {
             return None;
         }
         // A name is one word: what follows it is written for the command.
-        let name = clean(entry.get("name")?.as_str()?);
+        let name = clean(&entry.name);
         if name.is_empty() || name.contains(char::is_whitespace) {
             return None;
         }
-        let kind = match said(meta, "kind").as_deref() {
-            Some("prompt") => Kind::Prompt,
-            Some("skill") => Kind::Skill,
+        let kind = match saying((meta.as_ref()).map(|meta| meta.kind.as_str())).as_deref() {
+            Some(command_kind::PROMPT) => Kind::Prompt,
+            Some(command_kind::SKILL) => Kind::Skill,
             _ => Kind::Command,
         };
         let told = (TOLD.iter()).find(|told| kind == Kind::Command && told.0 == name);
@@ -166,11 +224,13 @@ pub(crate) fn listed(update: &Value) -> Vec<Command> {
                 .map(|told| told.1.to_string())
                 .filter(|takes| !takes.is_empty()),
             // A template says what it takes itself.
-            Kind::Prompt => said(entry.get("input"), "hint"),
+            Kind::Prompt => {
+                (entry.input.as_ref()).and_then(|input| saying(Some(input.hint.as_str())))
+            }
             Kind::Skill | Kind::Own => Some(TAKES.to_string()),
         };
         let about = (told.map(|told| told.2.to_string()))
-            .or_else(|| said(Some(entry), "description"))
+            .or_else(|| saying(Some(entry.description.as_str())))
             .unwrap_or_else(|| {
                 match kind {
                     Kind::Prompt => "A prompt template: its text goes as your message.",
@@ -195,9 +255,9 @@ pub(crate) fn listed(update: &Value) -> Vec<Command> {
 /// screen's.
 #[must_use]
 pub(crate) fn with_own(agent: &[Command]) -> Vec<Command> {
-    let own = |name: &str| (OWN.iter()).any(|own| own.0 == name || own.1.contains(&name));
+    let own = |name: &str| (OWN.iter()).any(|own| own.1 == name || own.2.contains(&name));
     let agent = agent.iter().filter(|command| !own(&command.name)).cloned();
-    let own = OWN.iter().map(|(name, _, about)| Command {
+    let own = OWN.iter().map(|(_, name, _, about)| Command {
         name: (*name).to_string(),
         kind: Kind::Own,
         takes: None,
@@ -205,6 +265,19 @@ pub(crate) fn with_own(agent: &[Command]) -> Vec<Command> {
         whole: None,
     });
     agent.chain(own).collect()
+}
+
+/// Which of the screen's own a message runs: its exact name, with its `/`
+/// and nothing after it (`/new`, `/exit`), and this is what the dispatcher
+/// matches on, so a command added to the table and not handled there does
+/// not compile.
+#[must_use]
+pub(crate) fn runs(text: &str) -> Option<Own> {
+    let name = text.strip_prefix('/')?;
+    let named = |(own, known, other, _): &(Own, &str, &[&str], &str)| {
+        (*known == name || other.contains(&name)).then_some(*own)
+    };
+    OWN.iter().find_map(named)
 }
 
 /// What a message opens of the menu.
@@ -530,6 +603,9 @@ mod tests {
                 "model",
                 "effort",
                 "todo",
+                "panel",
+                "settings",
+                "skills",
                 "btw",
                 "quit"
             ]
@@ -571,7 +647,8 @@ mod tests {
             names("/re").unwrap(),
             ["review", "regoal", "skill:review", "history"]
         );
-        assert_eq!(names("/ti").unwrap(), ["skill:tidy"]);
+        // `/settings` has "ti" further in: it comes after the name that starts with it.
+        assert_eq!(names("/ti").unwrap(), ["skill:tidy", "settings"]);
         assert_eq!(names("/lou").unwrap(), ["skill:Loud"]);
         assert_eq!(names("/ex").unwrap(), ["quit"]);
         assert_eq!(names("/auto").unwrap(), Vec::<String>::new());

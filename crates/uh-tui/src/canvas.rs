@@ -18,7 +18,7 @@ struct Marks {
     underline: bool,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Cell {
     ch: char,
     more: Option<Arc<str>>,
@@ -42,47 +42,6 @@ impl Cell {
     }
 }
 
-/// Fold `v` into an FNV-style hash state.
-fn step(h: &mut u64, v: u64) {
-    *h ^= v;
-    *h = h.wrapping_mul(0x0000_0100_0000_01b3);
-}
-
-/// A cell's contribution to the page hash, from its place and its content.
-fn cell_hash(at: usize, cell: &Cell) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325_u64;
-    step(&mut h, at as u64);
-    step(&mut h, cell.ch as u64);
-    step(&mut h, u64::from(cell.tail));
-    step(&mut h, u64::from(cell.marks.bold));
-    step(&mut h, u64::from(cell.marks.italic));
-    step(&mut h, u64::from(cell.marks.underline));
-    step(&mut h, u64::from(cell.fg.0));
-    step(&mut h, u64::from(cell.fg.1));
-    step(&mut h, u64::from(cell.fg.2));
-    step(&mut h, u64::from(cell.bg.0));
-    step(&mut h, u64::from(cell.bg.1));
-    step(&mut h, u64::from(cell.bg.2));
-    match &cell.more {
-        Some(more) => {
-            step(&mut h, 1);
-            for byte in more.bytes() {
-                step(&mut h, u64::from(byte));
-            }
-        }
-        None => step(&mut h, 0),
-    }
-    h
-}
-
-/// The content hash of a whole page of cells.
-fn hash_cells(cells: &[Cell]) -> u64 {
-    cells
-        .iter()
-        .enumerate()
-        .fold(0_u64, |h, (at, cell)| h.wrapping_add(cell_hash(at, cell)))
-}
-
 pub(crate) struct Canvas {
     pub width: u16,
     pub height: u16,
@@ -90,37 +49,24 @@ pub(crate) struct Canvas {
     /// Whether every cell is still the blank page: lets `reset` skip a
     /// redundant full-grid fill when nothing was drawn since the last one.
     blank: bool,
-    /// A content hash of every cell, kept up to date as cells are written:
-    /// two pages of the same size and hash show the same cells, so a frame
-    /// is told from the last in O(1) instead of cell by cell.
-    hash: u64,
-}
-
-impl PartialEq for Canvas {
-    fn eq(&self, other: &Canvas) -> bool {
-        self.width == other.width && self.height == other.height && self.cells == other.cells
-    }
 }
 
 impl Canvas {
     /// A page of `width` by `height` cells.
     #[must_use]
     pub(crate) fn new(width: u16, height: u16) -> Canvas {
-        let cells = vec![Cell::blank(BG); usize::from(width) * usize::from(height)];
-        let hash = hash_cells(&cells);
         Canvas {
             width,
             height,
-            cells,
+            cells: vec![Cell::blank(BG); usize::from(width) * usize::from(height)],
             blank: true,
-            hash,
         }
     }
 
     /// Make this an all-blank page of `width` by `height`, keeping the cells
     /// already allocated when the size has not changed.
     pub(crate) fn reset(&mut self, width: u16, height: u16) {
-        let changed = if (self.width, self.height) != (width, height) {
+        if (self.width, self.height) != (width, height) {
             self.width = width;
             self.height = height;
             let cells = usize::from(width) * usize::from(height);
@@ -130,36 +76,20 @@ impl Canvas {
             self.cells.resize(cells, Cell::blank(BG));
             self.cells[..kept].fill(Cell::blank(BG));
             self.blank = true;
-            true
         } else if !self.blank {
             self.cells.fill(Cell::blank(BG));
             self.blank = true;
-            true
-        } else {
-            false
-        };
-        // The fill above is already a full pass over the cells, so the hash
-        // is rebuilt there for free; an untouched blank page keeps its hash.
-        if changed {
-            self.hash = hash_cells(&self.cells);
         }
     }
 
-    /// Whether `other` shows the same page: the same size and, by the content
-    /// hash kept as cells are written, the same cells. O(1), so an unchanged
-    /// frame is not compared cell by cell.
+    /// Whether `other` shows the same page: the same size and the same cells.
     pub(crate) fn same_as(&self, other: &Canvas) -> bool {
-        self.width == other.width && self.height == other.height && self.hash == other.hash
+        self.width == other.width && self.height == other.height && self.cells == other.cells
     }
 
-    /// Write `cell` at `at`, keeping the content hash in step.
+    /// Write `cell` at `at`.
     fn set(&mut self, at: usize, cell: Cell) {
-        let before = cell_hash(at, &self.cells[at]);
         self.cells[at] = cell;
-        self.hash = self
-            .hash
-            .wrapping_sub(before)
-            .wrapping_add(cell_hash(at, &self.cells[at]));
     }
 
     fn at(&self, x: u16, y: u16) -> Option<usize> {
@@ -200,12 +130,7 @@ impl Canvas {
         self.blank = false;
         for x in from..to.min(self.width) {
             if let Some(at) = self.at(x, y) {
-                let before = cell_hash(at, &self.cells[at]);
                 self.cells[at].bg = self.cells[at].bg.mix(rgb, alpha);
-                self.hash = self
-                    .hash
-                    .wrapping_sub(before)
-                    .wrapping_add(cell_hash(at, &self.cells[at]));
             }
         }
     }
@@ -230,16 +155,10 @@ impl Canvas {
             }
             let Some(at) = self.at(x, y) else { break };
             if let Some((tint, strength)) = glyph.ink.bg {
-                for i in at..at + usize::from(cells) {
-                    let before = cell_hash(i, &self.cells[i]);
-                    self.cells[i].bg = self.cells[i].bg.mix(tint, strength * alpha);
-                    self.hash = self
-                        .hash
-                        .wrapping_sub(before)
-                        .wrapping_add(cell_hash(i, &self.cells[i]));
+                for cell in &mut self.cells[at..at + usize::from(cells)] {
+                    cell.bg = cell.bg.mix(tint, strength * alpha);
                 }
             }
-            let before = cell_hash(at, &self.cells[at]);
             {
                 let cell = &mut self.cells[at];
                 cell.ch = glyph.ch;
@@ -260,10 +179,6 @@ impl Canvas {
                     },
                 );
             }
-            self.hash = self
-                .hash
-                .wrapping_sub(before)
-                .wrapping_add(cell_hash(at, &self.cells[at]));
             x += cells;
         }
     }
@@ -347,13 +262,8 @@ impl Canvas {
         for (y, from, to) in Self::selection_rows(x1, y1, x2, y2, self.width, self.height) {
             for x in from..to {
                 if let Some(at) = self.at(x, y) {
-                    let before = cell_hash(at, &self.cells[at]);
                     let cell = &mut self.cells[at];
                     std::mem::swap(&mut cell.fg, &mut cell.bg);
-                    self.hash = self
-                        .hash
-                        .wrapping_sub(before)
-                        .wrapping_add(cell_hash(at, &self.cells[at]));
                 }
             }
         }
@@ -361,11 +271,20 @@ impl Canvas {
     }
 
     /// The screen into ratatui's buffer, in the colours the terminal has.
+    ///
+    /// The whole grid is written. A row could be left alone where the buffer
+    /// already holds it, but the buffer is not ours to presume on: ratatui
+    /// resets it (a resize, a terminal made again), and a row skipped then is
+    /// never drawn — the screen goes black but for what changes. ratatui's
+    /// own flush is the diff that spares the terminal; this copy is cheap.
     pub(crate) fn render(&self, buffer: &mut Buffer, depth: Depth) {
         let area = buffer.area;
         // Reused across cells so a glyph with trailing marks needs no fresh
         // String per cell; the common single-char case skips it entirely.
         let mut symbol = [0u8; 64];
+        // The style of the last cell, with the ink it was built from: a row
+        // is long runs of one ink, so the style of a run is built once.
+        let mut run: Option<(Rgb, Rgb, Marks, Style)> = None;
         for y in 0..self.height.min(area.height) {
             for x in 0..self.width.min(area.width) {
                 let Some(at) = self.at(x, y) else { continue };
@@ -378,10 +297,6 @@ impl Canvas {
                     target.reset();
                     continue;
                 }
-                let mut modifier = Modifier::empty();
-                modifier.set(Modifier::BOLD, cell.marks.bold);
-                modifier.set(Modifier::ITALIC, cell.marks.italic);
-                modifier.set(Modifier::UNDERLINED, cell.marks.underline);
                 if let Some(more) = &cell.more {
                     let mut used = cell.ch.encode_utf8(&mut symbol).len();
                     let extra = more.as_bytes();
@@ -399,12 +314,26 @@ impl Canvas {
                 } else {
                     target.set_char(cell.ch);
                 }
-                target.set_style(
-                    Style::new()
-                        .fg(depth.color(cell.fg))
-                        .bg(depth.color(cell.bg))
-                        .add_modifier(modifier),
-                );
+                let style = match run {
+                    Some((fg, bg, marks, style))
+                        if fg == cell.fg && bg == cell.bg && marks == cell.marks =>
+                    {
+                        style
+                    }
+                    _ => {
+                        let mut modifier = Modifier::empty();
+                        modifier.set(Modifier::BOLD, cell.marks.bold);
+                        modifier.set(Modifier::ITALIC, cell.marks.italic);
+                        modifier.set(Modifier::UNDERLINED, cell.marks.underline);
+                        let style = Style::new()
+                            .fg(depth.color(cell.fg))
+                            .bg(depth.color(cell.bg))
+                            .add_modifier(modifier);
+                        run = Some((cell.fg, cell.bg, cell.marks, style));
+                        style
+                    }
+                };
+                target.set_style(style);
             }
         }
     }
@@ -412,14 +341,20 @@ impl Canvas {
 
 #[cfg(test)]
 mod tests {
+    use ratatui::buffer::Buffer;
+    use ratatui::layout::Rect;
+    use ratatui::style::Style;
+
     use super::{Canvas, BG, INK};
+    use crate::text::{glyphs, Ink};
+    use crate::theme::{Depth, RAISED};
 
     fn page() -> Canvas {
         let mut canvas = Canvas::new(8, 3);
         for (y, row) in ["abcdefgh", "ijklmnop", "qrstuvwx"].iter().enumerate() {
             for (x, ch) in row.chars().enumerate() {
-                let at = canvas.at(u16::try_from(x).unwrap_or(0), u16::try_from(y).unwrap_or(0));
-                if let Some(at) = at {
+                let (x, y) = (u16::try_from(x).unwrap_or(0), u16::try_from(y).unwrap_or(0));
+                if let Some(at) = canvas.at(x, y) {
                     canvas.cells[at].ch = ch;
                 }
             }
@@ -448,6 +383,79 @@ mod tests {
         assert_eq!(canvas.text(3, 1, 3, 1), "l");
         assert_eq!(canvas.text(6, 0, 99, 99), "gh\nijklmnop\nqrstuvwx");
         assert_eq!(canvas.text(99, 99, 6, 0), "gh\nijklmnop\nqrstuvwx");
+    }
+
+    // A write that leaves its row looking unchanged makes `same_as` call two
+    // different pages the same, and the terminal keeps the frame before it:
+    // so each way of writing is checked, and a write that changes no colour
+    // must still compare equal, or every frame would be written again.
+    #[test]
+    fn every_write_shows_up_when_the_next_frame_is_compared() {
+        let one = Canvas::new(8, 3);
+        let blank = Canvas::new(8, 3);
+
+        let mut written = Canvas::new(8, 3);
+        assert!(written.same_as(&blank), "two blank pages");
+        written.put(1, 1, 8, &glyphs("ab", Ink::text(), 0), 1.0);
+        assert!(!written.same_as(&blank), "a glyph written");
+
+        let mut filled = Canvas::new(8, 3);
+        assert!(filled.same_as(&blank));
+        filled.fill(2, 0, 8, RAISED, 1.0);
+        assert!(!filled.same_as(&blank), "a row's background filled");
+
+        // A fill at full transparency changes nothing on the screen, and the
+        // page it leaves is the blank one.
+        let mut faint = Canvas::new(8, 3);
+        assert!(faint.same_as(&blank));
+        faint.fill(2, 0, 8, RAISED, 0.0);
+        assert!(faint.same_as(&blank), "a fill that changed no colour");
+
+        let mut wiped = Canvas::new(8, 3);
+        wiped.put(1, 1, 8, &glyphs("ab", Ink::text(), 0), 1.0);
+        assert!(!wiped.same_as(&blank));
+        wiped.wipe(1, 1, 8);
+        assert!(wiped.same_as(&blank), "the row wiped back to blanks");
+
+        let mut lit = page();
+        let plain = page();
+        assert!(lit.same_as(&plain));
+        lit.highlight(0, 1, 2, 2);
+        assert!(!lit.same_as(&plain), "a selection marked");
+
+        // A page reset to blank is a blank page, whatever size it had.
+        let mut resized = Canvas::new(4, 2);
+        resized.put(0, 0, 4, &glyphs("abcd", Ink::text(), 0), 1.0);
+        resized.reset(8, 3);
+        assert!(resized.same_as(&blank), "reset to the size of a blank page");
+        assert!(one.same_as(&Canvas::new(8, 3)));
+    }
+
+    // The buffer is not ours to presume on. ratatui resets it when it resizes,
+    // and a terminal made again starts blank: a frame that wrote only the rows
+    // that changed left the rest of the page off the screen, and the report was
+    // a screen gone black but for the row the caret sat on. So a frame writes
+    // every cell, whatever the buffer held before.
+    #[test]
+    fn a_frame_writes_every_cell_whatever_the_buffer_held() {
+        let mut next = page();
+        // Row 1 of the page changes: rows 0 and 2 do not.
+        next.put(0, 1, 8, &glyphs("ZZZZ", Ink::text(), 0), 1.0);
+        let area = Rect::new(0, 0, 8, 3);
+
+        let mut full = Buffer::empty(area);
+        next.render(&mut full, Depth::True);
+
+        let mut blank = Buffer::empty(area);
+        next.render(&mut blank, Depth::True);
+        assert_eq!(blank, full, "a blank buffer takes the whole page");
+
+        // A buffer holding another page, and one holding text of its own.
+        let mut stale = Buffer::empty(area);
+        page().render(&mut stale, Depth::True);
+        stale.set_string(0, 0, "XXXXXXXX", Style::default());
+        next.render(&mut stale, Depth::True);
+        assert_eq!(stale, full, "a stale buffer takes the whole page");
     }
 
     #[test]

@@ -4,8 +4,8 @@
 use crate::canvas::Canvas;
 use crate::connect::Spot;
 use crate::fold::Fold;
-use crate::kernel::{Command, Kernel, Phase, Variable, LEAVE};
-use crate::line::{cells, Line};
+use crate::kernel::{Command, Job, Kernel, Phase, Variable, LEAVE};
+use crate::line::{cells, Lift, Line};
 use crate::motion::{breathe, progress, FADE_IN};
 use crate::text::{fit, glyphs, width, wrap, wrap_hard, Glyph, Ink};
 use crate::theme::{ACCENT, BG, INK, RAISED, RAISED_2};
@@ -13,7 +13,7 @@ use crate::theme::{ACCENT, BG, INK, RAISED, RAISED_2};
 use crate::view::{CLOSE_PANEL, END, OPEN_PANEL};
 
 use super::super::hit::Hit;
-use super::{folded, joined, lifted, took, Area, Ui};
+use super::{folded, joined, lifted_row, took, Area, Head, Ui};
 
 struct Mark {
     row: usize,
@@ -69,11 +69,17 @@ fn panel_rows(kernel: &Kernel, ui: &Ui, inner: usize, now: f64) -> (Vec<Line>, V
         lines.push(title("Background Python jobs"));
         lines.push(Line::blank());
         for job in &kernel.jobs {
-            let label = format!(
-                "{}  {}  #{}  {}ms",
-                job.id, job.status, job.source_index, job.duration_ms
-            );
-            lines.push(Line::of(glyphs(&label, Ink::faint(), 0)));
+            let (row, spot) = job_line(job, ui, inner, now);
+            let at = lines.len();
+            if let Some((from, to, spot)) = spot {
+                marks.push(Mark {
+                    row: at,
+                    from,
+                    to,
+                    spot,
+                });
+            }
+            lines.push(Line::of(row));
         }
         lines.push(Line::blank());
     }
@@ -123,10 +129,10 @@ pub(super) fn panel(
     ui: &Ui,
     area: (u16, u16, u16, u16),
     now: f64,
-) -> (Vec<Hit>, Vec<Area>, usize) {
+) -> (Vec<Hit>, Vec<Area>, usize, Vec<Head>) {
     let (x, y, w, h) = area;
     if h < 4 || w < 12 {
-        return (Vec::new(), Vec::new(), 0);
+        return (Vec::new(), Vec::new(), 0, Vec::new());
     }
     let (lines, marks) = panel_rows(kernel, ui, usize::from(w - 4), now);
     // With more rows than the panel has, its last one is kept to say how
@@ -163,6 +169,7 @@ pub(super) fn panel(
         canvas.line(x + 2, y + 1 + cells(rows), w - 4, &more.faded(shown));
     }
     let mut hits = Vec::new();
+    let mut heads: Vec<Head> = Vec::new();
     for (row, line) in lines.into_iter().enumerate().skip(top).take(rows) {
         let y = y + 1 + cells(row - top);
         if let Some(fold) = line.fold {
@@ -173,7 +180,14 @@ pub(super) fn panel(
                 fold,
             });
         }
-        canvas.line(x + 2, y, w - 4, &line.faded(shown));
+        // The pointer resting on a row lifts it as it is painted, so a row is
+        // the same whether it is under the pointer or not.
+        let line = line.faded(shown);
+        let lifted = lifted_row(&line, ui.hover);
+        canvas.line(x + 2, y, w - 4, lifted.as_ref().unwrap_or(&line));
+        if line.fold.is_some() {
+            heads.push((x + 2, y, w - 4, line));
+        }
     }
     let mut spots: Vec<Area> = (marks.into_iter())
         .filter(|mark| (top..top + rows).contains(&mark.row))
@@ -190,7 +204,7 @@ pub(super) fn panel(
         to: x + w,
         spot: close,
     });
-    (hits, spots, most)
+    (hits, spots, most, heads)
 }
 
 /// The kernel's panel, closed: a rail at the screen's edge, with on top
@@ -240,6 +254,56 @@ fn inset(rows: impl IntoIterator<Item = Vec<Glyph>>, inner: usize) -> impl Itera
         .into_iter()
         .map(move |row| Line::at(1, fit(row, inner.saturating_sub(2))).on(BG, 0, inner));
     std::iter::once(Line::blank()).chain(rows)
+}
+
+/// A background Python job: its mark, its handle, its state, where it came
+/// from and how long it has run; while it can still be stopped, what stops it
+/// at the row's end. `_unharnessed/kernel/kill` takes its `bg:<n>` handle
+/// (`crates/uh-daemon/src/acp/kernel.rs:411`), the same id the list carries, so
+/// the row is one click from the stop — the row is what the user means.
+fn job_line(
+    job: &Job,
+    ui: &Ui,
+    inner: usize,
+    now: f64,
+) -> (Vec<Glyph>, Option<(usize, usize, Spot)>) {
+    let live = matches!(job.status.as_str(), "queued" | "running");
+    let mark = if live {
+        glyphs("●", Ink::accent().alpha(0.4 + 0.6 * breathe(now)), 0)
+    } else {
+        glyphs("●", Ink::faint(), 0)
+    };
+    let kill = Spot::Kill(job.id.clone());
+    let end = if live {
+        let ink = if ui.over.as_ref() == Some(&kill) {
+            Ink::text()
+        } else {
+            Ink::faint()
+        };
+        joined([glyphs(" ", Ink::faint(), 0), glyphs(END, ink, 0)])
+    } else {
+        Vec::new()
+    };
+    let label = format!(
+        "{}  {}  #{}  {}ms",
+        job.id, job.status, job.source_index, job.duration_ms
+    );
+    let end_w = width(&end);
+    let room = inner.saturating_sub(2 + end_w);
+    let text = fit(glyphs(&label, Ink::of(INK, 0.7), 0), room);
+    let gap = inner.saturating_sub(2 + width(&text) + end_w);
+    let at = 2 + width(&text) + gap;
+    let row = joined([
+        mark,
+        glyphs(" ", Ink::faint(), 0),
+        text,
+        glyphs(&" ".repeat(gap), Ink::faint(), 0),
+        end,
+    ]);
+    // The cell before the mark and the one after take the click too, as a
+    // command's do.
+    let spot = live.then(|| (at.saturating_sub(2), (at + end_w).min(inner), kill));
+    (row, spot)
 }
 
 /// The cells a command's text keeps before a second port shows beside it.
@@ -320,9 +384,11 @@ fn command_lines(
         glyphs(&" ".repeat(gap), Ink::faint(), 0),
         right,
     ]);
-    let head = Line::of(lifted(row, ui.hover == Some(fold)))
+    let words = row.len();
+    let head = Line::of(row)
         .faded(alpha)
-        .heads(fold);
+        .heads(fold)
+        .lifts(Lift::Words(words));
     let open = ui.folds.amount(fold, ui.wall, 0.0);
     if open <= 0.0 {
         return (vec![head], spots);
@@ -368,9 +434,11 @@ fn variable_lines(variable: &Variable, ui: &Ui, inner: usize, now: f64) -> Vec<L
     let name = fit(name, room);
     let gap = inner.saturating_sub(width(&name) + width(&kind));
     let row = joined([name, glyphs(&" ".repeat(gap), Ink::faint(), 0), kind]);
-    let head = Line::of(lifted(row, ui.hover == Some(fold)))
+    let words = row.len();
+    let head = Line::of(row)
         .faded(alpha)
-        .heads(fold);
+        .heads(fold)
+        .lifts(Lift::Words(words));
     let open = ui.folds.amount(fold, ui.wall, 0.0);
     if open <= 0.0 {
         return vec![head];

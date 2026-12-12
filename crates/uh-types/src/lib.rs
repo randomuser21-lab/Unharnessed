@@ -18,6 +18,7 @@
 //! parsed JSON - value equality, not byte equality: key order is not
 //! preserved across a rewrite.
 
+pub mod acp;
 pub mod ai;
 pub mod memory_release;
 pub mod platform;

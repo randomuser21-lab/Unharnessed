@@ -26,7 +26,7 @@
 //!
 //! Keys are the file's dotted paths (`compaction.enabled`).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde_json::{json, Map, Value};
@@ -217,6 +217,9 @@ pub(super) async fn handle_request(
         move || {
             let mut settings = SettingsManager::create(cwd.as_path(), agent_dir.as_path());
             if let Some((key, value)) = write {
+                if key == "imageModel" {
+                    check_image_model(agent_dir.as_path(), value.as_ref())?;
+                }
                 let path: Vec<&str> = key.split('.').collect();
                 settings
                     .set_global_value(&path, value.as_ref())
@@ -284,6 +287,46 @@ fn parse_set(params: &Value) -> Result<(&'static str, Option<Value>), String> {
 }
 
 /// Each group needs a model and a text, or it would never reach a prompt.
+/// `imageModel` names a model of `models.toml`, and one that reads images.
+///
+/// The shape of the value is checked with the other keys; this is the part a
+/// shape cannot tell. Without it the row took any string, so a mistyped
+/// provider or model id was stored and every prompt that carried an image was
+/// left with no image model and nothing said about it.
+///
+/// A catalog that does not load cannot judge: the error is the load's, the
+/// settings screen shows it above the rows, and the write goes through as it
+/// always did — refusing would turn a broken `models.toml` into a settings
+/// screen that cannot be used to say so.
+fn check_image_model(agent_dir: &Path, value: Option<&Value>) -> Result<(), String> {
+    let Some(reference) = value.and_then(Value::as_str) else {
+        return Ok(());
+    };
+    let Some(pair) = uh_types::acp::config_options::ModelPair::from_reference(reference) else {
+        return Err(format!(
+            "imageModel takes a provider/model reference, not `{reference}`"
+        ));
+    };
+    let registry = uh_core::models::ModelRegistry::create(
+        uh_core::auth::AuthStorage::create(agent_dir),
+        agent_dir.join("models.toml"),
+    );
+    if registry.get_error().is_some() {
+        return Ok(());
+    }
+    let Some(model) = registry
+        .get_all()
+        .iter()
+        .find(|model| model.provider == pair.provider && model.id == pair.model)
+    else {
+        return Err(format!("{reference} is not one of models.toml's models"));
+    };
+    if !model.input.contains(&uh_types::ai::ModelInput::Image) {
+        return Err(format!("{reference} does not read images"));
+    }
+    Ok(())
+}
+
 /// The models are `provider/model-id` references, trimmed, each once.
 fn check_model_instructions(value: &Value) -> Result<Value, String> {
     let groups = value
@@ -414,6 +457,69 @@ mod tests {
     use uh_core::settings::{InMemorySettingsStorage, SettingsScope, SettingsStorage};
 
     use super::*;
+
+    /// Nothing in `models.toml` and the catalog the image model row takes.
+    fn agent_dir_with(models: &str) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("models.toml"), models).unwrap();
+        dir
+    }
+
+    const MODELS: &str = r#"
+[providers.faux]
+base_url = "http://127.0.0.1:1/v1"
+api = "openai-completions"
+api_key = "k"
+
+[[providers.faux.models]]
+id = "faux-1"
+input = ["text"]
+
+[[providers.faux.models]]
+id = "faux-vision"
+input = ["text", "image"]
+"#;
+
+    // How the `imageModel` row can be wrong, and must be refused: a model id
+    // with no provider, a provider the catalog does not hold, a model id it
+    // does not hold, and a model that is there but reads no images. A catalog
+    // that does not load cannot judge, and the write goes through.
+    #[test]
+    fn the_image_model_row_names_a_model_that_reads_images() {
+        let dir = agent_dir_with(MODELS);
+        let check = |value: &str| check_image_model(dir.path(), Some(&json!(value)));
+
+        assert!(
+            check("faux/faux-vision").is_ok(),
+            "a model that reads images"
+        );
+        assert_eq!(
+            check("faux-1"),
+            Err("imageModel takes a provider/model reference, not `faux-1`".to_string())
+        );
+        assert_eq!(
+            check("other/faux-vision"),
+            Err("other/faux-vision is not one of models.toml's models".to_string())
+        );
+        assert_eq!(
+            check("faux/typo"),
+            Err("faux/typo is not one of models.toml's models".to_string())
+        );
+        assert_eq!(
+            check("faux/faux-1"),
+            Err("faux/faux-1 does not read images".to_string())
+        );
+        assert!(
+            check_image_model(dir.path(), Some(&Value::Null)).is_ok(),
+            "cleared"
+        );
+
+        let broken = agent_dir_with("this is not toml [");
+        assert!(
+            check_image_model(broken.path(), Some(&json!("faux/faux-vision"))).is_ok(),
+            "a catalog that does not load cannot judge"
+        );
+    }
 
     fn storage_with(global: &str, project: Option<&str>) -> Arc<dyn SettingsStorage> {
         let storage: Arc<dyn SettingsStorage> = Arc::new(InMemorySettingsStorage::default());

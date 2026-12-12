@@ -7,6 +7,10 @@ description = "The terminal UI."
 
 [dependencies]
 base64 = "0.22"
+# The agent's answers are read once into the shapes it promises
+# (`serde_json::from_value`): a field it renames then costs a type error in
+# this crate rather than a key silently left unread.
+serde = { workspace = true }
 serde_json = { workspace = true }
 tracing = { workspace = true }
 # The terminal: its double buffer (only the cells that changed are written)
@@ -22,6 +26,8 @@ ignore = "0.4"
 url = "2"
 # The thread plan model (`todos`), read back for the `/todo` panel.
 uh-core = { path = "../uh-core" }
+# The ACP wire contract (`uh_types::acp`), typed on both ends of it.
+uh-types = { path = "../uh-types" }
 
 [lints]
 workspace = true

@@ -49,6 +49,84 @@ pub enum UnharnessedOutcome {
     Error,
 }
 
+/// What the ipython tool reported beyond its text: the attachments a cell put
+/// into context, how many diffs it displayed, and the exception it raised.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnharnessedIpythonMeta {
+    /// One row per attachment: its type, its path and its size in bytes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<IpythonAttachment>,
+    /// How many diffs the cell displayed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_count: Option<u64>,
+    /// The exception a failed cell raised, by name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_ename: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IpythonAttachment {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// The decoded size, not the base64 text's length.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<u64>,
+}
+
+/// What the client puts under `_meta.unharnessedTui` when it sends a prompt:
+/// the names of the images it pasted, and whether the prompt is a side
+/// question (`/btw`) that leaves the session log alone.
+///
+/// The screen writes this and the daemon reads it, so it is a wire contract
+/// like the rest of `_meta`, not the client's private bookkeeping.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnharnessedTuiMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub images: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub side: Option<bool>,
+}
+
+/// The namespace key of the client's own `_meta` payload.
+pub const UNHARNESSED_TUI_NAMESPACE: &str = "unharnessedTui";
+
+/// What a listed slash command is: the agent's own command, a prompt template,
+/// or a skill.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnharnessedCommandListMeta {
+    pub kind: String,
+    /// For a skill: where it was found (`builtin`, `user`, `project`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+}
+
+/// The `_meta` of one listed command (`{ unharnessed: { kind, source? } }`).
+#[must_use]
+pub fn command_list_meta(command: &UnharnessedCommandListMeta) -> Value {
+    json!({ UNHARNESSED_META_NAMESPACE: command })
+}
+
+/// The `kind` values a listed command carries.
+pub mod command_kind {
+    pub const COMMAND: &str = "command";
+    pub const PROMPT: &str = "prompt";
+    pub const SKILL: &str = "skill";
+}
+
+/// The `source` values a listed skill carries: the agent's own, the user's,
+/// a folder it reads, or the project's.
+pub mod skill_source {
+    pub const BUILTIN: &str = "builtin";
+    pub const USER: &str = "user";
+    pub const FOLDER: &str = "folder";
+    pub const PROJECT: &str = "project";
+}
+
 /// The unharnessed payload under the `_meta` namespace key.
 ///
 /// `prompt_turn_id` is allocated when ACP accepts a prompt, never inferred
@@ -77,8 +155,8 @@ pub struct UnharnessedSessionMeta {
     /// Rich kernel output reported by the ipython tool (attachments the cell
     /// loaded into context, the number of diffs it displayed, the exception
     /// it raised).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub ipython: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipython: Option<UnharnessedIpythonMeta>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compaction: Option<UnharnessedCompactionMeta>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -121,7 +199,12 @@ pub struct UnharnessedSessionMeta {
 
 /// One journaled compression block, as an event: ids and token counts only, so
 /// a block's summary (which is context, not an event) never rides here.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// The counts default because a fold is also announced in part — a block that
+/// opened (`blockId`, `expanded`) before its summary and its numbers exist — and
+/// a screen that could only read the full event would drop the opening. `summary`,
+/// `expanded` and `coverageRefs` are the parts an opening carries.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UnharnessedContextFoldMeta {
     pub block_id: String,
@@ -129,15 +212,34 @@ pub struct UnharnessedContextFoldMeta {
     /// Two `compress` calls in one turn used to publish two
     /// indistinguishable `context_fold` events; this is the key that ties
     /// each one to its call, its receipt and its block row.
+    ///
+    /// Defaulted because a fold is also announced in part: the opening
+    /// (`blockId`, `expanded`) names no call, and an event that dropped out
+    /// whole for the want of one field would leave the block unreadable.
+    #[serde(default)]
     pub run_id: String,
     /// The covered rows' persisted refs, in branch order.
+    #[serde(default)]
     pub refs: Vec<String>,
     /// The covered rows' token estimate.
+    #[serde(default)]
     pub tokens_before: u64,
     /// The summary's token estimate.
+    #[serde(default)]
     pub tokens_after: u64,
     /// `tokensBefore - tokensAfter`.
+    #[serde(default)]
     pub gain: u64,
+    /// The block's summary, once it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    /// Whether the block shows unfolded: an opening says so, a journaled block
+    /// says nothing and reads as folded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expanded: Option<bool>,
+    /// The rows the block covers, when the event names them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub coverage_refs: Vec<String>,
 }
 
 /// A nudge that fired: its band as the threshold it is (`45`, `75`) and the
@@ -193,6 +295,20 @@ pub struct UnharnessedSavedMeta {
     pub session_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
+}
+
+/// The `origin` values a turn start carries.
+pub mod turn_origin {
+    /// The user's own prompt.
+    pub const PROMPT: &str = "prompt";
+    /// A wake: a detached `bash()` finished, or a quota reset (`wake` says
+    /// which).
+    pub const WAKE: &str = "wake";
+    /// A side question (`/btw`): answered, but not written to the session log.
+    pub const SIDE: &str = "side";
+    /// A message steered into the running turn (`_unharnessed/session/steer`)
+    /// joined it here.
+    pub const STEER: &str = "steer";
 }
 
 /// What the session has used, for the panel's context gauge: published
@@ -260,8 +376,8 @@ pub struct UnharnessedThinkingMeta {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UnharnessedTurnStartMeta {
-    /// `prompt`, `wake`, or `steer`: a message steered into the running
-    /// turn (`_unharnessed/session/steer`) joined it here.
+    /// What started the turn: [`turn_origin`]'s four values -- a prompt, a
+    /// wake, a side question (`/btw`), or a message steered into the turn.
     pub origin: String,
     /// What woke the agent: `bash` (a detached `bash()` finished) or `quota`
     /// (a provider usage limit reset).
@@ -310,26 +426,71 @@ pub struct UnharnessedCompactionMeta {
 }
 
 /// Wrap an unharnessed payload in its namespaced `_meta` envelope.
+#[must_use]
 pub fn unharnessed_meta(payload: &UnharnessedSessionMeta) -> Value {
     json!({ UNHARNESSED_META_NAMESPACE: payload })
 }
 
 /// What a `model` picker value is, beyond its label: the client shows the
 /// context window, the input kinds and the price beside the name.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+///
+/// Every field is optional, and that is the point: the picker's value carries
+/// these details when the catalog has them and nothing when it does not, and a
+/// choice with no details at all is still a model the user can pick (its
+/// `["provider", "id"]` pair names it). A required field here would make the
+/// whole menu unreadable the first time a catalog omitted one.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UnharnessedModelMeta {
-    pub id: String,
-    pub name: String,
-    pub provider: String,
-    pub context_window: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
     /// `text`, `image`.
-    pub input: Vec<uh_types::ai::ModelInput>,
-    /// Dollars per million tokens.
-    pub cost: uh_types::ai::ModelCost,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<Vec<crate::ai::ModelInput>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost: Option<ModelPrice>,
+}
+
+/// Dollars per million tokens, as a picker value carries them.
+///
+/// Not [`crate::ai::ModelCost`]: that one is the catalog's, where all four
+/// prices are known and required. A picker value may carry the two a catalog
+/// always has and leave the cache prices out, so they default here rather than
+/// loosening the catalog's type and silently accepting a half-read `models.toml`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelPrice {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<crate::JsNumber>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<crate::JsNumber>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read: Option<crate::JsNumber>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write: Option<crate::JsNumber>,
+}
+
+impl ModelPrice {
+    /// The catalog's four prices, as a picker value carries them.
+    #[must_use]
+    pub fn of(cost: &crate::ai::ModelCost) -> ModelPrice {
+        ModelPrice {
+            input: Some(cost.input),
+            output: Some(cost.output),
+            cache_read: Some(cost.cache_read),
+            cache_write: Some(cost.cache_write),
+        }
+    }
 }
 
 /// The `_meta` of one `model` picker value (`{ unharnessed: { model } }`).
+#[must_use]
 pub fn model_meta(model: &UnharnessedModelMeta) -> Value {
     json!({ UNHARNESSED_META_NAMESPACE: { "model": model } })
 }
