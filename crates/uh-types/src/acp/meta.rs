@@ -118,10 +118,12 @@ pub mod command_kind {
     pub const SKILL: &str = "skill";
 }
 
-/// The `source` values a listed skill carries.
+/// The `source` values a listed skill carries: the agent's own, the user's,
+/// a folder it reads, or the project's.
 pub mod skill_source {
     pub const BUILTIN: &str = "builtin";
     pub const USER: &str = "user";
+    pub const FOLDER: &str = "folder";
     pub const PROJECT: &str = "project";
 }
 
