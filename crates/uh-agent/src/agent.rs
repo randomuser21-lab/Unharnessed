@@ -8,7 +8,7 @@
 use std::sync::{Arc, Mutex};
 
 use crate::abort::AbortSignal;
-use crate::agent_loop::{AgentLoopConfig, GetContinuationMessagesFn, ShouldStopAfterTurnFn};
+use crate::agent_loop::{AgentLoopConfig, ShouldStopAfterTurnFn};
 use crate::stream::StreamFn;
 use crate::types::{AgentEvent, AgentMessage, AgentTool, Model, ThinkingLevel, ToolExecutionMode};
 
@@ -264,19 +264,6 @@ impl Agent {
     #[must_use]
     pub fn follow_up_mode(&self) -> QueueMode {
         self.inner.follow_up_queue.lock().unwrap().mode
-    }
-
-    /// Install or replace the natural-turn-end continuation hook (TS
-    /// `_installAgentContinuationHook`'s seam: the embedding that owns the
-    /// continuation policy wires it after the agent exists).
-    /// `None` uninstalls the hook; the loop's natural stop returns.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the `get_continuation_messages` mutex is poisoned (another
-    /// thread panicked while holding it).
-    pub fn set_continuation_hook(&self, hook: Option<GetContinuationMessagesFn>) {
-        *self.inner.get_continuation_messages.lock().unwrap() = hook;
     }
 
     /// Install or replace the after-turn stop hook (read at each run's

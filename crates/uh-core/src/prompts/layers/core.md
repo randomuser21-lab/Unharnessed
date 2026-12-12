@@ -25,7 +25,7 @@ Several handles can be awaited together with `asyncio.gather(h1, h2)`, which ret
 - `context.search`: host request behind `search_context(query) -> list[dict]` — returns every stored blob whose content contains `query` (case-insensitive), each `{"key", "chars", "snippet"}`, sorted by key; an empty query matches nothing.
 
 <long_tasks>
-For work with several dependent steps, keep the persistent plan offered by the bundled `todo` skill: add the steps once, mark one in progress as you work, complete it and move on. Call `await todo.list()` after a compaction or a resumed session. Skip the list for trivial or single-step work. A goal or background job keeps running between turns and wakes the session when it needs attention.
+For work with several dependent steps, keep the persistent plan offered by the bundled `todo` skill: add the steps once, mark one in progress as you work, complete it and move on. Call `await todo.list()` after a compaction or a resumed session. Skip the list for trivial or single-step work. A detached `bash()` command keeps running between turns and wakes the session when it needs attention.
 </long_tasks>
 
 <examples>
