@@ -11,10 +11,6 @@ use crate::args::declared_flags;
 /// Prompt value flags whose text may look like a long option.
 const PROMPT_VALUE_FLAGS: [&str; 2] = ["--system-prompt", "--append-system-prompt"];
 
-/// Flags that mark a one-shot prompt run; their positional is a message.
-pub const PROMPT_RUN_FLAGS: [&str; 4] =
-    ["--print", "-p", "--system-prompt", "--append-system-prompt"];
-
 /// The set of long/short spellings for every flag that consumes a value token,
 /// derived from the clap `Cli` surface (including `--resume`/`-r`).
 fn value_flag_spellings() -> &'static HashSet<String> {
@@ -102,10 +98,6 @@ fn parse_short_cluster(arg: &str) -> Option<ShortCluster> {
 
 /// True when `arg` is a short cluster carrying `short` as a boolean short
 /// (a short after `-r` is part of its value, not a flag).
-fn short_cluster_has(arg: &str, short: char) -> bool {
-    parse_short_cluster(arg).is_some_and(|cluster| cluster.bool_shorts.contains(&short))
-}
-
 /// True when parseArgs consumes the token after `args[index]` as part of the
 /// flag at `args[index]`, mirroring `consumesFollowingToken`.
 fn consumes_following_token(args: &[String], index: usize) -> bool {
@@ -347,108 +339,8 @@ pub fn scan_arg_indices(args: &[String]) -> ArgIndexSets {
     sets
 }
 
-/// The first positional argument, skipping global flags the way parseArgs does.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FirstPositionalArgument {
-    pub index: usize,
-    pub value: String,
-    /// True when the token only became positional because of a `--` terminator.
-    pub after_separator: bool,
-}
-
-/// Find the first positional argument, mirroring `findFirstPositionalArgument`.
-pub fn find_first_positional_argument(args: &[String]) -> Option<FirstPositionalArgument> {
-    let mut index = 0;
-    while index < args.len() {
-        let arg = args[index].as_str();
-        if arg == "--" {
-            return args.get(index + 1).map(|value| FirstPositionalArgument {
-                index: index + 1,
-                value: value.clone(),
-                after_separator: true,
-            });
-        }
-        if arg.starts_with('-') {
-            if consumes_following_token(args, index) {
-                index += 1;
-            }
-            index += 1;
-            continue;
-        }
-        return Some(FirstPositionalArgument {
-            index,
-            value: arg.to_string(),
-            after_separator: false,
-        });
-    }
-    None
-}
-
-/// True when the first positional names a command instead of a message.
-pub fn is_command_positional(
-    positional: Option<&FirstPositionalArgument>,
-    public_commands: &HashSet<&str>,
-) -> bool {
-    match positional {
-        None => false,
-        Some(p) if p.after_separator => false,
-        Some(p) => public_commands.contains(p.value.as_str()),
-    }
-}
-
-/// Move leading global flags behind the subcommand they were written in front
-/// of, mirroring `rotateGlobalFlagsBeforeCommand`.
-pub fn rotate_global_flags_before_command(
-    args: &[String],
-    public_commands: &HashSet<&str>,
-) -> Vec<String> {
-    let positional = find_first_positional_argument(args);
-    let Some(positional) = positional else {
-        return args.to_vec();
-    };
-    if positional.index == 0
-        || !is_command_positional(Some(&positional), public_commands)
-    {
-        return args.to_vec();
-    }
-    if args[..positional.index].iter().any(|arg| {
-        PROMPT_RUN_FLAGS.contains(&arg.as_str())
-            || arg == "--version"
-            || arg == "-v"
-            || short_cluster_has(arg, 'p')
-            || short_cluster_has(arg, 'v')
-    }) {
-        return args.to_vec();
-    }
-    // `mcp` parses its own argv strictly (`require_count` /
-    // `parse_mcp_add_args`), so a rotated `--no-session` or `--model X` becomes
-    // an unknown option: consume the leading global flags instead of rotating
-    // them after the subcommand.
-    if positional.value == "mcp" {
-        let mut consumed = vec![positional.value];
-        consumed.extend_from_slice(&args[positional.index + 1..]);
-        return consumed;
-    }
-    let moved = &args[..positional.index];
-    let rest = &args[positional.index + 1..];
-    let separator_index = rest.iter().position(|arg| arg == "--");
-    let mut rotated = vec![positional.value];
-    match separator_index {
-        None => {
-            rotated.extend(rest.iter().cloned());
-            rotated.extend(moved.iter().cloned());
-        }
-        Some(sep) => {
-            rotated.extend(rest[..sep].iter().cloned());
-            rotated.extend(moved.iter().cloned());
-            rotated.extend(rest[sep..].iter().cloned());
-        }
-    }
-    rotated
-}
-
-/// The command path a `help` request names, with global run flags (and their
-/// values) excluded, mirroring `extractHelpCommandPath`.
+/// The command path a `help` request names, with the global run flags (and
+/// their values) excluded.
 pub fn extract_help_command_path(args: &[String], from: usize) -> Option<Vec<String>> {
     let mut path: Vec<String> = Vec::new();
     let mut index = from;
@@ -479,60 +371,6 @@ mod tests {
 
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().map(std::string::ToString::to_string).collect()
-    }
-
-    fn sets() -> HashSet<&'static str> {
-        let mut public = HashSet::new();
-        public.insert("status");
-        public
-    }
-
-    #[test]
-    fn rotates_flags_before_command() {
-        let public = sets();
-        let rotated = rotate_global_flags_before_command(
-            &args(&["--no-session", "status"]),
-            &public,
-        );
-        assert_eq!(rotated, args(&["status", "--no-session"]));
-    }
-
-    #[test]
-    fn consumes_leading_global_flags_before_strict_argv_command() {
-        // `--model x mcp list` used to rotate into `mcp list --model x`, which
-        // mcp's strict argv parser rejected ("Usage: mcp list").
-        let public: HashSet<&str> = HashSet::from(["mcp"]);
-        let rotated = rotate_global_flags_before_command(
-            &args(&["--model", "x", "mcp", "list"]),
-            &public,
-        );
-        assert_eq!(rotated, args(&["mcp", "list"]));
-    }
-
-    #[test]
-    fn keeps_flags_for_prompt_runs() {
-        let public = sets();
-        let rotated =
-            rotate_global_flags_before_command(&args(&["-p", "status"]), &public);
-        assert_eq!(rotated, args(&["-p", "status"]));
-    }
-
-    #[test]
-    fn keeps_version_ahead_of_routing() {
-        let public = sets();
-        let rotated =
-            rotate_global_flags_before_command(&args(&["--version", "status"]), &public);
-        assert_eq!(rotated, args(&["--version", "status"]));
-    }
-
-    #[test]
-    fn skips_consumed_flag_values() {
-        let public = sets();
-        let rotated = rotate_global_flags_before_command(
-            &args(&["--provider", "status", "status"]),
-            &public,
-        );
-        assert_eq!(rotated, args(&["status", "--provider", "status"]));
     }
 
     #[test]

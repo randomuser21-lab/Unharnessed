@@ -22,20 +22,22 @@ use clap::{Args as ClapArgs, Parser, Subcommand};
 pub(super) struct Cli {
     // ---- Run options ----
     /// Print a response and exit
-    #[arg(long = "print", short = 'p', help_heading = "Run options")]
+    #[arg(global = true, long = "print", short = 'p', help_heading = "Run options")]
     print: bool,
     /// Select the output mode (default: text)
     #[arg(
+        global = true,
         long = "mode",
         value_name = "json|acp",
         help_heading = "Run options"
     )]
     mode: Option<String>,
     /// Use a specific working directory
-    #[arg(long = "cwd", value_name = "dir", help_heading = "Run options")]
+    #[arg(global = true, long = "cwd", value_name = "dir", help_heading = "Run options")]
     cwd: Option<String>,
     /// With -p, wait up to <n> ms for pending background bash()/ipython wakes
     #[arg(
+        global = true,
         long = "background-wait-ms",
         value_name = "n",
         help_heading = "Run options"
@@ -44,13 +46,14 @@ pub(super) struct Cli {
 
     // ---- Model options ----
     /// Select a model provider
-    #[arg(long = "provider", value_name = "name", help_heading = "Model options")]
+    #[arg(global = true, long = "provider", value_name = "name", help_heading = "Model options")]
     provider: Option<String>,
     /// Select a model
-    #[arg(long = "model", value_name = "id", help_heading = "Model options")]
+    #[arg(global = true, long = "model", value_name = "id", help_heading = "Model options")]
     model: Option<String>,
     /// Set reasoning: off, minimal, low, medium, high, xhigh, max
     #[arg(
+        global = true,
         long = "thinking",
         value_name = "level",
         help_heading = "Model options"
@@ -59,13 +62,14 @@ pub(super) struct Cli {
 
     // ---- Session options ----
     /// Continue the previous session
-    #[arg(long = "continue", short = 'c', help_heading = "Session options")]
+    #[arg(global = true, long = "continue", short = 'c', help_heading = "Session options")]
     continue_: bool,
     /// Open the agents view, or resume a saved session
-    #[arg(long = "resume", short = 'r', value_name = "path|id", num_args = 0..=1, help_heading = "Session options")]
+    #[arg(global = true, long = "resume", short = 'r', value_name = "path|id", num_args = 0..=1, help_heading = "Session options")]
     resume: Option<String>,
     /// Fork a saved session into a new session
     #[arg(
+        global = true,
         long = "fork",
         value_name = "path|id",
         help_heading = "Session options"
@@ -73,19 +77,21 @@ pub(super) struct Cli {
     fork: Option<String>,
     /// Use a custom session directory
     #[arg(
+        global = true,
         long = "session-dir",
         value_name = "dir",
         help_heading = "Session options"
     )]
     session_dir: Option<String>,
     /// Do not save the session
-    #[arg(long = "no-session", help_heading = "Session options")]
+    #[arg(global = true, long = "no-session", help_heading = "Session options")]
     no_session: bool,
 
     // ---- Tool and resource options ----
     // ---- Prompt options ----
     /// Replace the default system prompt
     #[arg(
+        global = true,
         long = "system-prompt",
         value_name = "text",
         allow_hyphen_values = true,
@@ -94,6 +100,7 @@ pub(super) struct Cli {
     system_prompt: Option<String>,
     /// Append to the system prompt (repeatable)
     #[arg(
+        global = true,
         long = "append-system-prompt",
         value_name = "text",
         allow_hyphen_values = true,
@@ -103,10 +110,10 @@ pub(super) struct Cli {
 
     // ---- Help ----
     /// Show version and exit
-    #[arg(long = "version", short = 'v', help_heading = "Help")]
+    #[arg(global = true, long = "version", short = 'v', help_heading = "Help")]
     version: bool,
     /// Show this help
-    #[arg(long = "help", short = 'h', help_heading = "Help")]
+    #[arg(global = true, long = "help", short = 'h', help_heading = "Help")]
     help: bool,
 
     /// Messages and `@file` arguments (and anything after `--`).

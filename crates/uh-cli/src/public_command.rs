@@ -8,7 +8,7 @@ use crate::command_registry::{
     is_help_command_request, public_command_names,
 };
 use crate::config::APP_NAME;
-use crate::global_flags::{extract_help_command_path, rotate_global_flags_before_command};
+use crate::global_flags::extract_help_command_path;
 
 /// The outcome of routing the argv through the public command layer.
 #[derive(Debug, Clone)]
@@ -69,7 +69,9 @@ pub fn handle_public_command(args: &[String]) -> PublicCommandResult {
 
 fn handle_public_command_inner(args: &[String]) -> PublicCommandResult {
     let public: HashSet<&str> = public_command_names().into_iter().collect();
-    let args = rotate_global_flags_before_command(args, &public);
+    // Global flags are clap's now: it accepts them on either side of a
+    // subcommand, so this layer no longer rewrites the argv.
+    let args = args.to_vec();
 
     if args.first().map(String::as_str) == Some("help") {
         if let Some(help_path) = extract_help_command_path(&args, 1) {
