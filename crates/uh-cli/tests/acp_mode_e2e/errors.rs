@@ -101,13 +101,17 @@ fn acp_cancel_without_an_active_turn_is_a_noop() {
     // The no-op cancel answers nothing; the session still closes cleanly.
     let close = client.request("session/close", &json!({ "sessionId": session_id }));
     let (close_response, notifications) = client.wait_response(close, TIMEOUT);
-    // Only what `session/new` publishes: the session's command list and
-    // what it has used.
+    // Only what `session/new` publishes: the command list, the resolved
+    // model select, and what the session has used. The allowlist is a
+    // classification of `session/new`, not of the cancel: any event the
+    // cancel itself emitted would still fail here.
     assert!(
         notifications.iter().all(|n| {
             let update = &n["params"]["update"];
-            update["sessionUpdate"] == "available_commands_update"
-                || update["_meta"]["unharnessed"]["usage"].is_object()
+            matches!(
+                update["sessionUpdate"].as_str(),
+                Some("available_commands_update" | "config_option_update")
+            ) || update["_meta"]["unharnessed"]["usage"].is_object()
         }),
         "a no-op cancel publishes nothing: {notifications:?}"
     );
