@@ -379,12 +379,23 @@ impl Canvas {
     }
 
     /// The screen into ratatui's buffer, in the colours the terminal has.
-    pub(crate) fn render(&self, buffer: &mut Buffer, depth: Depth) {
+    ///
+    /// `shown` is the page the buffer already holds — the one last drawn to
+    /// the terminal: a row whose cells are the same on both is left as it
+    /// is, since the buffer already shows it. `None` writes the whole grid.
+    pub(crate) fn render(&self, shown: Option<&Canvas>, buffer: &mut Buffer, depth: Depth) {
         let area = buffer.area;
+        let shown = shown.filter(|shown| (shown.width, shown.height) == (self.width, self.height));
         // Reused across cells so a glyph with trailing marks needs no fresh
         // String per cell; the common single-char case skips it entirely.
         let mut symbol = [0u8; 64];
+        // The style of the last cell, with the ink it was built from: a row
+        // is long runs of one ink, so the style of a run is built once.
+        let mut run: Option<(Rgb, Rgb, Marks, Style)> = None;
         for y in 0..self.height.min(area.height) {
+            if shown.is_some_and(|shown| shown.row(y) == self.row(y)) {
+                continue;
+            }
             for x in 0..self.width.min(area.width) {
                 let Some(at) = self.at(x, y) else { continue };
                 let cell = &self.cells[at];
@@ -396,10 +407,6 @@ impl Canvas {
                     target.reset();
                     continue;
                 }
-                let mut modifier = Modifier::empty();
-                modifier.set(Modifier::BOLD, cell.marks.bold);
-                modifier.set(Modifier::ITALIC, cell.marks.italic);
-                modifier.set(Modifier::UNDERLINED, cell.marks.underline);
                 if let Some(more) = &cell.more {
                     let mut used = cell.ch.encode_utf8(&mut symbol).len();
                     let extra = more.as_bytes();
@@ -417,12 +424,26 @@ impl Canvas {
                 } else {
                     target.set_char(cell.ch);
                 }
-                target.set_style(
-                    Style::new()
-                        .fg(depth.color(cell.fg))
-                        .bg(depth.color(cell.bg))
-                        .add_modifier(modifier),
-                );
+                let style = match run {
+                    Some((fg, bg, marks, style))
+                        if fg == cell.fg && bg == cell.bg && marks == cell.marks =>
+                    {
+                        style
+                    }
+                    _ => {
+                        let mut modifier = Modifier::empty();
+                        modifier.set(Modifier::BOLD, cell.marks.bold);
+                        modifier.set(Modifier::ITALIC, cell.marks.italic);
+                        modifier.set(Modifier::UNDERLINED, cell.marks.underline);
+                        let style = Style::new()
+                            .fg(depth.color(cell.fg))
+                            .bg(depth.color(cell.bg))
+                            .add_modifier(modifier);
+                        run = Some((cell.fg, cell.bg, cell.marks, style));
+                        style
+                    }
+                };
+                target.set_style(style);
             }
         }
     }
@@ -430,9 +451,13 @@ impl Canvas {
 
 #[cfg(test)]
 mod tests {
+    use ratatui::buffer::Buffer;
+    use ratatui::layout::Rect;
+    use ratatui::style::Style;
+
     use super::{Canvas, BG, INK};
     use crate::text::{glyphs, Ink};
-    use crate::theme::RAISED;
+    use crate::theme::{Depth, RAISED};
 
     fn page() -> Canvas {
         let mut canvas = Canvas::new(8, 3);
@@ -517,6 +542,44 @@ mod tests {
         resized.reset(8, 3);
         assert!(resized.same_as(&blank), "reset to the size of a blank page");
         assert!(one.same_as(&Canvas::new(8, 3)));
+    }
+
+    // The buffer holds the frame last drawn; a row whose cells are the same
+    // on both pages is left as it is. Skipping a row that did change, or
+    // writing over a buffer that came from another page, is a wrong glyph on
+    // the screen: so the frame written this way has to be the frame a full
+    // render gives, cell for cell.
+    #[test]
+    fn a_changed_frame_writes_only_the_rows_that_changed() {
+        let shown = page();
+        let mut next = page();
+        // Row 1 of the page changes; rows 0 and 2 do not.
+        next.put(0, 1, 8, &glyphs("ZZZZ", Ink::text(), 0), 1.0);
+        let area = Rect::new(0, 0, 8, 3);
+
+        let mut full = Buffer::empty(area);
+        next.render(None, &mut full, Depth::True);
+
+        let mut buffer = Buffer::empty(area);
+        shown.render(None, &mut buffer, Depth::True);
+        next.render(Some(&shown), &mut buffer, Depth::True);
+        assert_eq!(buffer, full, "the same cells as a whole-grid render");
+
+        // A row that did not change is not written at all: what is in the
+        // buffer behind it survives.
+        let mut probe = Buffer::empty(area);
+        shown.render(None, &mut probe, Depth::True);
+        probe.set_string(0, 0, "XXXXXXXX", Style::default());
+        next.render(Some(&shown), &mut probe, Depth::True);
+        assert_eq!(
+            probe.cell((0, 0)).map(ratatui::buffer::Cell::symbol),
+            Some("X")
+        );
+
+        // A page of another size is nothing the buffer can skip.
+        let mut other = Buffer::empty(area);
+        next.render(Some(&Canvas::new(4, 2)), &mut other, Depth::True);
+        assert_eq!(other, full, "another size renders the whole grid");
     }
 
     #[test]
