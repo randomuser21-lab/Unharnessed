@@ -465,7 +465,7 @@ impl BlockMasks {
             let header = crate::context::fold_header(&block.block.block_id, &coverage_refs);
             masks.folds.insert(
                 block.entry_id.clone(),
-                format!("{header}\n\n{}", block.block.summary),
+                crate::context::fold_line(&header, &block.block.summary, true),
             );
             for id in block.masked_on(served) {
                 masks

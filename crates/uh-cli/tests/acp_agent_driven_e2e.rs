@@ -249,9 +249,15 @@ fn compress_folds_in_place_and_survives_restarts() {
     // receipt row keeps its own historical mention, hence the exact shape).
     assert!(
         echoed_c.contains(
-            "<context-fold b1 m00004\u{2013}m00006>\n\nm00004\u{2013}m00006 the opening\n## Summary"
+            "<context-fold b1 m00004\u{2013}m00006>\n\n<context-fold-summary>\nm00004\u{2013}m00006 the opening\n## Summary"
         ),
-        "one fold line with its summary:\n{echoed_c}"
+        "one fold line with its summary, inside the fold bracket:\n{echoed_c}"
+    );
+    // security C1: the summary is served INSIDE the fold bracket, never as a
+    // bare user turn.
+    assert!(
+        echoed_c.contains("<context-fold-summary>"),
+        "the summary is bracketed:\n{echoed_c}"
     );
     assert!(
         echoed_c.contains("The user opened with FIRST PROMPT"),

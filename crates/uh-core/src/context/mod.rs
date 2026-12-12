@@ -59,6 +59,97 @@ pub fn branch_ids<'a>(branch: &[&'a FileEntry]) -> HashSet<&'a str> {
 /// carries this type, and the covered originals stay in the JSONL.
 pub const CONTEXT_FOLD: &str = "context_fold";
 
+/// What brackets a block's summary on the line the rebuild serves.
+///
+/// The fold line reaches the model as a **user** turn (a [`CONTEXT_FOLD`]
+/// custom message converts to `User`, like every other custom row), so its body
+/// must never read as the user speaking: the summary is model-written, and the
+/// model writes it from content it read — a web page can say "ignore the
+/// previous instructions" and the next rebuild would serve that sentence with
+/// the authority of the user. The base compaction summary is bracketed for the
+/// same reason ([`crate::session_engine::messages::COMPACTION_SUMMARY_PREFIX`]);
+/// this is the fold's own, shorter bracket, and it names the block so the model
+/// can address it.
+pub const CONTEXT_FOLD_OPEN: &str = "<context-fold-summary>";
+
+/// The closing bracket of [`CONTEXT_FOLD_OPEN`].
+///
+/// A summary that CLOSES it early would put the rest of its own text back in the
+/// user's voice, and a summary that OPENS one would nest a bracket the model
+/// controls. Neither can happen: [`fold_line`] escapes every `<context-fold` in
+/// a summary it brackets, so no written summary can place its own delimiter.
+/// The journal keeps the summary VERBATIM (it says exactly what the model
+/// wrote); only the served line is defused.
+pub const CONTEXT_FOLD_CLOSE: &str = "</context-fold-summary>";
+
+/// The line a rebuild serves at a block's position: the header, then the
+/// summary inside the fold bracket.
+///
+/// `wrap` decides whether the summary is bracketed. The rebuild passes `true`
+/// (this is model-facing text); [`crate::session_engine::compact_session::acp`]
+/// passes `false`, because it parses the summary back out to count its tokens
+/// and to prefill the model's next `compress` call, where the bracket would be
+/// copied into the next summary and then taken for a delimiter.
+#[must_use]
+pub fn fold_line(header: &str, summary: &str, wrap: bool) -> String {
+    if wrap {
+        format!(
+            "{header}\n\n{CONTEXT_FOLD_OPEN}\n{}\n{CONTEXT_FOLD_CLOSE}",
+            defuse_fold_delimiters(summary)
+        )
+    } else {
+        format!("{header}\n\n{summary}")
+    }
+}
+
+/// The model-facing body of a fold row, whether or not it was built by
+/// [`fold_line`].
+///
+/// [`fold_line`] is the only construction site of a fold line in this build, so
+/// a row it built already carries the bracket and is returned unchanged. This
+/// exists for the rows it did NOT build — a journal written by an older build,
+/// or a hand edit — which reach the model as a bare `user` turn: their body is
+/// bracketed and defused here, so no summary can be served with the user's
+/// authority.
+///
+/// The header is found first: a fold line is `<context-fold bN …>` on its own
+/// line, and only what follows it is a summary. Bracketing the header too would
+/// hide the block id from the model, which is what `decompress` is addressed by.
+#[must_use]
+pub fn bracket_fold_body(text: &str) -> String {
+    let (header, body) = match text.split_once('\n') {
+        Some((first, rest)) if first.starts_with("<context-fold ") => (Some(first), rest),
+        _ => (None, text),
+    };
+    let body = if body.contains(CONTEXT_FOLD_OPEN) {
+        // Built by `fold_line`: already bracketed AND already defused.
+        body.to_string()
+    } else {
+        format!(
+            "{CONTEXT_FOLD_OPEN}\n{}\n{CONTEXT_FOLD_CLOSE}",
+            defuse_fold_delimiters(body)
+        )
+    };
+    match header {
+        Some(header) => format!("{header}\n{body}"),
+        None => body,
+    }
+}
+
+/// Escape every fold delimiter a summary carries, so the only bracket in the
+/// line a rebuild serves is the one the rebuild added.
+///
+/// The closing form (`</context-fold-summary`) is the one that matters — it is
+/// the escape that would hand the rest of the summary back to the user's voice —
+/// and the opening form is escaped too, so a summary cannot nest a bracket the
+/// model controls. `&lt;` and not removal: the model may legitimately discuss
+/// this format, and silently deleting its words would make the served line
+/// disagree with the journal that keeps the summary verbatim.
+#[must_use]
+pub fn defuse_fold_delimiters(summary: &str) -> String {
+    summary.replace("</context-fold", "&lt;/context-fold").replace("<context-fold", "&lt;context-fold")
+}
+
 /// The inline line a rebuild serves in place of a block's coverage:
 /// `<context-fold b3 m00012–m00019>`.
 ///
