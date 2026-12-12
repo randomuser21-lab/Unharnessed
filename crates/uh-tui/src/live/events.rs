@@ -1,5 +1,5 @@
 use super::{
-    io, message, Came, Click, Cow, Duration, Event, Instant, KeyEventKind, MouseEvent,
+    io, message, Came, Click, Cow, Duration, Event, Instant, Job, KeyEventKind, MouseEvent,
     MouseEventKind, PathBuf, Phase, Pick, RecvTimeoutError, Session, SystemTime, Told, TryRecvError,
     BATCH, FRAME, FRAME_LEAST, IDLE, SAID, SETTLE,
 };
@@ -33,6 +33,7 @@ impl Session {
             Came::Left(run) => self.left(run),
             Came::Files(files) => self.listed(files),
             Came::Clip(read, asked, at) => self.clipped(read, asked, at),
+            Came::Images(read) => self.attach(read),
             Came::Gone => return false,
         }
         if content {
@@ -85,13 +86,13 @@ impl Session {
             models.searched();
         } else {
             ui.pick = None;
-            // Files dropped on the terminal come as their paths: the images among them join the message.
+            // Files dropped on the terminal come as their paths: the images
+            // among them join the message, read off the loop.
             let home = std::env::var_os("HOME").map(PathBuf::from);
             match message::images(text, home.as_deref()) {
                 Some(paths) => {
                     let shrinks = self.shrinks();
-                    let read = paths.iter().map(|path| message::read(path, shrinks));
-                    self.attach(read.collect());
+                    self.read_images(Job::Paths(paths, shrinks));
                 }
                 // Cmd+V on an image alone: the terminal pastes the text it found, none.
                 None if text.is_empty() => self.clip(None),
@@ -143,7 +144,7 @@ impl Session {
             // unchanged frames off the terminal, now it also keeps the whole
             // screen from being laid out four times for one visible change.
             if self.fresh || turned || animated {
-                self.desk.draw(terminal, &self.chat, now)?;
+                self.desk.draw(terminal, &mut self.chat, now)?;
             }
             // The frame a key or a paste asked for is drawn; only what
             // changes the screen keeps the pace after it.

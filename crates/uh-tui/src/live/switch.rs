@@ -199,6 +199,11 @@ impl Session {
     pub(super) fn toggle_todo(&mut self) {
         let ui = &mut self.desk.ui;
         ui.todo = !ui.todo;
+        // Opened: it shows the plan as it stands now, whatever was read
+        // when it was last open.
+        if ui.todo {
+            self.chat.plan.opened();
+        }
         (ui.pick, ui.slash, ui.menu) = (None, None, None);
     }
 

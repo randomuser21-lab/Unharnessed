@@ -707,7 +707,7 @@ impl Desk {
     pub(crate) fn draw(
         &mut self,
         terminal: &mut ratatui::DefaultTerminal,
-        chat: &Chat,
+        chat: &mut Chat,
         now: f64,
     ) -> io::Result<()> {
         let size = terminal.size()?;

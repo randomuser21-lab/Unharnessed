@@ -75,6 +75,7 @@ pub(crate) fn healed(text: &str) -> std::borrow::Cow<'_, str> {
 }
 
 /// What a block sits in.
+#[derive(Clone)]
 enum Container {
     Quote,
     /// A list's item: its marker, until the item's first row took it.
@@ -85,6 +86,7 @@ enum Container {
 }
 
 /// A fenced block being read.
+#[derive(Clone)]
 struct Fence {
     language: String,
     text: String,
@@ -92,6 +94,7 @@ struct Fence {
 }
 
 /// A table being read: its rows of cells, the head's first.
+#[derive(Clone)]
 struct Table {
     aligns: Vec<Alignment>,
     rows: Vec<Vec<Vec<Glyph>>>,
@@ -175,6 +178,7 @@ fn table_rows(table: &Table, room: usize) -> Option<Vec<Vec<Glyph>>> {
     Some(out)
 }
 
+#[derive(Clone)]
 struct Page {
     width: usize,
     base: Ink,
@@ -244,10 +248,11 @@ struct KeptPage {
     plain: Vec<f32>,
 }
 
-/// The pages rendered lately. A turn's answer is laid out again at every frame
-/// while it streams, and between two frames it is the same text at the same
-/// width: those pages are kept, and the ones the newest pushes out are the
-/// oldest.
+/// The pages rendered lately. A turn of a long conversation is looked at
+/// again and again at the same width, and a frame keeps only what moved: those
+/// pages are kept, and the ones the newest pushes out are the oldest. The one
+/// text that does not come here is the answer still streaming: it is not the
+/// same text twice, and [`Pages::streaming`] lays it out as it grows.
 #[derive(Default)]
 pub(crate) struct Pages {
     /// The pages kept, by what they are looked up by.
@@ -261,6 +266,10 @@ pub(crate) struct Pages {
     /// under the message being changed are dimmed, and a page kept for them is
     /// kept with that on.
     leaves: usize,
+    /// The page of the answer that is still streaming, kept across frames as
+    /// it grows, and the turn and item it is the answer of.
+    growing: Growing,
+    growing_for: Option<(usize, usize)>,
 }
 
 impl Pages {
@@ -306,6 +315,26 @@ impl Pages {
         }
     }
 
+    /// The rows of the text of `at` (a turn and one of its items) that is
+    /// still streaming: laid out again at each frame as it grows, from what
+    /// the frame before it laid out, so a long answer costs what came and not
+    /// what it is. Another turn or item starts it again.
+    pub(crate) fn streaming(
+        &mut self,
+        at: (usize, usize),
+        text: &str,
+        width: usize,
+        base: Ink,
+    ) -> Vec<Line> {
+        if self.growing_for != Some(at) {
+            self.growing = Growing::default();
+            self.growing_for = Some(at);
+        }
+        let mut lines = self.growing.lines(text, width, base);
+        dim(&mut lines, self.leaves);
+        lines
+    }
+
     /// How many pages are kept, and how many bytes of text they hold.
     #[cfg(test)]
     pub(super) fn held(&self) -> (usize, usize) {
@@ -322,39 +351,22 @@ impl Pages {
 /// `text` as rows of at most `width` cells, in `base` ink.
 #[must_use]
 pub(crate) fn render(text: &str, width: usize, base: Ink) -> Vec<Line> {
-    render_kept(text, width, base, None, true)
+    render_kept(text, width, base, None)
 }
 
 /// `render`, with the pages of `pages` looked in first and the new one kept
-/// there, when `keep` says it is worth keeping: a text still streaming is laid
-/// out again at the next frame and never looked up, so keeping it would only
-/// copy the whole page for nothing. A page is the same text at the same width
-/// in the same ink, so what comes back is what `render` would have given, to
-/// the glyph.
+/// there. A page is the same text at the same width in the same ink, so what
+/// comes back is what `render` would have given, to the glyph. A text still
+/// growing does not come here: [`Pages::streaming`] lays it out as it goes.
 #[must_use]
-pub(crate) fn kept(
-    pages: &mut Pages,
-    text: &str,
-    width: usize,
-    base: Ink,
-    keep: bool,
-) -> Vec<Line> {
-    render_kept(text, width, base, Some(pages), keep)
+pub(crate) fn kept(pages: &mut Pages, text: &str, width: usize, base: Ink) -> Vec<Line> {
+    render_kept(text, width, base, Some(pages))
 }
 
-fn render_kept(
-    text: &str,
-    width: usize,
-    base: Ink,
-    mut pages: Option<&mut Pages>,
-    keep: bool,
-) -> Vec<Line> {
+fn render_kept(text: &str, width: usize, base: Ink, mut pages: Option<&mut Pages>) -> Vec<Line> {
     let leaves = pages.as_deref().map_or(0, |pages| pages.leaves);
-    // A text still streaming is never looked up: the doc of `kept` says so.
     let key = || (text.to_string(), width, InkKey(base));
-    let taken = keep
-        .then(|| pages.as_deref_mut().and_then(|pages| pages.take(&key())))
-        .flatten();
+    let taken = pages.as_deref_mut().and_then(|pages| pages.take(&key()));
     // The page is let go of, so the one that comes back is held alone: the wave
     // and the rest draw on it.
     if let Some(page) = taken {
@@ -366,7 +378,7 @@ fn render_kept(
     let Some(pages) = pages else {
         return lines;
     };
-    if !keep || text.len() > KEPT_BYTES {
+    if text.len() > KEPT_BYTES {
         return lines;
     }
     pages.leaves = leaves;
@@ -391,28 +403,153 @@ fn dim(lines: &mut [Line], leaves: usize) {
     }
 }
 
+/// The Markdown this screen reads.
+fn options() -> Options {
+    Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS
+}
+
+impl Page {
+    fn new(width: usize, base: Ink) -> Page {
+        Page {
+            width,
+            base,
+            out: Vec::new(),
+            inline: Vec::new(),
+            bold: 0,
+            italic: 0,
+            link: 0,
+            heading: false,
+            containers: Vec::new(),
+            lists: Vec::new(),
+            fence: None,
+            table: None,
+        }
+    }
+}
+
 fn laid_out(text: &str, width: usize, base: Ink) -> Vec<Line> {
-    let mut page = Page {
-        width,
-        base,
-        out: Vec::new(),
-        inline: Vec::new(),
-        bold: 0,
-        italic: 0,
-        link: 0,
-        heading: false,
-        containers: Vec::new(),
-        lists: Vec::new(),
-        fence: None,
-        table: None,
-    };
-    let options =
-        Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
-    for (event, range) in Parser::new_ext(text, options).into_offset_iter() {
+    let mut page = Page::new(width, base);
+    for (event, range) in Parser::new_ext(text, options()).into_offset_iter() {
         page.event(event, u32::try_from(range.start).unwrap_or(u32::MAX));
     }
     page.flush();
     page.out
+}
+
+/// A text that is still growing, laid out as it goes: the rows of what was
+/// already there are kept, with the renderer's state at the last block that is
+/// whole, so a frame lays out only what came since the last one. What it gives
+/// back is what [`laid_out`] gives of the whole text, row for row: the blocks
+/// before that one are the page's own state, and what follows is read on a
+/// copy of it, as the whole page would read it.
+#[derive(Default)]
+pub(crate) struct Growing(Option<Grown>);
+
+struct Grown {
+    /// How many bytes of the text `settled` accounts for: everything before
+    /// the block the text is writing now.
+    done: usize,
+    /// The renderer as it stands at `done`, and the rows laid out so far.
+    settled: Page,
+    width: usize,
+    ink: InkKey,
+}
+
+impl Growing {
+    /// `text`'s rows, laying out only what came since the last call.
+    pub(crate) fn lines(&mut self, text: &str, width: usize, base: Ink) -> Vec<Line> {
+        // A text that shrank (a carriage return rewrote its line), another
+        // width or another ink: nothing of it stands.
+        let same = self.0.as_ref().is_some_and(|grown| {
+            grown.width == width && grown.ink == InkKey(base) && text.len() >= grown.done
+        });
+        if !same {
+            self.0 = Some(Grown {
+                done: 0,
+                settled: Page::new(width, base),
+                width,
+                ink: InkKey(base),
+            });
+        }
+        let Some(grown) = self.0.as_mut() else {
+            return laid_out(text, width, base);
+        };
+        // Where the text stops being whole: after its last blank line, and
+        // never before what was settled the frame before — a text that added
+        // no blank line has the same blocks whole as it had.
+        let next = settle_at(text).map_or(grown.done, |at| at.max(grown.done));
+        // Nothing is whole yet, or a block of the text runs across that
+        // boundary (a list or a quote goes on after its blank line, a line of
+        // `---` makes a heading of the paragraph before it): the page is laid
+        // out whole, as it was before.
+        if next == 0 || crosses(text, next) {
+            self.0 = None;
+            return laid_out(text, width, base);
+        }
+        let Grown { done, settled, .. } = grown;
+        let mut tail: Option<Page> = None;
+        // Whether the last settled row sits in the tail as the page it was
+        // copied from: a block that starts after it needs it to decide its gap.
+        let mut held = false;
+        for (event, range) in Parser::new_ext(text, options()).into_offset_iter() {
+            if range.end <= *done {
+                continue;
+            }
+            let src = u32::try_from(range.start).unwrap_or(u32::MAX);
+            if range.end <= next {
+                settled.event(event, src);
+                continue;
+            }
+            if let Some(tail) = &mut tail {
+                tail.event(event, src);
+                continue;
+            }
+            // The blocks after the settled ones are read on a copy of the
+            // page as it stands, so that what is settled stays as it is.
+            let mut copy = settled.clone();
+            // Its rows are the settled ones, and they are in `settled`
+            // still: only the last stays, for the gap a block starts after.
+            held = copy.out.pop().is_some();
+            copy.out.clear();
+            if held {
+                copy.out.extend(settled.out.last().cloned());
+            }
+            copy.event(event, src);
+            tail = Some(copy);
+        }
+        *done = next;
+        let mut out = settled.out.clone();
+        if let Some(tail) = tail {
+            out.extend(tail.out.into_iter().skip(usize::from(held)));
+        }
+        out
+    }
+}
+
+/// Where the text stops being whole: just after the last blank line that is
+/// not inside a code fence, which is where a block ends and the next one has
+/// not begun. `None` before the first one.
+fn settle_at(text: &str) -> Option<usize> {
+    let mut fence = false;
+    let mut last = None;
+    let mut at = 0;
+    for line in text.split_inclusive('\n') {
+        if line.trim_start().starts_with("```") {
+            fence = !fence;
+        } else if !fence && line == "\n" {
+            last = Some(at + 1);
+        }
+        at += line.len();
+    }
+    last
+}
+
+/// Whether an event of `text`'s parse runs across `at`: a block that starts
+/// before it and ends after it (an item, a quote, a fence) makes the blocks
+/// before it not whole after all.
+fn crosses(text: &str, at: usize) -> bool {
+    (Parser::new_ext(text, options()).into_offset_iter())
+        .any(|(_, range)| range.start < at && range.end > at)
 }
 
 impl Page {
@@ -750,13 +887,13 @@ mod tests {
             for wide in [60, 30, 12] {
                 for base in [Ink::text(), Ink::muted()] {
                     let fresh = render(text, wide, base);
-                    let kept = super::kept(&mut pages, text, wide, base, true);
+                    let kept = super::kept(&mut pages, text, wide, base);
                     assert_eq!(
                         format!("{fresh:?}"),
                         format!("{kept:?}"),
                         "{text:?} at {wide}"
                     );
-                    let again = super::kept(&mut pages, text, wide, base, true);
+                    let again = super::kept(&mut pages, text, wide, base);
                     assert_eq!(format!("{fresh:?}"), format!("{again:?}"), "again");
                 }
             }
@@ -765,7 +902,7 @@ mod tests {
         for at in 0..200 {
             let text = format!("answer number {at}, with a few words in it");
             let fresh = render(&text, 40, Ink::text());
-            let kept = super::kept(&mut pages, &text, 40, Ink::text(), true);
+            let kept = super::kept(&mut pages, &text, 40, Ink::text());
             assert_eq!(format!("{fresh:?}"), format!("{kept:?}"), "{at}");
         }
         let (held, bytes) = pages.held();
@@ -776,21 +913,21 @@ mod tests {
         // A text longer than the whole budget is rendered, and not kept.
         let long = "word ".repeat(300_000);
         let fresh = render(&long, 40, Ink::text());
-        let kept = super::kept(&mut pages, &long, 40, Ink::text(), true);
+        let kept = super::kept(&mut pages, &long, 40, Ink::text());
         assert_eq!(format!("{fresh:?}"), format!("{kept:?}"));
         assert!(pages.all_shorter_than(long.len()));
         // What the leaves do: the last rows of a page kept are dimmed, and a
         // page looked up for rows that are not dimmed is not.
         let plain = render(TABLE, 60, Ink::text());
-        let kept = super::kept(&mut pages, TABLE, 60, Ink::text(), true);
+        let kept = super::kept(&mut pages, TABLE, 60, Ink::text());
         assert_eq!(format!("{plain:?}"), format!("{kept:?}"));
         // A page of three rows: the last is dimmed, the two before it are not.
         let three = "one\ntwo\nthree\n";
         let plain = render(three, 40, Ink::text());
-        let kept = super::kept(&mut pages, three, 40, Ink::text(), true);
+        let kept = super::kept(&mut pages, three, 40, Ink::text());
         assert_eq!(format!("{plain:?}"), format!("{kept:?}"));
         pages.leave(1);
-        let dimmed = super::kept(&mut pages, three, 40, Ink::text(), true);
+        let dimmed = super::kept(&mut pages, three, 40, Ink::text());
         assert_eq!(dimmed.len(), plain.len());
         for (at, line) in plain.iter().enumerate() {
             // The rows after the first `leaves` are dimmed, whatever their own ink.
@@ -807,7 +944,7 @@ mod tests {
             );
         }
         pages.leave(0);
-        let back = super::kept(&mut pages, three, 40, Ink::text(), true);
+        let back = super::kept(&mut pages, three, 40, Ink::text());
         let unkept = render(three, 40, Ink::text());
         assert_eq!(format!("{unkept:?}"), format!("{back:?}"));
     }

@@ -36,6 +36,60 @@ pub(crate) fn read(saved: Option<&(String, String)>) -> Option<TodoState> {
     parse_plan_md(&text)
 }
 
+/// The plan as the session holds it: the last good read, and when the next
+/// one is owed. The panel draws this, never the disk: a frame is laid out
+/// sixty times a second while the agent streams, and the plan only changes
+/// when it is written.
+///
+/// A read is owed when the panel opens (`opened`), when the session is
+/// another one (the id and file it answers for are not this session's), and
+/// whenever something that can carry a write happened (`changed`). Every
+/// change to the plan goes through the bound `todo` tool's host requests,
+/// which run in a Python cell, and every cell of a turn ends with an update
+/// on the wire: so a completed cell is a signal that cannot miss a write, and
+/// a turn ending or the conversation being rewound (which reloads the plan
+/// from the branch) close the ones that a cell of a turn that never reports
+/// could leave open.
+#[derive(Default)]
+pub(crate) struct Panel {
+    /// The session this state was read for; another one is read again.
+    of: Option<(String, String)>,
+    /// The last good read.
+    state: Option<TodoState>,
+    /// A signal said the plan may have changed since.
+    stale: bool,
+}
+
+impl Panel {
+    /// The plan may have been written: the next read of it is owed.
+    pub(crate) fn changed(&mut self) {
+        self.stale = true;
+    }
+
+    /// The panel is open: it shows the plan as it stands now, whatever was
+    /// read when it was last open.
+    pub(crate) fn opened(&mut self) {
+        self.stale = true;
+    }
+
+    /// Reads the plan when it is owed, and only then: once when the panel
+    /// opens, and once per signal after it.
+    pub(crate) fn refresh(&mut self, saved: Option<&(String, String)>) {
+        if !self.stale && self.of.as_ref() == saved {
+            return;
+        }
+        self.stale = false;
+        self.of = saved.cloned();
+        self.state = read(saved);
+    }
+
+    /// The plan as last read; `None` when nothing is saved or nothing parsed.
+    #[must_use]
+    pub(crate) fn state(&self) -> Option<&TodoState> {
+        self.state.as_ref()
+    }
+}
+
 /// The panel's rows: a heading per phase in ascending order, then its steps
 /// in their kept order, each marked `[ ]`, `[~]` or `[x]` as it stands.
 fn rows(state: &TodoState, wide: usize) -> Vec<Row> {
@@ -81,7 +135,7 @@ fn rows(state: &TodoState, wide: usize) -> Vec<Row> {
 /// it covers; `None` when the screen has no room for it.
 pub(crate) fn draw(
     canvas: &mut Canvas,
-    state: &TodoState,
+    state: Option<&TodoState>,
     area: (u16, u16, u16, u16),
 ) -> Option<u16> {
     let (_, top, bottom, column) = area;
@@ -92,7 +146,7 @@ pub(crate) fn draw(
     let wide = WIDE_MAX
         .min(usize::from(column))
         .max(WIDE_MIN.min(usize::from(column)));
-    let rows = rows(state, wide.saturating_sub(4));
+    let rows = rows(state.unwrap_or(&TodoState::default()), wide.saturating_sub(4));
     let shown = rows.len().min(room).min(ROWS_MAX);
     float::panel(canvas, area, wide, &rows[..shown])
 }

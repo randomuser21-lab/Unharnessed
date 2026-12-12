@@ -1,10 +1,13 @@
-use super::{clean, compacts, Chat, Kind, Stream, Tone, ToolStatus, TurnState, Value, WAVE_KEEP};
+use super::{
+    clean, compacts, Chat, Kind, Ran, Stream, Tone, ToolStatus, TurnState, Value, WAVE_KEEP,
+};
 
 impl Chat {
     pub(super) fn tool_done(&mut self, turn: usize, update: &Value, meta: &Value) {
         let call = update.get("toolCallId").and_then(Value::as_str);
         let Some(Kind::Tool {
             status,
+            ran,
             output,
             error,
             images,
@@ -41,6 +44,11 @@ impl Chat {
         if let Some(name) = meta.pointer("/ipython/errorEname").and_then(Value::as_str) {
             *error = Some(clean(name));
             *status = ToolStatus::Failed;
+        }
+        // The plan is written from a Python cell (`todo.*` host requests) and
+        // from nowhere else: a cell that ended may have written it.
+        if *ran == Ran::Python {
+            self.plan.changed();
         }
     }
 
@@ -387,6 +395,9 @@ impl Chat {
         {
             self.unmark();
         }
+        // A turn settling closes what a cell of it may have left unread, and
+        // a rewind reloads the plan from the branch the conversation went back to.
+        self.plan.changed();
         let Some(ending) = self.turns.get_mut(turn) else {
             return;
         };

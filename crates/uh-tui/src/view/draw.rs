@@ -41,7 +41,13 @@ use self::panel::{panel, rail};
 
 /// Draws the screen. `kept` holds what the frame before it laid out and
 /// that has not moved since.
-pub(crate) fn draw(canvas: &mut Canvas, chat: &Chat, ui: &Ui, now: f64, kept: &mut Kept) -> Screen {
+pub(crate) fn draw(
+    canvas: &mut Canvas,
+    chat: &mut Chat,
+    ui: &Ui,
+    now: f64,
+    kept: &mut Kept,
+) -> Screen {
     let (w, h) = (canvas.width, canvas.height);
     if w < 44 || h < 12 {
         let note = fit(
@@ -154,7 +160,7 @@ fn planned(chat: &Chat, ui: &Ui, h: u16, column: u16, top: u16, roomy: bool, now
 /// leave `hits`, and where a click lands on a menu goes into `spots`.
 fn over(
     canvas: &mut Canvas,
-    chat: &Chat,
+    chat: &mut Chat,
     ui: &Ui,
     area: (u16, u16, u16, u16),
     hits: &mut Vec<Hit>,
@@ -171,10 +177,12 @@ fn over(
         hits.retain(|hit| hit.y < covered);
         spots.extend(picks);
     }
-    // The read-only plan panel, over the conversation's last rows.
+    // The read-only plan panel, over the conversation's last rows: the plan
+    // the session holds, read when a signal said it may have changed and
+    // never here, on the frame path.
     if ui.todo {
-        let state = crate::todo::read(chat.saved.as_ref()).unwrap_or_default();
-        if let Some(covered) = crate::todo::draw(canvas, &state, area) {
+        chat.plan.refresh(chat.saved.as_ref());
+        if let Some(covered) = crate::todo::draw(canvas, chat.plan.state(), area) {
             hits.retain(|hit| hit.y < covered);
         }
     } else if let Some(index) = chat.side_turn() {
@@ -974,9 +982,15 @@ fn item_lines(
             } else {
                 stream.text.as_str().into()
             };
-            // A streaming text is laid out again at the next frame, so it is
-            // not kept: the copy of the page would never be looked up.
-            markdown::kept(pages, &text, width, Ink::text(), !streaming)
+            // A text still streaming is laid out as it grows: the rows it
+            // had are kept, and only what came since the last frame is laid
+            // out. Once it is over it is a page like any other, kept by its
+            // text.
+            if streaming {
+                pages.streaming((index, at), &text, width, Ink::text())
+            } else {
+                markdown::kept(pages, &text, width, Ink::text())
+            }
         }
         // A cell is drawn by `run_lines`, which `pieces` gathers every one of
         // into a run: none reaches here. Spelled out rather than wildcarded, so
@@ -1477,11 +1491,11 @@ mod tests {
 
     #[test]
     fn the_kernel_panel_does_not_show_the_plan_without_anything_toggled() {
-        let (root, chat) = saved_with_plan("panel");
+        let (root, mut chat) = saved_with_plan("panel");
         let ui = Ui::default();
         let mut canvas = Canvas::new(140, 40);
         let mut kept = Kept::default();
-        draw(&mut canvas, &chat, &ui, 0.0, &mut kept);
+        draw(&mut canvas, &mut chat, &ui, 0.0, &mut kept);
         let shown = canvas.text(0, 0, 139, 39);
         assert!(!shown.contains("[ ] (1) first step"), "{shown}");
         assert!(!shown.contains("[~] (2) second step"), "{shown}");
@@ -1491,14 +1505,14 @@ mod tests {
 
     #[test]
     fn the_toggled_plan_panel_shows_the_plan_on_a_narrower_screen() {
-        let (root, chat) = saved_with_plan("floating");
+        let (root, mut chat) = saved_with_plan("floating");
         let ui = Ui {
             todo: true,
             ..Ui::default()
         };
         let mut canvas = Canvas::new(80, 24);
         let mut kept = Kept::default();
-        draw(&mut canvas, &chat, &ui, 0.0, &mut kept);
+        draw(&mut canvas, &mut chat, &ui, 0.0, &mut kept);
         let shown = canvas.text(0, 0, 79, 23);
         assert!(shown.contains("[ ] (1) first step"), "{shown}");
         assert!(shown.contains("[~] (2) second step"), "{shown}");

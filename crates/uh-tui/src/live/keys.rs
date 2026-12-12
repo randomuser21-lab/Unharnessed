@@ -1,5 +1,5 @@
 use super::{
-    clipboard, message, Attached, Came, Clip, Edited, Editing, Instant, KeyCode, KeyEvent,
+    clipboard, message, Attached, Came, Clip, Edited, Editing, Instant, Job, KeyCode, KeyEvent,
     KeyModifiers, Message, Session, CLIP_STALE, MOST,
 };
 
@@ -233,24 +233,30 @@ impl Session {
         self.reading.clipboard = false;
         self.reading.clip_at = None;
         let shrinks = self.shrinks();
-        let image = match (read, asked) {
+        // The file (or the bytes) are read and coded on the thread that does
+        // that, as a paste's are: a screenshot is not small.
+        let job = match (read, asked) {
             (Ok(Clip::File(path)), Some(text))
                 if path
                     .file_name()
                     .is_some_and(|name| name.to_string_lossy() == text) =>
             {
-                message::read(&path, shrinks)
+                Job::Paths(vec![path], shrinks)
             }
             (_, Some(text)) => {
                 self.desk.paste(&text);
                 return;
             }
-            (Ok(Clip::File(path)), None) => message::read(&path, shrinks),
+            (Ok(Clip::File(path)), None) => Job::Paths(vec![path], shrinks),
             (Ok(Clip::Image(bytes)), None) => {
-                message::attach(&message::unnamed(&self.desk.ui.images), &bytes, shrinks)
+                let name = message::unnamed(&self.desk.ui.images);
+                Job::Bytes(name, bytes, shrinks)
             }
-            (Err(why), None) => Err(why),
+            (Err(why), None) => {
+                self.attach(vec![Err(why)]);
+                return;
+            }
         };
-        self.attach(vec![image]);
+        self.read_images(job);
     }
 }

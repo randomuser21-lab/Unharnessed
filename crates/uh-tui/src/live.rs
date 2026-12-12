@@ -132,8 +132,20 @@ enum Came {
     /// paste that asked, a file's name, written when the clipboard does
     /// not hold that file.
     Clip(Result<Clip, String>, Option<String>, Instant),
+    /// The images a paste named (or the clipboard's) were read and coded:
+    /// each as it is, or why it is not one, in the order they were pasted.
+    Images(Vec<Result<Attached, String>>),
     /// The terminal can no longer be read.
     Gone,
+}
+
+/// What the images read on a thread of its own are made of.
+enum Job {
+    /// The image files a paste named, in their order, and whether the agent
+    /// expects large ones shrunk.
+    Paths(Vec<PathBuf>, bool),
+    /// The bytes the clipboard held, and the name they are to carry.
+    Bytes(String, Vec<u8>, bool),
 }
 
 /// Where the session is with the agent.
@@ -231,6 +243,10 @@ struct Reading {
     clipboard: bool,
     /// When the clipboard read began, to forget one that never answered.
     clip_at: Option<Instant>,
+    /// Where a paste's images are read, once one was; the thread behind it
+    /// reads them one at a time, in the order they were pasted, and ends with
+    /// the session (its queue goes with it).
+    images: Option<mpsc::Sender<Job>>,
 }
 
 impl Session {
@@ -300,6 +316,28 @@ impl Session {
         };
         let id = self.ask(method, &params);
         self.stage = Stage::Opening(id);
+    }
+}
+
+/// Reads the images the session asks for, one job at a time and in the order
+/// they came, and tells each back as a message the loop handles: reading a
+/// file and coding it to base64 is work the screen must not wait on. One
+/// thread reads, so a paste loop cannot start fifty of them, and a job's
+/// images join the message in the order they were pasted. It ends when the
+/// session's queue is dropped.
+fn reading(jobs: &mpsc::Receiver<Job>, tell: &mpsc::SyncSender<Came>) {
+    while let Ok(job) = jobs.recv() {
+        let read = match job {
+            Job::Paths(paths, shrinks) => (paths.into_iter())
+                .map(|path| message::read(&path, shrinks))
+                .collect(),
+            Job::Bytes(name, bytes, shrinks) => {
+                vec![message::attach(&name, &bytes, shrinks)]
+            }
+        };
+        if tell.send(Came::Images(read)).is_err() {
+            return;
+        }
     }
 }
 
@@ -388,6 +426,25 @@ fn at_once(keys: &mut Vec<Event>, home: Option<&Path>) -> Option<Event> {
         *keys = vec![Event::Paste(text)];
     }
     after
+}
+
+impl Session {
+    /// Reads the images of `job` (a paste's files, or the clipboard's bytes)
+    /// on the thread that does that, and lands them on the loop as a message:
+    /// a large one takes a moment to read and code, and the frame and the
+    /// keyboard keep their pace meanwhile. The jobs wait in the order they
+    /// were asked in, so the images are attached in the order they were
+    /// pasted, and only one is read at a time.
+    fn read_images(&mut self, job: Job) {
+        let jobs = self.reading.images.get_or_insert_with(|| {
+            let (jobs, queue) = mpsc::channel();
+            let tell = self.tell.clone();
+            std::thread::spawn(move || reading(&queue, &tell));
+            jobs
+        });
+        // The thread is gone only if the session is: then nothing is read.
+        let _ = jobs.send(job);
+    }
 }
 
 /// Builds the session the live loop drives: the UI it was handed, the agent

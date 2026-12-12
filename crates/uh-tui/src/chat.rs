@@ -26,7 +26,7 @@ use crate::motion::{Wave, THOUGHT_COOL, WAVE_FADE};
 use crate::providers::Providers;
 use crate::settings::Settings;
 use crate::slash::{self, Command};
-use crate::text::clean;
+use crate::text::{clean, Strip};
 
 /// A message into the running turn (`crates/uh-daemon/src/acp/steer.rs`).
 pub(crate) const STEER: &str = "_unharnessed/session/steer";
@@ -56,12 +56,15 @@ const WAVE_KEEP: f64 = WAVE_FADE + THOUGHT_COOL;
 /// A text as it streams in.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Stream {
-    /// As it came.
-    raw: String,
+    /// What came and is not cleaned yet: the chunks since the last settle,
+    /// and the tail of an escape sequence that settle ended inside.
+    rest: String,
+    /// What the stripper needs to know of the text cleaned before them.
+    strip: Strip,
     /// Clean, as shown.
     pub text: String,
     pub wave: Wave,
-    /// The raw text has not been cleaned since the last chunk.
+    /// The rest has not been cleaned since the last chunk.
     stale: bool,
     /// When the last chunk came, until the frame settles it.
     pending: Option<f64>,
@@ -69,19 +72,23 @@ pub(crate) struct Stream {
 
 impl Stream {
     fn push(&mut self, now: f64, chunk: &str) {
-        self.raw.push_str(chunk);
+        self.rest.push_str(chunk);
         self.stale = true;
         self.pending = Some(now);
     }
 
-    /// The chunks that came since the last frame, cleaned once: `clean` walks
-    /// the whole text, so it runs a frame at a time and not a chunk at a time.
+    /// The chunks that came since the last frame, cleaned once a frame and
+    /// not once a chunk, and only those: what was cleaned before is kept, and
+    /// the stripper carries what a piece needs of the ones before it. A
+    /// sequence cut in two by a chunk's end is finished by the next settle, so
+    /// what is drawn is what [`clean`] would give of the whole text.
     fn settle(&mut self) {
         if !self.stale {
             return;
         }
         self.stale = false;
-        self.text = clean(&self.raw);
+        let taken = self.strip.feed(&mut self.text, &self.rest);
+        self.rest.drain(..taken);
         if let Some(now) = self.pending.take() {
             self.wave
                 .arrive(now, u32::try_from(self.text.len()).unwrap_or(u32::MAX));
@@ -321,6 +328,8 @@ pub(crate) struct Chat {
     /// The saved conversation the session writes to, as the agent names
     /// it: its id and its file, either of which `--resume` takes.
     pub saved: Option<(String, String)>,
+    /// The plan panel's state, read on a signal rather than on a frame.
+    pub plan: crate::todo::Panel,
     /// A saved conversation is coming back: the agent replays its turns.
     loading: bool,
     /// The kernel came back with the saved variables: the next list of them is no news.
@@ -516,3 +525,4 @@ mod tests {
         assert_eq!(why(&json!({}), "gone"), "gone");
     }
 }
+
