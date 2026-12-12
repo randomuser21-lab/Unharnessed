@@ -10,7 +10,6 @@ use crate::command_registry::{
 };
 use crate::config::APP_NAME;
 use crate::global_flags::{extract_help_command_path, rotate_global_flags_before_command};
-use crate::mcp_command::run_mcp_management_command;
 
 /// The outcome of routing the argv through the public command layer.
 #[derive(Debug, Clone)]
@@ -103,7 +102,6 @@ fn handle_public_command_inner(args: &[String]) -> PublicCommandResult {
 
     let rest: Vec<String> = args[1..].to_vec();
     match command {
-        "mcp" => run_mcp(&rest),
         "model" => rewrite_nested_command("model", "list", LIST_MODELS_VERB, &rest),
         _ => continue_with(args.clone()),
     }
@@ -146,16 +144,6 @@ fn get_command_path(args: &[String]) -> Vec<String> {
         path.push(arg.clone());
     }
     path
-}
-
-fn run_mcp(args: &[String]) -> PublicCommandResult {
-    match run_mcp_management_command(args) {
-        Ok(message) => {
-            crate::stdout_line(&message);
-            handled()
-        }
-        Err(error) => fail(error.to_string(), None),
-    }
 }
 
 fn has_positional_arguments(args: &[String]) -> bool {

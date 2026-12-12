@@ -105,6 +105,8 @@ pub struct Args {
     pub selecting: Vec<usize>,
     pub unsaved: Vec<usize>,
     pub diagnostics: Vec<Diagnostic>,
+    /// The `mcp` subcommand, when clap parsed one.
+    pub mcp: Option<crate::mcp_command::McpInvocation>,
 }
 
 impl Args {
@@ -143,9 +145,36 @@ fn translate_error(error: &clap::Error) -> Diagnostic {
             })
     };
     let message = match error.kind() {
-        // Unknown flag/subcommand, or a value given to a flag that takes none
+        // A word clap could not place under a command it does own: name it as a
+        // command, not as an option it never was.
+        ErrorKind::InvalidSubcommand => format!(
+            "Unknown command: {}",
+            context_string(error, ContextKind::InvalidSubcommand).unwrap_or_default()
+        ),
+        // Missing subcommand under a known command (`unharnessed mcp`): the
+        // usage line, not clap's about text.
+        ErrorKind::MissingSubcommand | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand => {
+            "A command is required: add, list, get, remove".to_string()
+        }
+        // clap lists the missing arguments on the lines after "not provided:".
+        ErrorKind::MissingRequiredArgument => {
+            let text = error.to_string();
+            let name = text
+                .lines()
+                .skip_while(|line| !line.contains("not provided"))
+                .nth(1)
+                .map(str::trim)
+                .filter(|line| !line.is_empty() && !line.starts_with("Usage"))
+                .unwrap_or_default();
+            if name.is_empty() {
+                "A required argument is missing".to_string()
+            } else {
+                format!("Missing required argument: {name}")
+            }
+        }
+        // Unknown flag, or a value given to a flag that takes none
         // (`--print=1`): the TS product reported the whole token as unknown.
-        ErrorKind::UnknownArgument | ErrorKind::InvalidSubcommand | ErrorKind::TooManyValues => {
+        ErrorKind::UnknownArgument | ErrorKind::TooManyValues => {
             format!("Unknown option: {}", invalid_arg().unwrap_or_default())
         }
         _ => {
@@ -153,12 +182,22 @@ fn translate_error(error: &clap::Error) -> Diagnostic {
             if text.contains("a value is required") || text.contains("requires a value") {
                 format!("{} requires a value", invalid_arg().unwrap_or_default())
             } else {
-                // Never leak clap's multi-line usage block: keep the first line.
-                text.lines().next().unwrap_or_default().to_string()
+                // Never leak clap's multi-line usage block: keep the first line,
+                // without clap's own `error: ` prefix (this crate prints its own).
+                let first = text.lines().next().unwrap_or_default();
+                first.strip_prefix("error: ").unwrap_or(first).to_string()
             }
         }
     };
     Diagnostic::error(message)
+}
+
+/// One of clap's recorded error contexts, as text.
+fn context_string(error: &clap::Error, kind: clap::error::ContextKind) -> Option<String> {
+    match error.get(kind) {
+        Some(clap::error::ContextValue::String(text)) => Some(text.clone()),
+        _ => None,
+    }
 }
 
 /// Parse the CLI arguments with clap. The flag surface and value tokenizing are
@@ -207,6 +246,12 @@ pub fn parse_args(args: &[String]) -> Args {
         }
     };
 
+    if let Some(("mcp", sub)) = matches.subcommand() {
+        match crate::mcp_command::McpInvocation::from_matches(sub) {
+            Ok(invocation) => result.mcp = Some(invocation),
+            Err(error) => result.diagnostics.push(Diagnostic::error(error.to_string())),
+        }
+    }
     result.print = matches.get_flag("print");
     result.continue_ = matches.get_flag("continue_");
     result.no_session = matches.get_flag("no_session");

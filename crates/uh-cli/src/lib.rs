@@ -167,6 +167,20 @@ fn main_impl(args: &[String]) -> Result<i32, String> {
         }
     }
 
+    // A clap subcommand runs and exits before any session is assembled.
+    if let Some(invocation) = parsed.mcp.clone() {
+        return match invocation.run() {
+            Ok(message) => {
+                crate::stdout_line(&message);
+                Ok(0)
+            }
+            Err(error) => {
+                crate::stderr_line(&format!("Error: {error}"));
+                Ok(1)
+            }
+        };
+    }
+
     let app_mode = mode::AppMode::resolve(&parsed, std::io::stdin().is_terminal());
 
     if parsed.resume_bare && app_mode != mode::AppMode::Interactive {

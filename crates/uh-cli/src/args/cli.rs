@@ -2,7 +2,7 @@
 //! of truth for which flags exist, their arity and help grouping). `parse_args`
 //! drives clap to do the real parsing; this module only declares the surface.
 
-use clap::Parser;
+use clap::{Args as ClapArgs, Parser, Subcommand};
 
 /// The clap derive declaration of the full argv surface: the single source of
 /// truth for which flags exist, their arity and help grouping. `parse_args`
@@ -112,4 +112,83 @@ pub(super) struct Cli {
     /// Messages and `@file` arguments (and anything after `--`).
     #[arg(value_name = "message", num_args = 0..)]
     positional: Vec<String>,
+
+    #[command(subcommand)]
+    command: Option<CliCommand>,
+}
+
+/// The commands clap owns. Everything that is not one of these is a message:
+/// the top-level `help` verb stays intercepted before clap so that
+/// `unharnessed help me fix this` keeps talking to the agent.
+#[derive(Debug, Clone, Subcommand)]
+pub(super) enum CliCommand {
+    /// Manage user MCP servers
+    #[command(disable_help_flag = true, disable_version_flag = true)]
+    Mcp(McpArgs),
+    /// Inspect available models
+    #[command(disable_help_flag = true, disable_version_flag = true)]
+    Model(ModelArgs),
+}
+
+#[derive(Debug, Clone, ClapArgs)]
+pub(super) struct McpArgs {
+    #[command(subcommand)]
+    pub(super) command: McpCommand,
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub(super) enum McpCommand {
+    /// Add an HTTP or stdio MCP server
+    Add(McpAddArgs),
+    /// List user MCP servers
+    List,
+    /// Show a user MCP server
+    Get {
+        /// The server name
+        name: String,
+    },
+    /// Remove a user MCP server
+    Remove {
+        /// The server name
+        name: String,
+    },
+}
+
+#[derive(Debug, Clone, ClapArgs)]
+pub(super) struct McpAddArgs {
+    /// The server name
+    pub(super) name: String,
+    /// An HTTP endpoint (mutually exclusive with a stdio command)
+    #[arg(long, value_name = "url")]
+    pub(super) url: Option<String>,
+    /// The env var holding the bearer token
+    #[arg(long = "bearer-token-env-var", value_name = "env")]
+    pub(super) bearer_token_env_var: Option<String>,
+    /// Replace an existing server
+    #[arg(long)]
+    pub(super) force: bool,
+    /// The stdio server's working directory
+    #[arg(long, value_name = "dir")]
+    pub(super) cwd: Option<String>,
+    /// A child environment variable, as CHILD=SOURCE (repeatable)
+    #[arg(long = "env", value_name = "CHILD=SOURCE")]
+    pub(super) env: Vec<String>,
+    /// The stdio command and its arguments, after `--`
+    #[arg(last = true, value_name = "command", allow_hyphen_values = true, num_args = 0..)]
+    pub(super) command: Vec<String>,
+}
+
+#[derive(Debug, Clone, ClapArgs)]
+pub(super) struct ModelArgs {
+    #[command(subcommand)]
+    pub(super) command: ModelCommand,
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub(super) enum ModelCommand {
+    /// List available models
+    List {
+        /// Only models matching this text
+        search: Option<String>,
+    },
 }
