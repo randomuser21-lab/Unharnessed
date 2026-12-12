@@ -38,10 +38,6 @@ pub enum Request {
         replace: bool,
     },
     ListNames,
-    McpStatus {
-        servers: Vec<String>,
-        timeout_ms: u64,
-    },
     Shutdown,
 }
 
@@ -55,7 +51,6 @@ impl Request {
             Request::Snapshot { .. } => "snapshot",
             Request::Restore { .. } => "restore",
             Request::ListNames => "list_names",
-            Request::McpStatus { .. } => "mcp_status",
             Request::Shutdown => "shutdown",
         }
     }
@@ -94,14 +89,6 @@ impl Request {
                 "replace": replace,
             }),
             Request::ListNames => json!({ "type": "list_names" }),
-            Request::McpStatus {
-                servers,
-                timeout_ms,
-            } => json!({
-                "type": "mcp_status",
-                "servers": servers,
-                "timeout_ms": timeout_ms,
-            }),
             Request::Shutdown => json!({ "type": "shutdown" }),
         }
     }
@@ -147,13 +134,6 @@ impl Request {
                     map.serialize_entry("max_bytes", max_bytes)?;
                     map.serialize_entry("max_variable_bytes", max_variable_bytes)?;
                     map.serialize_entry("replace", replace)?;
-                }
-                Request::McpStatus {
-                    servers,
-                    timeout_ms,
-                } => {
-                    map.serialize_entry("servers", servers)?;
-                    map.serialize_entry("timeout_ms", timeout_ms)?;
                 }
             }
             map.serialize_entry("id", id)?;

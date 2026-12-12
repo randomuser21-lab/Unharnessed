@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import json
 import os
 import sys
@@ -105,43 +104,6 @@ class McpRegistryTest(unittest.TestCase):
         run(generation.discover())
         return generation
 
-    def test_status_reports_tools_and_errors_per_server(self):
-        async def ok_listing(server):
-            return [{"name": f"{server}.tool", "description": "fixture description", "inputSchema": {}}]
-
-        with mock.patch.object(mcp, "list_tools", ok_listing):
-            result = run(mcp.status(["alpha", "beta"], 60_000.0))
-        self.assertEqual(
-            result,
-            [
-                {"server": "alpha", "tools": [{"name": "alpha.tool", "description": "fixture description"}], "error": None},
-                {"server": "beta", "tools": [{"name": "beta.tool", "description": "fixture description"}], "error": None},
-            ],
-        )
-
-    def test_status_isolates_failures_and_timeouts(self):
-        async def failing_listing(server):
-            raise RuntimeError(f"no config for {server}")
-
-        async def slow_listing(server):
-            await asyncio.sleep(1.0)
-            return []
-
-        with mock.patch.object(mcp, "list_tools", failing_listing):
-            result = run(mcp.status(["broken"], 60_000.0))
-        self.assertIsNone(result[0]["tools"])
-        # status() must not echo raw exception text: it can carry credential-bearing
-        # URLs or bodies from the MCP bridge into the UI. Only the type and a fixed
-        # hint are surfaced (see mcp._bounded_error).
-        self.assertEqual(
-            result[0]["error"], "RuntimeError: the connection could not be opened or searched"
-        )
-
-        with mock.patch.object(mcp, "list_tools", slow_listing):
-            result = run(mcp.status(["slow"], 50.0))
-        self.assertIsNone(result[0]["tools"])
-        self.assertIn("TimeoutError", result[0]["error"])
-
     def test_schema_alias_and_exact_names(self):
         schema = {"type": "object", "properties": {"x": {"const": 1}}}
         tool = SimpleNamespace(name="raw.tool/name", description="raw", input_schema=schema)
@@ -206,6 +168,33 @@ class McpRegistryTest(unittest.TestCase):
         run(scenario())
         self.assertFalse(generation.closed)
         self.assertIs(mcp._registry._generations["svc"], generation)
+
+    def test_removed_server_config_closes_cached_generation(self):
+        # A server deleted from settings must not keep its subprocess/session
+        # open until shutdown: the KeyError path closes the cached generation.
+        generation = self.generation({"type": "http", "url": "a"}, [])
+        mcp._registry._generations["svc"] = generation
+
+        async def undeclared(_server):
+            raise KeyError("MCP server 'svc' is not declared in user settings")
+
+        async def scenario():
+            with mock.patch.object(mcp, "_config", undeclared):
+                with self.assertRaises(KeyError):
+                    await mcp._registry.get("svc")
+
+        run(scenario())
+        self.assertTrue(generation.closed)
+        self.assertNotIn("svc", mcp._registry._generations)
+
+    def test_config_failure_does_not_chain_the_bridge_exception(self):
+        async def host_request(_method, _payload):
+            raise RuntimeError("bridge: Authorization: Bearer tok-123-secret")
+
+        with mock.patch.object(mcp, "host_request", host_request):
+            with self.assertRaises(RuntimeError) as caught:
+                run(mcp._config("svc"))
+        self.assertIsNone(caught.exception.__cause__)
 
     def test_reload_waits_for_in_flight_first_open(self):
         opening = asyncio.Event()
@@ -412,69 +401,16 @@ class McpRegistryTest(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 asyncio.run(mcp._headers("remote", config))
 
-    def test_static_token_headers_attach_only_from_the_bound_credential(self):
-        config = {"type": "http", "url": "https://api.example/mcp", "credentialSource": "static-token"}
-        cred = {
-            "type": "mcp_static_token",
-            "endpoint": "https://api.example/mcp",
-            "bearer": "pasted-token",
-            "bearerFieldId": "GITHUB_PAT_TOKEN",
-            "values": {"GITHUB_PAT_TOKEN": "pasted-token"},
-        }
+    def test_near_expiry_credential_is_unavailable_for_headers_and_identity(self):
+        # One shared bearer resolution: the expiry skew applies to the headers
+        # exactly as it does to the auth identity (no stale token on the wire).
+        config = {"oauth": True, "url": "https://srv.example/mcp"}
+        cred = {"access": "almost-expired", "endpoint": config["url"], "expires": (time.time() + 1) * 1000}
         with mock.patch.object(mcp, "_read_auth", return_value=cred):
-            headers = asyncio.run(mcp._headers("github", config))
-        self.assertEqual(headers["Authorization"], "Bearer pasted-token")
-        # A bearer stored for ANOTHER endpoint never attaches — exact match.
-        with mock.patch.object(mcp, "_read_auth", return_value={**cred, "endpoint": "https://old.example/mcp"}):
             with self.assertRaises(RuntimeError):
-                asyncio.run(mcp._headers("github", config))
-        # No bearer (missing credential, or a non-static shape) fails closed:
-        # the connection must NOT silently fall back to anonymous.
-        with mock.patch.object(mcp, "_read_auth", return_value={"type": "oauth", "access": "x"}):
+                asyncio.run(mcp._headers("remote", config))
             with self.assertRaises(RuntimeError):
-                asyncio.run(mcp._headers("github", config))
-        with mock.patch.object(mcp, "_read_auth", return_value=None):
-            with self.assertRaises(RuntimeError):
-                asyncio.run(mcp._headers("github", config))
-
-    def test_static_token_failure_is_the_kernel_unavailable_error(self):
-        config = {"type": "http", "url": "https://api.example/mcp", "credentialSource": "static-token"}
-        with mock.patch.object(mcp, "_read_auth", return_value=None):
-            with self.assertRaises(mcp.McpCredentialsUnavailable) as caught:
-                asyncio.run(mcp._headers("github", config))
-        self.assertEqual(
-            str(caught.exception),
-            "MCP credentials for 'github' are not available. Ask the user to connect it "
-            "in Settings > MCP; do not ask them to set environment variables.",
-        )
-        with mock.patch.object(mcp, "_read_auth", return_value=None):
-            with self.assertRaises(mcp.McpCredentialsUnavailable):
-                asyncio.run(mcp._auth_identity("github", config))
-
-    def test_static_token_bearer_is_never_env_or_command_resolved(self):
-        config = {"type": "http", "url": "https://api.example/mcp", "credentialSource": "static-token"}
-        # A bearer that LOOKS like an env-var name or a `!command` is attached
-        # as the literal pasted value, never resolved like a stored api_key.
-        for pasted in ("GITHUB_PAT_TOKEN", "!sh -c secret", "  spaced-token  "):
-            cred = {"type": "mcp_static_token", "endpoint": "https://api.example/mcp", "bearer": pasted}
-            with mock.patch.dict(os.environ, {"GITHUB_PAT_TOKEN": "env-resolved-token"}, clear=False):
-                with mock.patch.object(mcp, "_read_auth", return_value=cred):
-                    headers = asyncio.run(mcp._headers("github", config))
-                    identity = asyncio.run(mcp._auth_identity("github", config))
-            expected = pasted.strip()
-            self.assertEqual(headers["Authorization"], f"Bearer {expected}")
-            self.assertEqual(identity, hashlib.sha256(expected.encode()).hexdigest())
-            self.assertNotIn("env-resolved-token", headers["Authorization"])
-
-    def test_static_token_auth_identity_hashes_the_bound_bearer(self):
-        config = {"type": "http", "url": "https://api.example/mcp", "credentialSource": "static-token"}
-        cred = {"type": "mcp_static_token", "endpoint": "https://api.example/mcp", "bearer": "pasted-token"}
-        with mock.patch.object(mcp, "_read_auth", return_value=cred):
-            identity = asyncio.run(mcp._auth_identity("github", config))
-        self.assertEqual(identity, hashlib.sha256(b"pasted-token").hexdigest())
-        with mock.patch.object(mcp, "_read_auth", return_value=None):
-            with self.assertRaises(RuntimeError):
-                asyncio.run(mcp._auth_identity("github", config))
+                asyncio.run(mcp._auth_identity("remote", config))
 
     def test_diagnostics_do_not_contain_headers_or_env_secrets(self):
         async def host_request(*_args):
@@ -1025,8 +961,9 @@ class McpDiscoveryInventoryTest(unittest.TestCase):
         generation = self.generation({"type": "http"}, tools)
         generation.server = "a"
         broken = mcp.McpCredentialsUnavailable(
-            "MCP credentials for 'b' are not available. Ask the user to connect it"
-            " (/plugins or /mcp login b); do not ask them to set environment variables."
+            "MCP credentials for 'b' are not available. Ask the user to add or configure"
+            " the server with `unharnessed mcp add` (or in settings); do not ask them to"
+            " set environment variables."
         )
 
         async def get_locked(server):
