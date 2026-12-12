@@ -99,7 +99,7 @@ pub(super) struct Cli {
 
     // ---- Tool and resource options ----
     // ---- Prompt options ----
-    /// Replace the default system prompt
+    /// Replace the system prompt's preamble (the REPL contract always stays)
     #[arg(
         global = true,
         long = "system-prompt",
