@@ -852,3 +852,101 @@ fn scripted_event_shapes_round_trip_through_the_event_enum() {
             if matches!(**event, AssistantMessageEvent::Error { .. })
     )));
 }
+
+// ---------------------------------------------------------------------------
+// R1 (rev2 refs): a rebuild installed MID-RUN is served on the next turn.
+// ---------------------------------------------------------------------------
+
+/// A tool that simulates the ACP rebuild seam (`install_rebuilt`): while the
+/// tool batch runs, it REPLACES the agent's transcript. The loop owns a private
+/// `current_context` clone, so without the per-turn re-snapshot the rest of the
+/// run keeps serving the pre-rebuild rows — the fold would be announced but
+/// never served.
+struct RebuildTool {
+    agent: Mutex<Option<Arc<Agent>>>,
+}
+
+impl AgentTool for RebuildTool {
+    fn name(&self) -> &'static str {
+        "rebuild"
+    }
+
+    fn description(&self) -> &'static str {
+        "Rewrites the agent transcript."
+    }
+
+    fn parameters(&self) -> &serde_json::Value {
+        static SCHEMA: OnceLock<serde_json::Value> = OnceLock::new();
+        SCHEMA.get_or_init(|| serde_json::json!({ "type": "object", "properties": {} }))
+    }
+
+    fn execute(
+        self: Arc<Self>,
+        _tool_call_id: String,
+        _params: serde_json::Value,
+        _signal: AbortSignal,
+        _on_update: AgentToolUpdateCallback,
+    ) -> uh_agent::BoxFut<'static, anyhow::Result<AgentToolResult>> {
+        Box::pin(async move {
+            let agent = self
+                .agent
+                .lock()
+                .unwrap()
+                .clone()
+                .expect("the agent handle was installed");
+            agent
+                .set_messages(vec![AgentMessage::Standard(Message::User(
+                    uh_agent::types::UserMessage {
+                        content: uh_agent::types::UserContent::Text("fresh-from-rebuild".into()),
+                        timestamp: 0,
+                        rest: uh_types::JsonMap::new(),
+                    },
+                ))])
+                .await;
+            Ok(AgentToolResult::text("rebuilt"))
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_mid_run_rebuild_is_served_on_the_next_turn() {
+    let tool = Arc::new(RebuildTool {
+        agent: Mutex::new(None),
+    });
+    let provider = Arc::new(ScriptedProvider::new(test_model()));
+    let agent = Arc::new(Agent::new(AgentOptions {
+        initial_state: uh_agent::agent::AgentInitialState {
+            tools: Some(vec![Arc::clone(&tool) as Arc<dyn AgentTool>]),
+            ..Default::default()
+        },
+        stream_fn: Some(provider.stream_fn()),
+        ..Default::default()
+    }));
+    agent.set_model(test_model()).await;
+    *tool.agent.lock().unwrap() = Some(Arc::clone(&agent));
+
+    provider.push_tool_call_turn(None, vec![("call-1", "rebuild", serde_json::json!({}))]);
+    provider.push_text_turn("done");
+
+    agent.prompt("hi").await.unwrap();
+    agent.wait_for_idle().await;
+
+    let calls = provider.calls();
+    assert_eq!(calls.len(), 2, "one request before the rebuild, one after");
+    let served: Vec<String> = calls[1]
+        .messages
+        .iter()
+        .map(|message| match message {
+            uh_types::ai::Message::User(user) => user.content.text(),
+            other => format!("{other:?}"),
+        })
+        .collect();
+    assert!(
+        served.iter().any(|text| text == "fresh-from-rebuild"),
+        "the rebuilt transcript is served in-run: {served:?}"
+    );
+    assert!(
+        !served.iter().any(|text| text == "hi"),
+        "the pre-rebuild rows are gone from the request: {served:?}"
+    );
+}

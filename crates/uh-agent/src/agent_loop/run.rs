@@ -110,6 +110,21 @@ pub(crate) async fn run_loop(
                 }
             }
 
+            // A rebuild that landed during the previous tool batch (an in-run
+            // `compress` fold, a `decompress` expansion, the base compaction)
+            // replaced the agent transcript, not this run's private copy.
+            // Re-read it here, at the turn boundary, so the very next request
+            // serves what the session already serves — and so a receipt that
+            // promises "the next turn serves one line" is true in-run. The
+            // drain above emitted its rows, so the snapshot carries them too.
+            if let Some(refresh) = config.refresh_context.as_ref() {
+                if let Some(fresh) = refresh().await {
+                    if !Arc::ptr_eq(&fresh, &current_context.messages) {
+                        current_context.messages = fresh;
+                    }
+                }
+            }
+
             let message =
                 stream_assistant_response(current_context, config, signal, emit, stream_fn).await?;
             new_messages.push(AgentMessage::from(message.clone()));
