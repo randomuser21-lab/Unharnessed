@@ -1,6 +1,10 @@
 //! The append concern (moved with its concern): the append family -
 //! messages, retained variants, changes, compactions, customs,
 //! attributions, session info/state - and the leaf/label mutators.
+//!
+//! `append_compression_block` (the journaled compression-block row) follows the
+//! design of billion-context (MIT, github.com/ranxianglei/billion-context
+//! @935d3ae); no code is ported.
 
 use super::{
     format_iso_now, generate_id, load_entries_from_file, AgentMessage, ChildUsageOrigin, EntryBase,

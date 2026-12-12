@@ -1,4 +1,8 @@
 //! Cold and warm constructors for a windowed session store.
+//!
+//! The persisted-ref rule this reader enforces (`seq` on every entry, no
+//! migration, an older session declined) follows the design of billion-context
+//! (MIT, github.com/ranxianglei/billion-context @935d3ae); no code is ported.
 
 use std::collections::{HashMap, HashSet};
 use std::io::{self, BufRead, Read, Seek, SeekFrom};
