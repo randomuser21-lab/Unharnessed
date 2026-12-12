@@ -644,6 +644,106 @@ mod tests {
     }
 
 
+    // 20: the coverage a stored header DECLARES is exactly the coverage the
+    // block holds. The header line is the only thing a later reader (and the
+    // model itself) sees of a folded block, so a header naming a ref the block
+    // does not cover is the one corruption nothing can undo. Cases: one range,
+    // two ranges, two ranges with topics, a coverage with a HOLE, a reversed
+    // range.
+    #[test]
+    fn c20_the_stored_header_declares_exactly_the_coverage() {
+        use crate::tools::compress::range;
+        use std::collections::{BTreeSet, HashSet};
+
+        fn branch(count: u32) -> range::Branch {
+            range::Branch::new(
+                (1..=count)
+                    .map(|at| range::BranchEntry {
+                        id: format!("m{at:05}"),
+                        // 700 a row: the two-row cases clear the batch floor
+                        // on their own, so the test measures coverage only.
+                        tokens: 700,
+                    })
+                    .collect(),
+                HashSet::new(),
+            )
+        }
+
+        /// The refs the stored summary claims, read the way a later reader
+        /// reads them: every header line (the first, and each line after a
+        /// blank line).
+        fn declared(summary: &str) -> BTreeSet<u32> {
+            let mut out = BTreeSet::new();
+            let mut opens = true;
+            for line in summary.lines() {
+                let blank = line.trim().is_empty();
+                if opens && !blank {
+                    if let Ok(Some((refs, _))) = super::header(line) {
+                        // A header names one ref or a pair: the pair claims
+                        // EVERY ref between its ends, which is the whole point.
+                        let values: Vec<u32> = refs
+                            .split(|ch: char| !ch.is_ascii_alphanumeric())
+                            .filter_map(|token| token.strip_prefix('m'))
+                            .filter_map(|digits| digits.parse().ok())
+                            .collect();
+                        if let (Some(low), Some(high)) =
+                            (values.iter().min(), values.iter().max())
+                        {
+                            out.extend(*low..=*high);
+                        }
+                    }
+                }
+                opens = blank;
+            }
+            out
+        }
+
+        for (content, expected, uncvrd) in [
+            // one range
+            ("m00001\u{2013}m00003 one\nbody", vec![1, 2, 3], 4),
+            // two ranges
+            (
+                "m00001\u{2013}m00002 a\nbody\n\nm00005\u{2013}m00006 b\nbody",
+                vec![1, 2, 5, 6],
+                3,
+            ),
+            // two ranges, each with a topic
+            (
+                "m00001\u{2013}m00002 part A\nbody\n\nm00005\u{2013}m00006 part B\nbody",
+                vec![1, 2, 5, 6],
+                3,
+            ),
+            // a coverage with a hole: nothing may claim the rows in it
+            (
+                "m00001\u{2013}m00002 head\nbody\n\nm00007\u{2013}m00008 tail\nbody",
+                vec![1, 2, 7, 8],
+                5,
+            ),
+            // a reversed range: the set, not the direction, is what counts
+            ("m00006\u{2013}m00003 reversed\nbody", vec![3, 4, 5, 6], 7),
+        ] {
+            let request = request(content);
+            let plan = range::plan(&branch(12), &request.ranges, 20).expect("the range resolves");
+            let range::Decision::Fold(plan) = plan else {
+                panic!("expected a fold plan for {content:?}, got {plan:?}");
+            };
+            let covered: BTreeSet<u32> = plan
+                .ranges
+                .iter()
+                .flat_map(|resolved| resolved.ids.iter())
+                .map(|id| id.trim_start_matches('m').parse().expect("a numeric ref"))
+                .collect();
+            let claimed = declared(&request.summary);
+            assert_eq!(
+                claimed, covered,
+                "the stored header of {content:?} claims {claimed:?} but the block covers \
+                 {covered:?}"
+            );
+            assert_eq!(covered, expected.iter().copied().collect::<BTreeSet<u32>>(), "{content:?}");
+            assert!(!claimed.contains(&uncvrd), "{content:?} claims the hole at m{uncvrd:05}");
+        }
+    }
+
     // 19: a closing header with no body is still refused, and so is one named
     // after a blank line (the blank line is what makes a line a header).
     #[test]

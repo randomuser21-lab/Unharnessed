@@ -925,9 +925,14 @@ fn f_an_invalid_compress_writes_nothing_and_renders_the_same_rows() {
             format!("m09999\u{2013}m09999 ghost\n{summary}"),
             "not on the served branch",
         ),
+        // A ghost range as a SECOND block header, announced by the blank
+        // line. Without that blank line the line is body text, not a header
+        // (`tools::compress::content` c16: a header opens the content or
+        // follows a blank line), so the call would fold the first range and
+        // this case would stop testing a refusal at all.
         (
             format!(
-                "m00005\u{2013}m00006 good\n{summary}\nm09999\u{2013}m09999 ghost\n{summary}"
+                "m00005\u{2013}m00006 good\n{summary}\n\nm09999\u{2013}m09999 ghost\n{summary}"
             ),
             "not on the served branch",
         ),
