@@ -185,83 +185,134 @@ pub(crate) fn one_line(text: &str) -> String {
 #[must_use]
 pub(crate) fn clean(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    // A carriage return seen, not followed by a line feed so far.
-    let mut returned = false;
-    // The line being written: where it starts in `out`, and how many
-    // characters it holds so far.
-    let mut line = 0;
-    let mut column = 0;
-    while let Some(ch) = chars.next() {
-        if ch == '\r' {
-            returned = true;
-            continue;
-        }
-        if returned {
-            returned = false;
-            if ch != '\n' {
-                out.truncate(line);
-                column = out[line..].chars().count();
-            }
-        }
-        match ch {
-            '\n' => {
-                out.push('\n');
-                line = out.len();
-                column = 0;
-            }
-            '\t' => {
-                for _ in 0..4 - column % 4 {
-                    out.push(' ');
-                    column += 1;
-                }
-            }
-            '\u{1b}' => skip_escape(&mut chars),
-            // The C0 and C1 controls, and what reorders or hides text.
-            '\u{0}'..='\u{1f}'
-            | '\u{7f}'..='\u{9f}'
-            | '\u{202a}'..='\u{202e}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{feff}' => {}
-            _ => {
-                out.push(ch);
-                column += 1;
-            }
-        }
-    }
+    Strip::default().feed(&mut out, text);
     out
 }
 
-/// What follows an ESC, to its end: a CSI sequence, a string (OSC, DCS and
-/// the like, closed by BEL or ESC \), or a two- or three-character escape.
-fn skip_escape(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
-    match chars.next() {
-        Some('[') => {
-            for ch in chars.by_ref() {
-                if ('\u{40}'..='\u{7e}').contains(&ch) {
-                    break;
+/// The cleaning of a text that comes in pieces, as an answer streams in: what
+/// one piece needs to know of the ones before it, so that cleaning the pieces
+/// one after another gives exactly what [`clean`] gives of them all at once —
+/// a carriage return still knows the line it rewrites, a tab the column it
+/// lands on, and an escape sequence cut in two is read whole.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Strip {
+    /// The line being written: where it starts in the text cleaned so far,
+    /// and how many characters it holds.
+    line: usize,
+    column: usize,
+    /// A carriage return seen, not followed by a line feed so far.
+    returned: bool,
+}
+
+impl Strip {
+    /// Cleans `text` onto the end of `out`; answers how many bytes of it were
+    /// taken. All of them, but for the tail of an escape sequence this piece
+    /// ends inside: that is left for the next piece, so that a sequence split
+    /// in two is read as the one sequence it is. A text that ends inside one
+    /// and never goes on is cleaned as it stands: the sequence is dropped.
+    pub(crate) fn feed(&mut self, out: &mut String, text: &str) -> usize {
+        let mut chars = text.chars().peekable();
+        // Where the character being read starts in `text`.
+        let mut at = 0;
+        while let Some(ch) = chars.next() {
+            let ahead = at;
+            at += ch.len_utf8();
+            if ch == '\r' {
+                self.returned = true;
+                continue;
+            }
+            if self.returned {
+                self.returned = false;
+                if ch != '\n' {
+                    out.truncate(self.line);
+                    self.column = out[self.line..].chars().count();
+                }
+            }
+            match ch {
+                '\n' => {
+                    out.push('\n');
+                    self.line = out.len();
+                    self.column = 0;
+                }
+                '\t' => {
+                    for _ in 0..4 - self.column % 4 {
+                        out.push(' ');
+                        self.column += 1;
+                    }
+                }
+                '\u{1b}' => {
+                    // What follows an ESC is read to its end; a text that ends
+                    // inside one keeps that sequence for the next piece.
+                    let Some(read) = skip_escape(&mut chars) else {
+                        return ahead;
+                    };
+                    // What it read never came through this loop: counted here.
+                    at += read;
+                }
+                // The C0 and C1 controls, and what reorders or hides text.
+                '\u{0}'..='\u{1f}'
+                | '\u{7f}'..='\u{9f}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{feff}' => {}
+                _ => {
+                    out.push(ch);
+                    self.column += 1;
                 }
             }
         }
-        Some(']' | 'P' | 'X' | '^' | '_') => {
-            while let Some(ch) = chars.next() {
+        text.len()
+    }
+}
+
+/// What follows an ESC, to its end: a CSI sequence, a string (OSC, DCS and
+/// the like, closed by BEL or ESC \\), or a two- or three-character escape.
+/// Answers how many bytes it took to the end of it; `None` when the text ran
+/// out first, and the sequence is then to be read again with what comes next.
+fn skip_escape(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option<usize> {
+    let mut bytes = 0;
+    match step(chars, &mut bytes)? {
+        '[' => {
+            for ch in chars.by_ref() {
+                bytes += ch.len_utf8();
+                if ('\u{40}'..='\u{7e}').contains(&ch) {
+                    return Some(bytes);
+                }
+            }
+            None
+        }
+        ']' | 'P' | 'X' | '^' | '_' => {
+            while let Some(ch) = step(chars, &mut bytes) {
                 if ch == '\u{7}' {
-                    break;
+                    return Some(bytes);
                 }
                 if ch == '\u{1b}' {
-                    if chars.peek() == Some(&'\\') {
-                        chars.next();
+                    // Either it ends the string, or it starts `ESC \\`: at the
+                    // text's end that is not yet known, and the sequence waits.
+                    match chars.peek() {
+                        Some('\\') => {
+                            step(chars, &mut bytes);
+                            return Some(bytes);
+                        }
+                        Some(_) => return Some(bytes),
+                        None => return None,
                     }
-                    break;
                 }
             }
+            None
         }
         // A character set's designation: one more character.
-        Some('(' | ')' | '*' | '+' | '#' | '%' | ' ') => {
-            chars.next();
-        }
-        _ => {}
+        '(' | ')' | '*' | '+' | '#' | '%' | ' ' => step(chars, &mut bytes).map(|_| bytes),
+        // A two-character escape, whole.
+        _ => Some(bytes),
     }
+}
+
+/// The next character, and how many bytes it took.
+fn step(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, bytes: &mut usize) -> Option<char> {
+    let ch = chars.next()?;
+    *bytes += ch.len_utf8();
+    Some(ch)
 }
 
 /// Rows of at most `width` cells: broken at spaces, inside a word longer
@@ -448,6 +499,83 @@ mod tests {
             ("a\u{202e}b\u{feff}c", "abc"),
         ] {
             assert_eq!(clean(dirty), clean_text, "{dirty:?}");
+        }
+    }
+
+    /// `text` cleaned in pieces of `cuts` (byte offsets, ascending): what a
+    /// streaming answer does, one delta at a time, a piece that ends inside an
+    /// escape sequence keeping what was not read for the next one.
+    fn in_pieces(text: &str, cuts: &[usize]) -> String {
+        let mut strip = Strip::default();
+        let mut out = String::new();
+        let mut rest = String::new();
+        let mut from = 0;
+        for to in cuts.iter().copied().chain(std::iter::once(text.len())) {
+            rest.push_str(&text[from..to]);
+            let taken = strip.feed(&mut out, &rest);
+            rest.drain(..taken);
+            from = to;
+        }
+        out
+    }
+
+    // How cleaning in pieces could differ from cleaning whole, listed before
+    // the code was written: an escape sequence cut in two (a colour, an OSC
+    // with its BEL or its ESC \\, a character set's designation) leaks or
+    // loses what follows it; an ESC that ends a piece is eaten and the next
+    // piece's sequence reaches the terminal; a carriage return at the end of
+    // a piece does not rewrite the line it returns to, or rewrites it from
+    // the wrong place; a tab counts its column from the piece and not from
+    // its line; a control character at a piece's edge is kept or dropped.
+    #[test]
+    fn cleaning_in_pieces_is_cleaning_whole() {
+        let texts = [
+            "a\u{1b}[31mred\u{1b}[0m",
+            "\u{1b}]0;title\u{7}x",
+            "\u{1b}]8;;http://a\u{1b}\\link\u{1b}]8;;\u{1b}\\",
+            "\u{1b}[2K\u{1b}[1Gline",
+            "abc\u{1b}",
+            "abc\u{1b}[12",
+            "\u{1b}(Bplain",
+            "10%\r50%\r100%\n",
+            "a\r\nb",
+            "done\r",
+            "a\tb",
+            "x\n\ty",
+            "a\u{7}b\u{0}c\u{9b}d\u{7f}e",
+            "a\u{202e}b\u{feff}c",
+            // The pieces meet inside a sequence, a carriage return, a tab.
+            "\u{1b}[38;5;196mx\u{1b}]8;;file:///a\u{1b}\\y\u{7}z\r\u{1b}(0w\t漢v",
+            "one\r\ntwo\rthree\tfour\n\u{1b}[1;1Hfive",
+        ];
+        for text in texts {
+            let whole = clean(text);
+            // Two pieces, at every boundary there is.
+            for cut in 0..=text.len() {
+                if text.is_char_boundary(cut) {
+                    let pieces = in_pieces(text, &[cut]);
+                    assert_eq!(
+                        pieces, whole,
+                        "{text:?} cut at {cut} (two pieces): {pieces:?} != {whole:?}"
+                    );
+                }
+            }
+            // Three pieces, at every pair of boundaries: an OSC's BEL, its
+            // ESC \\, a designation's character, each in a piece of its own.
+            for first in (0..=text.len()).filter(|at| text.is_char_boundary(*at)) {
+                for second in (first..=text.len()).filter(|at| text.is_char_boundary(*at)) {
+                    assert_eq!(
+                        in_pieces(text, &[first, second]),
+                        whole,
+                        "{text:?} cut at {first} and {second} (three pieces)"
+                    );
+                }
+            }
+            // And one byte at a time, which cuts every sequence there is.
+            let every: Vec<usize> = (1..text.len())
+                .filter(|at| text.is_char_boundary(*at))
+                .collect();
+            assert_eq!(in_pieces(text, &every), whole, "{text:?} a byte at a time");
         }
     }
 

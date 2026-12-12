@@ -899,9 +899,15 @@ fn item_lines(
             } else {
                 stream.text.as_str().into()
             };
-            // A streaming text is laid out again at the next frame, so it is
-            // not kept: the copy of the page would never be looked up.
-            markdown::kept(pages, &text, width, Ink::text(), !streaming)
+            // A text still streaming is laid out as it grows: the rows it
+            // had are kept, and only what came since the last frame is laid
+            // out. Once it is over it is a page like any other, kept by its
+            // text.
+            if streaming {
+                pages.streaming((index, at), &text, width, Ink::text())
+            } else {
+                markdown::kept(pages, &text, width, Ink::text())
+            }
         }
         // A cell is drawn by `run_lines`, which `pieces` gathers every one of
         // into a run: none reaches here. Spelled out rather than wildcarded, so
