@@ -1406,6 +1406,12 @@ fn d_a_rewind_after_a_fold_keeps_the_refs_and_no_block_masks_by_mistake() {
         status.contains("foldable: m00004\u{2013}m00006"),
         "the coverage is offered again: {status}"
     );
+    // The block is journaled but folds nothing on this branch: the status must
+    // not count it active (it used to say "1 active block(s) mask 0 entries").
+    assert!(
+        status.contains("compressed: 0 active block(s)"),
+        "the abandoned block is not an active one: {status}"
+    );
     let empty = results
         .iter()
         .find(|text| text.contains("nothing to bring back"))
@@ -1426,6 +1432,13 @@ fn d_a_rewind_after_a_fold_keeps_the_refs_and_no_block_masks_by_mistake() {
     assert_eq!(
         meta["savedTokens"], 0,
         "the abandoned block saves nothing: {meta}"
+    );
+    // The same instant, the other surface: `_meta.unharnessed.context` reads one
+    // `ContextStatus` with `acp_status`, so its block list cannot disagree.
+    assert_eq!(
+        meta["blocks"],
+        json!([]),
+        "the abandoned block is not active in `_meta` either: {meta}"
     );
 
     let _ = client.request("session/close", &json!({ "sessionId": session_id }));

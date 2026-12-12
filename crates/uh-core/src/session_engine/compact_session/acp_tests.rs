@@ -21,7 +21,9 @@ mod tests {
     //! 15. the hit set is not deterministic / `limit` is ignored;
     //! 16. the status estimate counts the masked rows;
     //! 17. the status/nudge ranges are positional;
-    //! 18. a foldable run straddles an active block.
+    //! 18. a foldable run straddles an active block;
+    //! 19. a block a rewind left behind is counted active, so the status and
+    //!     `_meta` announce a fold that masks nothing.
     use crate::session_engine::compact_session::acp::*;
     use crate::session::manager::SessionManager;
     use std::sync::Arc;
@@ -501,16 +503,20 @@ mod tests {
         assert!(error.contains("refs"), "{error}");
     }
 
-    // 19 (R8): a block whose coverage left the branch is still an ACTIVE block
-    // in the journal and still answers `decompress b1`: the status must count
-    // it, not announce it absent because nothing masks any more.
+    // 19 (failure 19, reversing R8): a REWIND BEFORE A BLOCK. The block is
+    // journaled and still answers `decompress b1` ("covers rows this branch no
+    // longer holds"), but the served branch folds nothing, so the status and
+    // `_meta.unharnessed.context.blocks` — one `ContextStatus`, two renderings
+    // — must stop counting it active at the same moment the masked numbers go
+    // to zero. Counting the journal made the same line say "1 active block(s)
+    // mask 0 entries".
     #[tokio::test]
-    async fn t19_an_active_block_with_no_mask_is_still_counted() {
+    async fn t19_a_block_a_rewind_left_behind_is_not_counted_active() {
         let (session, refs) = folded();
         let rt = test_runtime(session);
         {
             let mut session = rt.session.lock().await;
-            let inside = session
+            let before = session
                 .retained_entries()
                 .iter()
                 .find(|entry| entry.ref_id().as_deref() == Some(refs[0].as_str()))
@@ -518,12 +524,47 @@ mod tests {
                 .id()
                 .expect("row id")
                 .to_string();
-            session.branch(&inside);
+            // The rewind target sits BEFORE the block's own row, so the branch
+            // holds neither the fold line nor a mask.
+            session.branch(&before);
+        }
+        {
+            let session = rt.session.lock().await;
+            let status = acp_context_status(&rt, &session);
+            let text = acp_status(&rt, &session);
+            assert_eq!(status.blocks, Vec::<String>::new(), "{text}");
+            assert_eq!(status.masked_entries, 0, "{text}");
+            assert_eq!(status.saved_tokens(), 0, "{text}");
+            assert!(text.contains("compressed: 0 active block(s)"), "{text}");
+            assert!(text.contains("mask 0 entr"), "{text}");
+        }
+        // The journal still owns the block: the receipt keeps saying why it
+        // brings nothing back on this branch.
+        let out = acp_decompress(&rt, &["b1".to_string()], &[], None)
+            .await
+            .unwrap();
+        assert!(out.contains("no longer holds"), "{out}");
+        // And a branch that holds the fold line counts it again: the count is
+        // the served view's, so it follows the branch back.
+        {
+            let mut session = rt.session.lock().await;
+            let tip = session
+                .retained_entries()
+                .last()
+                .expect("the folded session's last row")
+                .id()
+                .expect("row id")
+                .to_string();
+            session.branch(&tip);
         }
         let session = rt.session.lock().await;
-        let status = acp_status(&rt, &session);
-        assert!(status.contains("compressed: 1 active block(s)"), "{status}");
-        assert!(status.contains("mask 0 entr"), "{status}");
+        let status = acp_context_status(&rt, &session);
+        assert_eq!(
+            status.blocks,
+            vec!["b1".to_string()],
+            "a branch holding the block"
+        );
+        assert_eq!(status.masked_entries, 3, "the three covered rows");
     }
 
     // 20 (R5): the status threshold is the live trigger's: the CONFIGURED
