@@ -2599,6 +2599,7 @@ dependencies = [
  "clap_mangen",
  "futures",
  "libc",
+ "parking_lot",
  "serde",
  "serde_json",
  "tempfile",

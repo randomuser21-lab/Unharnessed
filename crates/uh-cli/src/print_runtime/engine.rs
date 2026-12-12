@@ -3,6 +3,8 @@
 //! modes share. The faux-script seam (`UNHARNESSED_FAUX_SCRIPT`) drives the
 //! same assembly without the network (verification harness only).
 
+use std::sync::PoisonError;
+
 use uh_agent::stream::{LlmContext, StreamFn, StreamRequestOptions};
 use uh_agent::types::Model as AgentModel;
 use uh_core::session::discovery::{
@@ -13,7 +15,6 @@ use uh_types::ai::Model;
 
 use crate::mode::RunOptions;
 
-use std::sync::PoisonError;
 /// Assemble the in-process session engine for a headless run: model
 /// resolution, session persistence, and the engine facade. The faux-script
 /// seam (`UNHARNESSED_FAUX_SCRIPT`) drives the same assembly without the
@@ -142,8 +143,8 @@ async fn build_headless_engine_with(
     // redirect an in-flight routed turn's continuation requests. The
     // settle clears the slot, and the switch lands there (the settle's
     // still-routed guard leaves it).
-    let armed_target: std::sync::Arc<std::sync::Mutex<Option<ProviderTarget>>> =
-        std::sync::Arc::new(std::sync::Mutex::new(None));
+    let armed_target: std::sync::Arc<parking_lot::Mutex<Option<ProviderTarget>>> =
+        std::sync::Arc::new(parking_lot::Mutex::new(None));
     let stream_fn = route_authoritative_stream_fn(
         std::sync::Arc::clone(&provider_target),
         std::sync::Arc::clone(&armed_target),
@@ -228,14 +229,14 @@ async fn build_headless_engine_with(
 /// re-evaluate against the new selection.
 fn route_authoritative_stream_fn(
     provider_target: ProviderTargetSlot,
-    armed_target: std::sync::Arc<std::sync::Mutex<Option<ProviderTarget>>>,
+    armed_target: std::sync::Arc<parking_lot::Mutex<Option<ProviderTarget>>>,
 ) -> StreamFn {
     std::sync::Arc::new(
         move |_requested: AgentModel, context: LlmContext, options: StreamRequestOptions| {
-            let armed = armed_target
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clone();
+            let armed = armed_target.lock().clone();
+            // The provider-target slot is uh-core's type (the daemon shares
+            // it), so its lock policy is not this crate's to change: every
+            // lock this crate owns is a `parking_lot` one that cannot poison.
             let target = armed
                 .or_else(|| {
                     provider_target
