@@ -597,6 +597,7 @@ fn search_context_finds_a_motif_that_only_exists_in_a_folded_entry() {
 /// provider received, the session row with that `seq` must start with the very
 /// text the tag is attached to.
 #[test]
+#[allow(clippy::too_many_lines)]
 fn an_in_run_fold_never_tags_a_row_with_another_rows_ref() {
     let home = tempfile::TempDir::new().unwrap();
     write_agent_driven_settings(home.path());
@@ -659,7 +660,24 @@ fn an_in_run_fold_never_tags_a_row_with_another_rows_ref() {
     let file = session_file(home.path());
     let bodies = session_bodies(&file);
     let echoed = echoed_context(&events(&stdout));
-    assert!(echoed.contains("<context-fold b1 "), "the fold is served:\n{echoed}");
+    // R4: `echoed.contains("<context-fold b1 ")` was satisfied by the compress
+    // RECEIPT copied into the echo ("… into b1 (<context-fold b1 …>)"), so the
+    // one test that claims to pin the in-run fold could not fail. The fold is
+    // SERVED only as a session line of its own: a `user:` line that STARTS
+    // with the header.
+    let fold_line = echoed
+        .lines()
+        .find(|line| line.starts_with("user:<context-fold b1 "))
+        .unwrap_or_else(|| {
+            panic!(
+                "the fold is served in-run as its own user line (not just quoted by the \
+                 receipt):\n{echoed}"
+            )
+        });
+    assert!(
+        fold_line.contains('\u{2013}'),
+        "the served header names a ref span: {fold_line}"
+    );
     let mut tagged = 0;
     for line in echoed.lines() {
         let Some((reference, body)) = tagged_line(line) else {
@@ -691,6 +709,17 @@ fn an_in_run_fold_never_tags_a_row_with_another_rows_ref() {
         .filter_map(|id| seqs_by_entry.get(id.as_str()?).copied())
         .collect();
     assert_eq!(covered_seqs.len(), covered, "the receipt and the journal agree");
+    // The covered bodies are GONE from the served context, not merely untagged.
+    for seq in &covered_seqs {
+        let body = bodies
+            .get(seq)
+            .unwrap_or_else(|| panic!("covered seq {seq} has no session row"));
+        let head: String = body.chars().take(40).collect();
+        assert!(
+            !echoed.contains(&head),
+            "a covered body is still served after the fold: {head:?}\n{echoed}"
+        );
+    }
     for line in echoed.lines() {
         let Some((reference, _)) = tagged_line(line) else {
             continue;

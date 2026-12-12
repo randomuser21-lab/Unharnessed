@@ -88,6 +88,17 @@ pub type GetContinuationMessagesFn = Arc<
 /// response at the output limit (`None`: the run ends on the cut).
 pub type OutputLimitMessageFn = Arc<dyn Fn() -> Option<AgentMessage> + Send + Sync>;
 
+/// Returns the agent's current transcript, when the run should serve it
+/// instead of its own private copy. A rebuild that lands MID-RUN (an in-run
+/// `compress` fold, a `decompress` expansion, the base compaction) writes the
+/// agent state, not the loop's `current_context`, so without this seam the
+/// rest of the run keeps serving the pre-rebuild rows while every session-side
+/// readout already announces the new shape. Read once per turn, after the
+/// steering/follow-up drain and before the request is built; `None` keeps the
+/// loop's own list (no rebuild landed).
+pub type RefreshContextFn =
+    Arc<dyn Fn() -> crate::BoxFut<'static, Option<Arc<Vec<AgentMessage>>>> + Send + Sync>;
+
 /// `beforeToolCall`: return `{ block: true }` to prevent execution.
 pub type BeforeToolCallFn = Arc<
     dyn Fn(
@@ -123,6 +134,9 @@ pub struct AgentLoopConfig {
     /// A response cut at the output limit goes on with this message, a few
     /// times in a row at most; `None` ends the run there.
     pub output_limit_message: Option<OutputLimitMessageFn>,
+    /// The agent's current transcript, read at each turn boundary so a rebuild
+    /// installed mid-run is actually served (see [`RefreshContextFn`]).
+    pub refresh_context: Option<RefreshContextFn>,
     /// Tool execution mode. Defaults to parallel (TS default).
     pub tool_execution: ToolExecutionMode,
     pub before_tool_call: Option<BeforeToolCallFn>,
@@ -150,6 +164,7 @@ impl AgentLoopConfig {
             get_follow_up_messages: None,
             get_continuation_messages: None,
             output_limit_message: None,
+            refresh_context: None,
             tool_execution: ToolExecutionMode::Parallel,
             before_tool_call: None,
         }

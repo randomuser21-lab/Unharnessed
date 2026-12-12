@@ -349,6 +349,21 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
     // built (`set_agent` below).
     let acp_enabled = compaction_settings.agent_driven.unwrap_or(false);
     let acp_runtime = if acp_enabled {
+        // R5: the status readout computes the threshold from the SAME inputs
+        // as the live trigger (`_meta.unharnessed.usage.compactAt`): the
+        // configured reserve and the request's output budget, never the
+        // default reserve and a zero output budget.
+        let acp_reserve_tokens = compaction_settings
+            .reserve_tokens
+            .unwrap_or(crate::session_engine::compaction::DEFAULT_RESERVE_TOKENS);
+        let acp_output_tokens = config.model_info.as_ref().map_or(0, |full| {
+            crate::session_engine::compaction::output_reserve(
+                full,
+                uh_types::ai::ModelThinkingLevel::from(
+                    config.thinking_level.unwrap_or(ThinkingLevel::Off),
+                ),
+            )
+        });
         Some(Arc::new(
             crate::session_engine::compact_session::acp::AcpRuntime::new(
                 wiring.session.clone(),
@@ -356,7 +371,8 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
                 compaction_settings
                     .keep_recent_tokens
                     .unwrap_or(crate::session_engine::compaction::DEFAULT_KEEP_RECENT_TOKENS),
-            ),
+            )
+            .with_threshold(acp_reserve_tokens, acp_output_tokens),
         ))
     } else {
         None
