@@ -6,7 +6,7 @@ use crate::args::{parse_args, INTERNAL_RUNTIME_COMMAND_MARKER};
 
 use crate::command_registry::{
     format_command_help, format_top_level_help, get_child_command_specs, get_command_spec,
-    is_help_command_request, public_command_names, REMOVED_COMMAND_NAMES,
+    is_help_command_request, public_command_names,
 };
 use crate::config::APP_NAME;
 use crate::global_flags::{extract_help_command_path, rotate_global_flags_before_command};
@@ -71,8 +71,7 @@ pub fn handle_public_command(args: &[String]) -> PublicCommandResult {
 
 fn handle_public_command_inner(args: &[String]) -> PublicCommandResult {
     let public: HashSet<&str> = public_command_names().into_iter().collect();
-    let removed: HashSet<&str> = REMOVED_COMMAND_NAMES.iter().copied().collect();
-    let args = rotate_global_flags_before_command(args, &public, &removed);
+    let args = rotate_global_flags_before_command(args, &public);
 
     if args.first().map(String::as_str) == Some("help") {
         if let Some(help_path) = extract_help_command_path(&args, 1) {
@@ -88,9 +87,6 @@ fn handle_public_command_inner(args: &[String]) -> PublicCommandResult {
     };
     let command = command.as_str();
 
-    if removed.contains(command) {
-        return reject_removed_command(&args);
-    }
     if !public.contains(command) {
         return continue_with(args.clone());
     }
@@ -117,9 +113,6 @@ fn print_requested_help(path: &[String]) -> PublicCommandResult {
     if path.is_empty() {
         crate::stdout_line(&format_top_level_help());
         return handled();
-    }
-    if REMOVED_COMMAND_NAMES.contains(&path[0].as_str()) {
-        return reject_removed_command(path);
     }
     let path_ref: Vec<&str> = path.iter().map(String::as_str).collect();
     if let Some(help) = format_command_help(&path_ref) {
@@ -153,20 +146,6 @@ fn get_command_path(args: &[String]) -> Vec<String> {
         path.push(arg.clone());
     }
     path
-}
-
-fn reject_removed_command(args: &[String]) -> PublicCommandResult {
-    let command = args.first().map_or_default(String::as_str);
-    let subcommand = args.get(1).map(String::as_str);
-    let replacement = match (command, subcommand) {
-        ("daemon", _) => Some("Run \"unharnessed help\" to see the agent commands.".to_string()),
-        _ => None,
-    };
-    let joined: Vec<&str> = args.iter().take(2).map(String::as_str).collect();
-    fail(
-        format!("Unknown command: {}", joined.join(" ")),
-        replacement,
-    )
 }
 
 fn run_mcp(args: &[String]) -> PublicCommandResult {

@@ -391,15 +391,11 @@ pub fn find_first_positional_argument(args: &[String]) -> Option<FirstPositional
 pub fn is_command_positional(
     positional: Option<&FirstPositionalArgument>,
     public_commands: &HashSet<&str>,
-    removed_commands: &HashSet<&str>,
 ) -> bool {
     match positional {
         None => false,
         Some(p) if p.after_separator => false,
-        Some(p) => {
-            let value = p.value.as_str();
-            public_commands.contains(value) || removed_commands.contains(value)
-        }
+        Some(p) => public_commands.contains(p.value.as_str()),
     }
 }
 
@@ -408,14 +404,13 @@ pub fn is_command_positional(
 pub fn rotate_global_flags_before_command(
     args: &[String],
     public_commands: &HashSet<&str>,
-    removed_commands: &HashSet<&str>,
 ) -> Vec<String> {
     let positional = find_first_positional_argument(args);
     let Some(positional) = positional else {
         return args.to_vec();
     };
     if positional.index == 0
-        || !is_command_positional(Some(&positional), public_commands, removed_commands)
+        || !is_command_positional(Some(&positional), public_commands)
     {
         return args.to_vec();
     }
@@ -489,21 +484,18 @@ mod tests {
         list.iter().map(std::string::ToString::to_string).collect()
     }
 
-    fn sets() -> (HashSet<&'static str>, HashSet<&'static str>) {
+    fn sets() -> HashSet<&'static str> {
         let mut public = HashSet::new();
         public.insert("status");
-        let mut removed = HashSet::new();
-        removed.insert("daemon");
-        (public, removed)
+        public
     }
 
     #[test]
     fn rotates_flags_before_command() {
-        let (public, removed) = sets();
+        let public = sets();
         let rotated = rotate_global_flags_before_command(
             &args(&["--no-session", "status"]),
             &public,
-            &removed,
         );
         assert_eq!(rotated, args(&["status", "--no-session"]));
     }
@@ -513,38 +505,35 @@ mod tests {
         // `--model x mcp list` used to rotate into `mcp list --model x`, which
         // mcp's strict argv parser rejected ("Usage: mcp list").
         let public: HashSet<&str> = HashSet::from(["mcp"]);
-        let removed: HashSet<&str> = HashSet::new();
         let rotated = rotate_global_flags_before_command(
             &args(&["--model", "x", "mcp", "list"]),
             &public,
-            &removed,
         );
         assert_eq!(rotated, args(&["mcp", "list"]));
     }
 
     #[test]
     fn keeps_flags_for_prompt_runs() {
-        let (public, removed) = sets();
+        let public = sets();
         let rotated =
-            rotate_global_flags_before_command(&args(&["-p", "status"]), &public, &removed);
+            rotate_global_flags_before_command(&args(&["-p", "status"]), &public);
         assert_eq!(rotated, args(&["-p", "status"]));
     }
 
     #[test]
     fn keeps_version_ahead_of_routing() {
-        let (public, removed) = sets();
+        let public = sets();
         let rotated =
-            rotate_global_flags_before_command(&args(&["--version", "status"]), &public, &removed);
+            rotate_global_flags_before_command(&args(&["--version", "status"]), &public);
         assert_eq!(rotated, args(&["--version", "status"]));
     }
 
     #[test]
     fn skips_consumed_flag_values() {
-        let (public, removed) = sets();
+        let public = sets();
         let rotated = rotate_global_flags_before_command(
             &args(&["--provider", "status", "status"]),
             &public,
-            &removed,
         );
         assert_eq!(rotated, args(&["status", "--provider", "status"]));
     }

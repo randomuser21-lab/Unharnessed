@@ -53,17 +53,6 @@ pub const COMMAND_SPECS: &[CommandSpec] = &[
     CommandSpec::new(&["model", "list"], "model list [search]", "List available models"),
 ];
 
-/// Command names that once existed and now print removal guidance.
-pub const REMOVED_COMMAND_NAMES: &[&str] = &[
-    "app",
-    "daemon",
-    "install",
-    "manage",
-    "remove",
-    "uninstall",
-    "update",
-];
-
 /// The top-level public command names.
 pub fn public_command_names() -> Vec<&'static str> {
     COMMAND_SPECS
@@ -168,9 +157,6 @@ pub fn get_child_command_specs(path: &[&str]) -> Vec<&'static CommandSpec> {
 /// True when a `help <path>` request resolves to help rather than a message.
 pub fn is_help_command_request(path: &[&str]) -> bool {
     if path.is_empty() || get_command_spec(path).is_some() {
-        return true;
-    }
-    if REMOVED_COMMAND_NAMES.contains(&path[0]) {
         return true;
     }
     if get_command_spec(&path[..1]).is_some() {
@@ -320,7 +306,6 @@ mod tests {
     fn help_command_request() {
         assert!(!is_help_command_request(&["bogus"]));
         assert!(is_help_command_request(&[]));
-        assert!(is_help_command_request(&["daemon"]));
     }
 
     #[test]
