@@ -134,7 +134,9 @@ async fn acp_test_bed(
         mcp: engine.mcp_manager.clone(),
         mcp_owner_id: std::sync::Arc::new("acp-test-owner".to_string()),
         mcp_server_names: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
-        session_lease: std::sync::Arc::new(Mutex::new(super::super::AcpSessionLease::default())),
+        session_lease: std::sync::Arc::new(std::sync::Mutex::new(
+            super::super::AcpSessionLease::default(),
+        )),
         model_catalog: std::sync::Arc::new(tokio::sync::Mutex::new(
             super::super::config_options::ModelCatalogCache::new(),
         )),

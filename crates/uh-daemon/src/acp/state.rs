@@ -68,7 +68,7 @@ pub(crate) struct AcpModeState {
     pub(super) mcp_server_names: Arc<std::sync::Mutex<Vec<String>>>,
     /// The session file's runtime lease, released by `session/close` and
     /// re-taken before a replacement session is admitted.
-    pub(super) session_lease: Arc<Mutex<AcpSessionLease>>,
+    pub(super) session_lease: Arc<std::sync::Mutex<AcpSessionLease>>,
     /// The cached model discovery (TS `refreshAvailableModels`'s memo): a
     /// fresh registry per discovery rebuilds the whole catalog, so the
     /// available list is reused until the auth document or `models.toml`
@@ -97,7 +97,9 @@ impl AcpModeState {
         let lease = Arc::clone(&self.session_lease);
         let agent_dir = Arc::clone(&self.agent_dir);
         tokio::task::spawn_blocking(move || {
-            let mut lease = lease.blocking_lock();
+            let mut lease = lease
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             lease.reacquire(current.as_deref(), &agent_dir)
         })
         .await
@@ -109,13 +111,22 @@ impl AcpModeState {
     /// release fsyncs the file tail, so it runs on the blocking pool too.
     pub(super) async fn release_session_lease(&self) {
         let lease = Arc::clone(&self.session_lease);
-        let _ = tokio::task::spawn_blocking(move || lease.blocking_lock().release()).await;
+        let _ = tokio::task::spawn_blocking(move || {
+            lease
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .release();
+        })
+        .await;
     }
 
     /// The watcher gave up on the old writer: keep the hold but refuse any
     /// replacement session (a live writer must not gain a second one).
-    pub(super) async fn abandon_session_lease(&self) {
-        self.session_lease.lock().await.abandoned = true;
+    pub(super) fn abandon_session_lease(&self) {
+        self.session_lease
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .abandoned = true;
     }
 
     /// The session's current model (the live slot the picker switch

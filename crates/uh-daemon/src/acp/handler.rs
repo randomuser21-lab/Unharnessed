@@ -720,7 +720,7 @@ async fn handle_session_close(
             if idle {
                 mode.release_session_lease().await;
             } else {
-                mode.abandon_session_lease().await;
+                mode.abandon_session_lease();
                 tracing::error!(
                     event = "acp_error",
                     error = "session/close: the old run never went idle; the session lease is abandoned"
@@ -769,7 +769,10 @@ mod tests {
         std::fs::write(&path, "{}").unwrap();
         let _held =
             crate::lease::acquire_runtime_session_lease(&path, mode.agent_dir.as_path()).unwrap();
-        *mode.session_lease.lock().await = super::super::AcpSessionLease {
+        *mode
+            .session_lease
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = super::super::AcpSessionLease {
             path: Some(path),
             held: None,
             ..Default::default()
