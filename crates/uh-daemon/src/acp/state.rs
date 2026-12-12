@@ -85,23 +85,37 @@ pub(crate) struct AcpModeState {
 impl AcpModeState {
     /// Take back the lease a previous `session/close` gave up, before a
     /// replacement session writes the same backing file. A refusal is an
-    /// admission error, never a second writer.
+    /// admission error, never a second writer. The lease work (file I/O,
+    /// fsync, retry sleeps) blocks, so it runs on the blocking pool, and the
+    /// lease lock is only ever taken there.
     pub(super) async fn reacquire_session_lease(&self) -> std::result::Result<(), String> {
         let current = {
             let persistence = self.engine.session.shared_persistence();
             let guard = persistence.lock().await;
             guard.get_session_file().map(Path::to_path_buf)
         };
-        self.session_lease
-            .lock()
-            .await
-            .reacquire(current.as_deref(), &self.agent_dir)
+        let lease = Arc::clone(&self.session_lease);
+        let agent_dir = Arc::clone(&self.agent_dir);
+        tokio::task::spawn_blocking(move || {
+            let mut lease = lease.blocking_lock();
+            lease.reacquire(current.as_deref(), &agent_dir)
+        })
+        .await
+        .map_err(|error| format!("session lease task failed: {error}"))?
     }
 
     /// Give up the session file once it is fenced and its kernel flushed:
-    /// another process may resume it while this connection stays open.
+    /// another process may resume it while this connection stays open. The
+    /// release fsyncs the file tail, so it runs on the blocking pool too.
     pub(super) async fn release_session_lease(&self) {
-        self.session_lease.lock().await.release();
+        let lease = Arc::clone(&self.session_lease);
+        let _ = tokio::task::spawn_blocking(move || lease.blocking_lock().release()).await;
+    }
+
+    /// The watcher gave up on the old writer: keep the hold but refuse any
+    /// replacement session (a live writer must not gain a second one).
+    pub(super) async fn abandon_session_lease(&self) {
+        self.session_lease.lock().await.abandoned = true;
     }
 
     /// The session's current model (the live slot the picker switch
@@ -141,6 +155,10 @@ pub(crate) struct AcpSessionLease {
     /// it unset, so admission never introduces a hold that was not ours).
     pub(super) path: Option<PathBuf>,
     pub(super) held: Option<crate::lease::SessionLease>,
+    /// A close watcher could not prove the old writer gone: the lease is
+    /// kept (releasing it would admit a second writer) but no replacement
+    /// may take it back.
+    pub(super) abandoned: bool,
 }
 
 impl AcpSessionLease {
@@ -148,6 +166,7 @@ impl AcpSessionLease {
         Self {
             path: held.as_ref().map(|lease| lease.session_path.clone()),
             held,
+            abandoned: false,
         }
     }
 
@@ -170,6 +189,14 @@ impl AcpSessionLease {
         current_path: Option<&Path>,
         agent_dir: &Path,
     ) -> std::result::Result<(), String> {
+        // An abandoned lease still belongs to a writer that never stopped:
+        // taking it back would let a second writer into the same file.
+        if self.abandoned {
+            return Err(
+                "the previous ACP session's writer never stopped; restart unharnessed to reuse this session file"
+                    .to_string(),
+            );
+        }
         // No startup lease (`--no-session`, or a failed fresh acquire):
         // never introduce a hold this process did not already own.
         let Some(leased_path) = self.path.as_deref() else {
