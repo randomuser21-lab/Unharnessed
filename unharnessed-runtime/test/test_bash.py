@@ -803,6 +803,236 @@ class BashTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.exit_code, 0)
         self.assertIn("ok", result.output)
 
+    async def test_timeout_validation(self):
+        for bad in (True, False, "1", 1.5j):
+            with self.assertRaises(TypeError):
+                bash("true", timeout=bad)
+        for bad in (0, -1, float("nan"), float("inf"), threading.TIMEOUT_MAX + 1):
+            with self.assertRaises(ValueError):
+                bash("true", timeout=bad)
+
+    async def test_timeout_none_disables_the_limit(self):
+        handle = bash("printf no-limit", timeout=None)
+        self.assertIsNone(handle._timeout)
+        self.assertIsNone(handle._timeout_timer)
+        result = await asyncio.wait_for(handle, timeout=5)
+        self.assertEqual(result.exit_code, 0)
+        self.assertEqual(result.output, "no-limit")
+
+    async def test_timeout_kills_group_and_marks_output(self):
+        handle = bash("sleep 30", timeout=0.2)
+        result = await asyncio.wait_for(handle, timeout=10)
+        self.assertNotEqual(result.exit_code, 0)
+        self.assertIn("0.2 s timeout", result.output)
+        self.assertTrue(handle._timed_out)
+        await _poll_group_dead(handle.pid)
+        for _ in range(100):
+            if handle._reaped:
+                break
+            await asyncio.sleep(0.02)
+        self.assertTrue(handle._reaped)
+        # The fired timer is cancelled at reap: it would otherwise re-fire forever.
+        self.assertTrue(handle._timeout_timer.finished.is_set())
+
+    async def test_timeout_notice_reports_timeout_seconds(self):
+        from rlm import repl
+
+        handle = bash("sleep 30", timeout=0.2)
+        await asyncio.wait_for(handle, timeout=10)
+        for _ in range(100):
+            if handle._reaped:
+                break
+            await asyncio.sleep(0.02)
+        self.assertTrue(handle._reaped)
+        cell_finished = asyncio.Event()
+        cell_finished.set()
+        captured: dict = {}
+
+        async def host_request(payload):
+            captured.update(payload)
+            return {"status": "ok"}
+
+        with mock.patch.object(repl, "is_active", return_value=True):
+            with mock.patch.object(repl, "host_request", host_request):
+                with mock.patch.object(repl, "emit"):
+                    await handle._notify_background_completion(
+                        cell_finished,
+                        {"id": handle._activity_id, "pid": handle._pid, "active": True},
+                    )
+        self.assertEqual(captured["type"], "bash.completed")
+        self.assertEqual(captured["timeoutSeconds"], 0.2)
+
+    async def test_arm_timeout_after_reap_arms_nothing(self):
+        handle = bash("true", timeout=None)
+        await asyncio.wait_for(handle, timeout=5)
+        for _ in range(100):
+            if handle._reaped:
+                break
+            await asyncio.sleep(0.02)
+        self.assertTrue(handle._reaped)
+        handle._arm_timeout(5)
+        self.assertIsNone(handle._timeout)
+        self.assertIsNone(handle._timeout_timer)
+
+    async def test_reap_cancels_the_grace_timer(self):
+        handle = bash("sleep 30")
+        handle.kill()  # TERM arms the grace timer
+        self.assertIsNotNone(handle._grace_timer)
+        await asyncio.wait_for(handle, timeout=10)
+        for _ in range(100):
+            if handle._reaped:
+                break
+            await asyncio.sleep(0.02)
+        self.assertTrue(handle._reaped)
+        self.assertTrue(handle._grace_timer.finished.is_set())
+
+    async def test_stop_waits_for_the_reap_lock(self):
+        handle = bash("sleep 30")
+        try:
+            with handle._kill_lock:
+                fut = asyncio.get_running_loop().run_in_executor(None, handle._stop)
+                await asyncio.sleep(0.1)
+                self.assertFalse(fut.done())  # blocked on the reap lock
+            await asyncio.wait_for(fut, timeout=2)
+        finally:
+            handle.kill(signal.SIGKILL)
+            await asyncio.wait_for(handle, timeout=10)
+
+    async def test_activity_kill_all_stops_running_handles(self):
+        from rlm.bash import activity_request
+
+        handles = [bash("sleep 30"), bash("sleep 30")]
+        try:
+            self.assertGreaterEqual(activity_request("kill_all")["killed"], 2)
+            for handle in handles:
+                result = await asyncio.wait_for(handle, timeout=10)
+                self.assertNotEqual(result.exit_code, 0)
+        finally:
+            for handle in handles:
+                handle.kill(signal.SIGKILL)
+
+    async def test_post_fence_output_stays_visible_on_the_handle(self):
+        handle = bash("trap 'echo after-exit-trap' EXIT; echo before-exit")
+        result = await asyncio.wait_for(handle, timeout=5)
+        self.assertEqual(result.exit_code, 0)
+        self.assertIn("before-exit", result.output)
+        for _ in range(100):
+            if "after-exit-trap" in handle.output():
+                break
+            await asyncio.sleep(0.05)
+        self.assertIn("after-exit-trap", handle.output())
+        self.assertIn("after-exit-trap", handle.tail())
+
+    async def test_gather_rejects_invalid_inputs(self):
+        with self.assertRaises(TypeError):
+            await gather("not-a-handle")
+        handle = bash("true")
+        try:
+            with self.assertRaises(TypeError):
+                await gather(handle, 42)
+        finally:
+            await asyncio.wait_for(handle, timeout=5)
+
+    async def test_unexpected_pump_failure_still_finalizes(self):
+        original = bash_module.BashHandle._consume_output
+        calls = []
+
+        def exploding(handle_self, chunk):
+            if not calls:
+                calls.append(chunk)
+                original(handle_self, chunk)
+                raise RuntimeError("pump exploded")
+            original(handle_self, chunk)
+
+        with mock.patch.object(threading, "excepthook"):
+            with mock.patch.object(bash_module.BashHandle, "_consume_output", exploding):
+                result = await asyncio.wait_for(bash("printf partial-before-crash"), timeout=5)
+        self.assertIn("partial-before-crash", result.output)
+
+    async def test_pump_read_error_marks_output_truncated(self):
+        original = bash_module.BashHandle._consume_output
+        calls = []
+
+        def broken(handle_self, chunk):
+            if not calls:
+                calls.append(chunk)
+                original(handle_self, chunk)
+                raise OSError("pipe read failed")
+            original(handle_self, chunk)
+
+        with mock.patch.object(bash_module.BashHandle, "_consume_output", broken):
+            result = await asyncio.wait_for(bash("printf partial-output"), timeout=5)
+        self.assertIn("partial-output", result.output)
+        self.assertIn("output truncated", result.output)
+
+    async def test_thread_start_failure_aborts_the_spawn(self):
+        for fail_at in (1, 2, 3):
+            with self.subTest(fail_at=fail_at):
+                handles: list = []
+                original_init = bash_module.BashHandle.__init__
+
+                def capturing_init(handle_self, command):
+                    handles.append(handle_self)
+                    original_init(handle_self, command)
+
+                calls = []
+                real_start = threading.Thread.start
+
+                def flaky_start(thread_self):
+                    calls.append(thread_self)
+                    if len(calls) == fail_at:
+                        raise RuntimeError("can't start new thread")
+                    real_start(thread_self)
+
+                with mock.patch.object(bash_module.BashHandle, "__init__", capturing_init):
+                    with mock.patch.object(threading.Thread, "start", flaky_start):
+                        with self.assertRaisesRegex(RuntimeError, "new thread"):
+                            bash("sleep 30")
+                handle = handles[0]
+                await _poll_group_dead(handle.pid)
+                for _ in range(200):
+                    if handle._reaped:
+                        break
+                    await asyncio.sleep(0.02)
+                self.assertTrue(handle._reaped)
+                with bash_module._live_lock:
+                    self.assertNotIn(handle, bash_module._live_handles)
+
+    async def test_abort_spawn_wait_timeout_keeps_handle_tracked(self):
+        captured: list = []
+        original_abort = bash_module.BashHandle._abort_spawn
+
+        def timing_out_abort(handle_self):
+            captured.append(handle_self)
+            with mock.patch.object(
+                handle_self._proc,
+                "wait",
+                side_effect=subprocess.TimeoutExpired("sleep 30", 5),
+            ):
+                original_abort(handle_self)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "UNHARNESSED_INTERNAL_ORPHAN_PROCESS_JOURNAL": os.path.join(tmp, "journal.jsonl"),
+                    "UNHARNESSED_KERNEL_OWNER_PID": str(os.getpid()),
+                },
+            ):
+                with mock.patch.object(bash_module, "_record_journal", return_value=False):
+                    with mock.patch.object(bash_module.BashHandle, "_abort_spawn", timing_out_abort):
+                        with self.assertRaisesRegex(RuntimeError, "journal enrollment"):
+                            bash("sleep 30")
+        handle = captured[0]
+        self.assertFalse(handle._reaped)
+        with bash_module._live_lock:
+            self.assertIn(handle, bash_module._live_handles)
+        # The real wait still succeeds: a second abort finishes the reap.
+        handle._abort_spawn()
+        self.assertTrue(handle._reaped)
+        with bash_module._live_lock:
+            self.assertNotIn(handle, bash_module._live_handles)
+
 
 async def _poll_group_dead(pgid: int, timeout: float = 5.0) -> None:
     deadline = asyncio.get_running_loop().time() + timeout
