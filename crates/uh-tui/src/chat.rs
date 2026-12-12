@@ -106,6 +106,20 @@ pub(crate) enum Tone {
     Error,
 }
 
+/// What a tool call ran, as the wire says it: the daemon titles a Python
+/// cell `Python cell` and every other tool by its own name, and gives the
+/// call its ACP `kind`. What a run of cells reads on its one line comes
+/// from here, never from the title on screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Ran {
+    /// A Python cell: `ipython`, whose code is what it ran.
+    Python,
+    /// A command in the shell: `bash`, whose ACP kind is `execute`.
+    Command,
+    /// Another tool: a file read or written, an MCP server's own.
+    Other,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) enum Kind {
     /// The model's reasoning: when it started, and when it was over.
@@ -119,6 +133,8 @@ pub(crate) enum Kind {
         id: String,
         /// `Python cell`, or the tool's name.
         title: String,
+        /// What it ran, from the wire.
+        ran: Ran,
         status: ToolStatus,
         /// The cell's code, or the tool's input as JSON.
         input: String,
