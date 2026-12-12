@@ -28,7 +28,6 @@ pub(crate) mod completions;
 pub(crate) mod config;
 pub(crate) mod file_processor;
 pub(crate) mod fuzzy;
-pub(crate) mod global_flags;
 pub(crate) mod image_load;
 pub(crate) mod initial_message;
 pub(crate) mod list_models;

@@ -375,50 +375,51 @@ pub fn agent_args(parsed: &Args, on: AgentOn) -> Vec<String> {
     out
 }
 
-/// Metadata about a single declared flag, derived from the clap `Cli` surface.
-pub struct FlagMeta {
-    /// The canonical long flag, e.g. `--model`.
-    pub long: String,
-    /// Short aliases, e.g. `t` (the leading dash is added by callers).
-    pub shorts: Vec<char>,
-    /// True when the flag consumes a separate value token.
-    pub takes_value: bool,
-}
-
-/// Every declared flag, derived once from the clap `Cli` command metadata.
-/// `global_flags` and `command_registry` read their flag lists from here so
-/// the argv surface is declared in exactly one place (`Cli`).
-pub fn declared_flags() -> Vec<FlagMeta> {
-    use clap::CommandFactory;
-    let command = Cli::command();
-    command
-        .get_arguments()
-        .filter(|arg| {
-            arg.get_long().is_some()
-                || arg
-                    .get_short_and_visible_aliases()
-                    .is_some_and(|v| !v.is_empty())
-        })
-        .map(|arg| {
-            let mut shorts: Vec<char> = Vec::new();
-            if let Some(short) = arg.get_short() {
-                shorts.push(short);
-            }
-            shorts.extend(arg.get_visible_short_aliases().unwrap_or_default());
-            FlagMeta {
-                long: arg.get_long().map_or_else(String::new, str::to_string),
-                shorts,
-                takes_value: arg.get_action().takes_values(),
-            }
-        })
-        .collect()
-}
-
 /// The command tree clap declares: the same surface that parses the argv and
 /// generates the completions, so help cannot drift from it.
 fn command_tree() -> clap::Command {
     use clap::CommandFactory;
     Cli::command()
+}
+
+/// The words a `help` request names (`help mcp list` -> `["mcp", "list"]`),
+/// with the global flags clap already knows skipped: the same flag surface,
+/// consumed by clap instead of by a second hand-written scanner.
+///
+/// `None` when the words cannot be read at all (a malformed flag), in which
+/// case the normal parse reports the error.
+#[must_use]
+pub fn help_words(args: &[String]) -> Option<Vec<String>> {
+    use clap::CommandFactory;
+    let tree = Cli::command();
+    let mut cmd = clap::Command::new("unharnessed");
+    for arg in tree.get_arguments() {
+        // Flags only: the run's own positional is what we are reading.
+        if arg.get_long().is_none() && arg.get_short().is_none() {
+            continue;
+        }
+        cmd = cmd.arg(arg.clone());
+    }
+    cmd = cmd
+        .disable_help_flag(true)
+        .disable_version_flag(true)
+        .args_override_self(true)
+        .arg(
+            clap::Arg::new("words")
+                .value_name("COMMAND")
+                .num_args(0..)
+                .trailing_var_arg(true)
+                .allow_hyphen_values(true),
+        );
+    let tokens: Vec<&str> = std::iter::once("unharnessed")
+        .chain(args.iter().map(String::as_str))
+        .collect();
+    let matches = cmd.try_get_matches_from(tokens).ok()?;
+    Some(
+        matches
+            .get_many::<String>("words")
+            .map_or_else(Vec::new, |words| words.cloned().collect()),
+    )
 }
 
 /// The top-level help, rendered by clap.

@@ -4,7 +4,6 @@ use std::collections::HashSet;
 
 
 use crate::config::APP_NAME;
-use crate::global_flags::extract_help_command_path;
 
 /// The outcome of routing the argv through the public command layer.
 #[derive(Debug, Clone)]
@@ -81,7 +80,7 @@ fn handle_public_command_inner(args: &[String]) -> PublicCommandResult {
     let args = args.to_vec();
 
     if args.first().map(String::as_str) == Some("help") {
-        if let Some(help_path) = extract_help_command_path(&args, 1) {
+        if let Some(help_path) = crate::args::help_words(&args[1..]) {
             // `help <command>` asks about a command; `help me fix the tests`
             // asks about nothing and stays a message.
             let names_a_command = help_path
