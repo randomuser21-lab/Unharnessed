@@ -33,7 +33,7 @@
 
 Unharnessed is a coding agent harness built on one idea: **the model gets exactly one tool**, `ipython`, a persistent CPython REPL. There is no `read`, no `grep`, no `edit_file`, no `web_fetch`. Reading a file, searching a repository, patching forty call sites, starting a dev server or calling an MCP service: all of it is Python the model writes, in a kernel that stays alive for the whole session.
 
-The harness around it (Rust) does the rest of the job: the agent loop, compaction, goals, provider retry and failover, sessions. It ships as a terminal app, a headless CLI and an [ACP](https://agentclientprotocol.com) agent. This fork is terminal-only: it has no IDE extension and no webview.
+The harness around it (Rust) does the rest of the job: the agent loop, compaction, provider retry and failover, sessions. It ships as a terminal app, a headless CLI and an [ACP](https://agentclientprotocol.com) agent. This fork is terminal-only: it has no IDE extension and no webview.
 
 Run a one-shot prompt with `unharnessed -p "your prompt"` (globally installed binary), or from this checkout with `cargo unharnessed -p "your prompt"` (Cargo alias for the local debug binary).
 
@@ -58,7 +58,7 @@ Several `ipython` tool calls emitted in the same assistant message are coalesced
   - [`bash()`: async by default](#bash-async-by-default)
   - [Variables instead of context](#variables-instead-of-context)
   - [Functions instead of tools](#functions-instead-of-tools)
-- [Two ways to run](#two-ways-to-run): Turn, Goal
+- [Turns](#turns): the model decides when it is done
 - [Wake-ups](#wake-ups): the session starts its own turns
 - [Compaction](#compaction): the context is summarised, the kernel is not
 - [Sessions](#sessions): JSONL, resume, kernel snapshots
@@ -138,7 +138,7 @@ server.tail(20)                                 # last lines, without waiting
 result = await build                            # BashResult(exit_code, output, duration)
 ```
 
-- Each call is a new process in its own **process group**, so `kill()` takes the whole tree down; an orphan journal reaps leftovers after a crash (a kill-on-close job object on Windows).
+- Each call is a new process in its own **process group**, so `kill()` takes the whole tree down; an orphan journal reaps leftovers after a crash.
 - A command still running after `timeout` (10 minutes by default) gets SIGTERM, then SIGKILL, and its notice says so.
 - When a command outlives the cell that started it, the model gets a `[bash-done pid:… exit:…]` message when it ends. If the session is idle, that message **starts a new turn** (see [Wake-ups](#wake-ups)).
 - `os.chdir()` and `os.environ` changes in Python apply to later `bash()` calls.
@@ -176,34 +176,9 @@ This is the difference with *code mode*: there, the model's script can only call
 
 ---
 
-## Two ways to run
+## Turns
 
-Unharnessed has two ways to drive the model. They differ on one question: **who decides that the work is done?**
-
-| Mode | Who decides it's done | Start it with | Use it for |
-|---|---|---|---|
-| **Turn** | the model, once | a message | questions, focused changes, back and forth |
-| **Goal** | the model, *after auditing its work* | `/goal <objective>` or `--goal` | long tasks that take many turns |
-
-### Turn
-
-The default. You send a message, the model calls `ipython` as many times as it needs, and the turn ends when it answers without a tool call. The hand comes back to you.
-
-### Goal
-
-A goal is an objective that **persists across turns**. Each time the model stops, the harness sends it a continuation: the objective, the tokens used, the budget left, and an instruction to audit the current state against every requirement before claiming anything. It keeps going until the model calls, from the kernel:
-
-```python
-await goal.complete()          # saying "done" is not enough: the goal ends only on this call
-await goal.block("reason")     # only the user or an outside change can lift this
-```
-
-- **Optional token budget** (`--goal-token-budget`, or `goal.create(..., token_budget=)`): when it runs out, the goal turns `budget_limited` and the model is told to wrap up, not to declare victory.
-- **Pause, resume, clear** from `/goal` or from the terminal UI's message box, which shows the goal's line and its timer.
-- **It can't loop forever.** A turn is *idle* when it calls no tool while no `bash()` command runs. After **3 idle turns in a row**, the harness marks the goal `blocked` with the model's last words as the reason, and the hand comes back (`-p` exits 0).
-
-  Why: on Terminal-Bench, before this rule, a model that was truly stuck kept answering *"Operator action is required, I will not falsely mark the goal complete"* to every continuation: 440 replies and $37 on a task where the official Codex run spent $4.82.
-- **Waiting is not idling.** While a `bash()` command runs, a turn without a tool call is the model waiting on it: the next continuation leaves when the last command ends, or every 10 minutes for one that never does (a server).
+You send a message, the model calls `ipython` as many times as it needs, and the turn ends when it answers without a tool call. The hand comes back to you.
 
 ### Planning with a todo list
 
@@ -213,10 +188,10 @@ For a long task, the model can keep an explicit plan in the kernel. The state is
 await todo.add("audit the call sites")
 await todo.update(1, status="in_progress")
 await todo.complete(1)
-await todo.list()          # items plus the current goal, if any
+await todo.list()          # the current items
 ```
 
-Items carry an integer `id` and a status (`pending`, `in_progress`, `done`). Ids are never reused after `remove` or `clear`. A list is capped at 50 items of at most 500 characters each; invalid ids, types and statuses are rejected with an explicit error. No goal is required, and `goal.*` is unchanged — `todo.list()` simply reports the active goal alongside the items. The skill is pre-imported in the kernel like `goal`, so no tool schema reaches the model.
+Items carry an integer `id` and a status (`pending`, `in_progress`, `done`). Ids are never reused after `remove` or `clear`. A list is capped at 50 items of at most 500 characters each; invalid ids, types and statuses are rejected with an explicit error. The skill is pre-imported in the kernel, so no tool schema reaches the model.
 
 ### Task ledger
 
@@ -233,11 +208,10 @@ Entries have an integer `id`, a `kind` (`goal`, `constraint`, `decision`, `ruled
 
 ## Wake-ups
 
-An idle session doesn't need you to start its next turn. Three events do it:
+An idle session doesn't need you to start its next turn. Two events do it:
 
 1. **A background `bash()` ends** after the cell that started it. The model gets `[bash-done pid:… exit:…]` and picks up from there: start a 20-minute build, end the turn, get woken when it's done.
-2. **A goal's backoff ends**, or its wait on a running command does.
-3. **A provider quota resets** (see [Providers and failover](#providers-and-failover)).
+2. **A provider quota resets** (see [Providers and failover](#providers-and-failover)).
 
 In the terminal UI and ACP, the agent starts the turn itself and streams it like any other. With `-p`, the process waits for them before exiting, at most `--background-wait-ms` per wait (10 minutes by default, `0` for no wait), then kills what is still running.
 
@@ -274,11 +248,10 @@ Any single variable above 16 MiB is dropped at compaction, and the notice names 
 
 A skill is a folder with a `SKILL.md` (a name, a one-line description, then instructions). Only the name and description go into the system prompt; the model reads the file when the task matches it.
 
-**A skill with a `pyproject.toml` is a Python skill**: it's installed in the kernel venv and pre-imported, so the model calls it as a plain Python object, no tool schema involved. The four built-in skills are the kernel's API to the harness:
+**A skill with a `pyproject.toml` is a Python skill**: it's installed in the kernel venv and pre-imported, so the model calls it as a plain Python object, no tool schema involved. The built-in skills are the kernel's API to the harness:
 
 | Skill | In the kernel | What it does |
 |---|---|---|
-| `goal` | `await goal.create(...)`, `.get()`, `.complete()`, `.block(reason)` | [Goals](#goal) |
 | `todo` | `await todo.list()`, `.add(text)`, `.update(id, ...)`, `.complete(id)`, `.remove(id)`, `.clear()` | [Planning with a todo list](#planning-with-a-todo-list) |
 | `mcp` | `await mcp.search_tools(...)`, `.call_tool(...)`, ... | [MCP](#mcp-inside-the-kernel) |
 | `attach-image` | `await attach_image(*paths)` | puts images in the model's context |
@@ -329,7 +302,7 @@ served is gone too: only servers you declare are dispatchable. A local
 
 ### When a provider fails
 
-A long goal shouldn't die on a 529. A failed turn goes through a chain before it reaches you:
+A long task shouldn't die on a 529. A failed turn goes through a chain before it reaches you:
 
 1. **Retry** the same provider: 3 times, with exponential backoff from 2 s, honouring the server's `Retry-After`.
 2. **Fail over** to another configured endpoint serving the same model: 1 s doubling backoff up to 30 s, at most 8 retries for the whole chain.
@@ -351,7 +324,7 @@ A memory is the agent keeping notes about you from one session to the next. The 
 
 #### No permission prompts
 
-Most harnesses stop before a command and wait for you to approve it; nothing moves until you're back at the screen. Unharnessed never blocks a call, so a goal can run on its own. It's a bet, taken early: models keep getting better at judging what is safe to run, and a harness built around asking would have to be taken apart later. Today it's the riskier choice: until the bet is won, **run it in a container**.
+Most harnesses stop before a command and wait for you to approve it; nothing moves until you're back at the screen. Unharnessed never blocks a call, so a long task can run on its own. It's a bet, taken early: models keep getting better at judging what is safe to run, and a harness built around asking would have to be taken apart later. Today it's the riskier choice: until the bet is won, **run it in a container**.
 
 #### A minimal system prompt
 
@@ -363,7 +336,7 @@ Every rule in a system prompt is a decision made for the model, and it sits in t
 
 ### Terminal
 
-`unharnessed`, run in a terminal with no `-p`, opens the panel full screen: the conversation with its thinking and its cells, the **kernel panel** (variables, running servers, a stop button), the providers' sign-ins, the model and effort menus, the saved conversations, the settings, MCP servers and skills. It is an ACP client of its own agent process. [Install](#install) it with one command.
+`unharnessed`, run in a terminal with no `-p`, opens the panel full screen: the conversation with its thinking and its cells, the **kernel panel** (variables, running servers, a stop button), the model and effort menus, and the saved conversations. It is an ACP client of its own agent process. [Install](#install) it with one command.
 
 ```bash
 unharnessed                       # a new conversation in this folder
@@ -378,13 +351,12 @@ unharnessed --resume              # pick one among the saved conversations
 unharnessed -p "Compute 2**100 in the kernel"     # text output
 unharnessed --mode json -p "..."                  # JSON event stream
 unharnessed -c -p "..."                           # continue the last session
-unharnessed -p --goal "Port the test suite to pytest" --goal-token-budget 2000000
 unharnessed model list                            # every model you have credentials for
 unharnessed --model <id> --thinking high -p "..."
 unharnessed prompt                                # the assembled system prompt
 ```
 
-`--mode json` streams every event: message deltas, tool calls, `compaction_start`/`compaction_end`, `goal_update`. Built for benchmarks and scripts.
+`--mode json` streams every event: message deltas, tool calls, `compaction_start`/`compaction_end`. Built for benchmarks and scripts.
 
 ### ACP
 
@@ -398,7 +370,7 @@ unharnessed prompt                                # the assembled system prompt
 ┌─────────────────────────┐   ACP (JSON-RPC, stdio)   ┌────────────────────────────────┐
 │ uh-tui  terminal UI     │ ────────────────────────▶ │ unharnessed  (Rust)            │
 └─────────────────────────┘                           │                                │
-              unharnessed -p / --mode json  ────────▶ │ uh-cli      binary, -p, logins │
+              unharnessed -p / --mode json  ────────▶ │ uh-cli      binary, -p          │
                      or --mode acp        ────────▶ │ uh-daemon   ACP transport      │
                                                       │ uh-core     session engine     │
                                                       │ uh-agent    turn loop          │
@@ -414,16 +386,16 @@ unharnessed prompt                                # the assembled system prompt
 
 | Path | What it is |
 |---|---|
-| [`crates/uh-types`](crates/uh-types) | the only shared vocabulary: messages, session entries, goal state |
+| [`crates/uh-types`](crates/uh-types) | the only shared vocabulary: messages, session entries |
 | [`crates/uh-log`](crates/uh-log) | the process-wide JSONL diagnostic sink (`<agentDir>/logs/harness.jsonl`) and the `tracing` subscriber behind it |
 | [`crates/uh-ai`](crates/uh-ai) | the OpenAI-compatible `openai-completions` client and a faux provider for tests, usage accounting, overflow detection |
 | [`crates/uh-agent`](crates/uh-agent) | the turn loop: provider stream, tool dispatch, aborts. Tool-agnostic |
-| [`crates/uh-core`](crates/uh-core) | the session engine: kernel, compaction, goals, retry/failover, wakes, sessions, skills, MCP, system prompt |
+| [`crates/uh-core`](crates/uh-core) | the session engine: kernel, compaction, retry/failover, wakes, sessions, skills, MCP, system prompt |
 | [`crates/uh-daemon`](crates/uh-daemon) | the ACP transport and the session leases (no daemon, despite the name) |
 | [`crates/uh-tui`](crates/uh-tui) | the terminal UI: `unharnessed` in a terminal, an ACP client over its own agent process |
-| [`crates/uh-cli`](crates/uh-cli) | the `unharnessed` binary: flags, `-p` runtime, provider sign-ins |
+| [`crates/uh-cli`](crates/uh-cli) | the `unharnessed` binary: flags and the `-p` runtime |
 | [`unharnessed-runtime`](unharnessed-runtime) | the Python kernel: the REPL protocol, `bash()`, the MCP client, snapshots |
-| [`skills`](skills) | the built-in skills: `goal`, `todo`, `mcp`, `attach-image` |
+| [`skills`](skills) | the built-in skills: `todo`, `mcp`, `attach-image` |
 
 Dependencies go one way, from `uh-types` up to `uh-cli`. Each crate's README states its scope, its non-goals and its public API.
 
@@ -447,17 +419,17 @@ curl -LsSf https://astral.sh/uv/install.sh | sh
 ## Build from source
 
 Rust 1.98.1 (pinned in `rust-toolchain.toml`) and [uv](https://docs.astral.sh/uv/).
-Iterate through `scripts/fast-cargo.sh` (sccache + mold + nextest), not `cargo` directly:
+Build with [Forge](https://github.com/0xtlt/forge), a drop-in `rustc` codegen backend and Cargo wrapper (no LLVM) installed globally in `~/.forge` and on `PATH`: it runs the usual Cargo commands.
 
 ```bash
-scripts/fast-cargo.sh check         # fmt + clippy + tests, debug
-scripts/fast-cargo.sh test          # nextest run
-scripts/fast-cargo.sh build-dev     # debug binary -> target/debug/unharnessed
-scripts/fast-cargo.sh release-full  # the shipping binary -> target/release/unharnessed
+forge check -p uh-cli              # type-check one crate
+forge test --fast                  # the test suite, in parallel
+forge build -p uh-cli              # debug binary -> target/debug/unharnessed
+forge build --release -p uh-cli    # the shipping binary -> target/release/unharnessed
 ./target/release/unharnessed --unharnessed-bootstrap     # build the kernel venv
 ```
 
-`release-full` is the **only** binary to distribute: the `release` profile stays intact (full LTO, a single codegen unit, `opt-level = 3`, `debug = false`, `strip = "symbols"`). `release-fast` builds the same code with LTO off for intermediate validation only — never ship it. While an agent works, everything stays in debug: `scripts/cargo-mw.sh` refuses `--release` / `--profile release*` / `--profile dist` (force with `UH_ALLOW_RELEASE=1`) and caps the machine-wide job count so parallel agents cannot oversubscribe the CPU. The `dev`/`test` profiles are kept fast for iteration (`cargo check -p <crate>`, `cargo test -p <crate> --lib`).
+`forge build --release` is the **only** binary to distribute: the `release` profile stays intact (full LTO, a single codegen unit, `opt-level = 3`, `debug = false`, `strip = "symbols"`). The `dev`/`test` profiles are kept fast for iteration (`forge check -p <crate>`, `forge test -p <crate> --lib`).
 
 Credentials live in `~/.unharnessed/models.json` (per provider) or in the providers' usual environment variables. Settings live in `~/.unharnessed/settings.json` and `<project>/.unharnessed/settings.json`.
 
@@ -467,12 +439,12 @@ Credentials live in `~/.unharnessed/models.json` (per provider) or in the provid
 - `scripts/unharnessed-smoke.sh <dir>`: drives the real binary end to end against a real model.
 - `benchmarks/run.py benchmarks/suite.json`: benchmark a real binary against the fixed suite (`--binary target/release/unharnessed`, `--suite benchmarks/suite.json`, `--repeats`, `--jobs`, `--offline`); writes per-version `runs.jsonl`/`summary.json`/`meta.json` under `benchmarks/results/`, standard library only, nothing installed or uploaded.
 - `scripts/unharnessed-wakes-e2e.py <dir>`: provider retry and wake-ups, in `-p` and ACP, with the faux provider.
-- `scripts/unharnessed-todo-e2e.py <dir>`: the todo skill on the real binary — create, update and complete items, validation errors, the goal link, then survival across `/compact` and `--resume` in a new process.
+- `scripts/unharnessed-todo-e2e.py <dir>`: the todo skill on the real binary — create, update and complete items, validation errors, then survival across `/compact` and `--resume` in a new process.
 - `scripts/unharnessed-ledger-e2e.py <dir>`: the ledger skill on the real binary — durable notes, validation errors and the entry cap, verbatim splicing into the compaction summary, then survival across `/compact` and `--resume` in a new process.
 - `scripts/unharnessed-ledger-real-e2e.py <dir>`: the same path against the **real configured model** (global `~/.unharnessed` model/provider, no faux provider): the model writes the notes, the real summarizer receives the ledger as guidance and the notes come back verbatim, then `--resume` in a new process. The global model config is copied into an isolated agent dir with a narrow `keepRecentTokens` so a short session can be summarised.
 - `scripts/unharnessed-terminal-path-e2e.py <dir>`: a full ACP prompt with the `ipython` tool, then a terminal relaunch with `--continue` and the same `--session-dir`, which must load that conversation and not start a new one.
 - `scripts/unharnessed-skill-loading.sh <dir>`: skill loading, no model needed.
-- A pushed tag `v<version>` releases the terminal's archives: [`terminal-release.yml`](.github/workflows/terminal-release.yml) builds the `unharnessed-<target>.tar.gz` of macOS, Linux and Windows, checks their SHA-256 and attaches them to a GitHub release. Run by hand, the workflow only builds them.
+- A pushed tag `v<version>` releases the terminal's archives: [`terminal-release.yml`](.github/workflows/terminal-release.yml) builds the `unharnessed-<target>.tar.gz` of macOS and Linux, checks their SHA-256 and attaches them to a GitHub release. Run by hand, the workflow only builds them.
 
 ---
 

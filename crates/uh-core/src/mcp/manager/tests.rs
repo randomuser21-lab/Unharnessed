@@ -108,7 +108,7 @@ fn acp_server_ownership() {
         name: "session-tool".to_string(),
         command: "run".to_string(),
         args: vec![],
-        cwd: "/tmp".to_string(),
+        cwd: Some("/tmp".to_string()),
         env: HashMap::new(),
     }];
     assert!(manager.replace_acp_servers(&servers, "client-a").unwrap());
@@ -147,7 +147,7 @@ fn concurrent_admissions_of_two_owners_admit_exactly_one() {
                         name: format!("tool-{owner}"),
                         command: "run".to_string(),
                         args: vec![],
-                        cwd: "/tmp".to_string(),
+                        cwd: Some("/tmp".to_string()),
                         env: HashMap::new(),
                     }];
                     barrier.wait();
@@ -242,7 +242,7 @@ async fn config_host_handler_resolves_user_and_acp_servers() {
         name: "session-tool".to_string(),
         command: "run".to_string(),
         args: vec![],
-        cwd: "/tmp".to_string(),
+        cwd: Some("/tmp".to_string()),
         env: HashMap::new(),
     }];
 
@@ -301,7 +301,7 @@ async fn list_connections_host_handler_serves_the_inventory() {
                 name: "session-tool".to_string(),
                 command: "run".to_string(),
                 args: vec![],
-                cwd: "/tmp".to_string(),
+                cwd: Some("/tmp".to_string()),
                 env: HashMap::new(),
             }],
             "client-a",
@@ -360,7 +360,7 @@ async fn config_host_handler_prefers_the_user_server_over_acp() {
                 name: "session-tool".to_string(),
                 command: "acp-run".to_string(),
                 args: vec![],
-                cwd: "/tmp".to_string(),
+                cwd: Some("/tmp".to_string()),
                 env: HashMap::new(),
             }],
             "client-a",

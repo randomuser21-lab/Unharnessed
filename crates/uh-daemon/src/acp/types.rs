@@ -374,7 +374,9 @@ impl NewSessionParams {
             Some(_) => return Err("cwd must be a string".to_string()),
         };
         let mcp_servers = match params.get("mcpServers") {
-            None => Vec::new(),
+            // The SDK schema declares the field `DefaultOnNull`: an explicit
+            // `null` is an empty list, not a wrong kind.
+            None | Some(Value::Null) => Vec::new(),
             Some(Value::Array(servers)) => servers.clone(),
             Some(_) => return Err("mcpServers must be an array".to_string()),
         };
@@ -507,6 +509,9 @@ mod tests {
     fn new_session_params_reject_known_fields_of_the_wrong_kind() {
         let params = NewSessionParams::parse(&json!({ "cwd": "/tmp", "mcpServers": [] })).unwrap();
         assert_eq!(params.cwd.as_deref(), Some("/tmp"));
+        assert_eq!(params.mcp_servers, Vec::<Value>::new());
+        // `DefaultOnNull` in the SDK schema: an explicit null is empty.
+        let params = NewSessionParams::parse(&json!({ "mcpServers": null })).unwrap();
         assert_eq!(params.mcp_servers, Vec::<Value>::new());
         let error = NewSessionParams::parse(&json!({ "mcpServers": {} })).unwrap_err();
         assert_eq!(error, "mcpServers must be an array");

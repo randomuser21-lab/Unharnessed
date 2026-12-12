@@ -1,12 +1,12 @@
 ---
 name: mcp
-description: Use this to call tools on the user's MCP services.
+description: Use this to call tools on the user's MCP servers.
 ---
 
 Every call is **async** — always `await` it. Use:
 
 ```python
-await mcp.list_connections()        # the user's services; their connectionId is the first argument below
+await mcp.list_connections()        # the user's servers; their connectionId is the first argument below
 await mcp.search_tools("search documents")
 await mcp.describe_tool("notion", "notion-search")
 await mcp.list_tools("notion")

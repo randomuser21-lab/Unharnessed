@@ -53,11 +53,9 @@ fn valid_header_value(value: &str) -> bool {
 }
 
 /// TS `entries()` for headers: name/value pairs with duplicate detection
-/// (header identity is case-insensitive) and RFC 7230 validation.
-fn header_entries(
-    server: &str,
-    values: &[(String, String)],
-) -> Result<Vec<(String, String)>, String> {
+/// (header identity is case-insensitive) and RFC 7230 validation. Validates
+/// in place: the caller already owns the pairs.
+fn header_entries(server: &str, values: &[(String, String)]) -> Result<(), String> {
     let mut seen: HashSet<String> = HashSet::new();
     for (name, value) in values {
         if name.is_empty() {
@@ -70,12 +68,12 @@ fn header_entries(
             return Err(format!("MCP server {server} has an invalid HTTP header"));
         }
     }
-    Ok(values.to_vec())
+    Ok(())
 }
 
 /// TS `entries()` for environment variables: duplicate detection is exact
 /// and a name cannot carry `=` or NUL.
-fn env_entries(server: &str, values: &[(String, String)]) -> Result<Vec<(String, String)>, String> {
+fn env_entries(server: &str, values: &[(String, String)]) -> Result<(), String> {
     let mut seen: HashSet<String> = HashSet::new();
     for (name, value) in values {
         if name.is_empty() {
@@ -92,13 +90,19 @@ fn env_entries(server: &str, values: &[(String, String)]) -> Result<Vec<(String,
             ));
         }
     }
-    Ok(values.to_vec())
+    Ok(())
 }
 
 /// The SDK zod entry filter (`vecSkipError(zMcpServer)`): entries that
 /// do not match the `McpServer` union are silently DROPPED before the
 /// handler sees them. Required fields are strict; unknown keys (including
 /// `type` on stdio entries) are stripped by the schema.
+///
+/// The union is tried variant by variant, not dispatched on `type`: an
+/// entry whose tagged variant fails validation falls through to the next
+/// one, so `{ "type": "http", "command": ... }` without a `url` is a stdio
+/// server. HTTP and SSE come before stdio, so an entry valid as both parses
+/// as HTTP.
 fn parse_wire(server: &Value) -> Option<WireServer> {
     let object = server.as_object()?;
     let name = object.get("name")?.as_str()?.to_string();
@@ -106,21 +110,28 @@ fn parse_wire(server: &Value) -> Option<WireServer> {
         .get("type")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    // Union order matters: http matches before stdio, so an entry with
-    // url+headers AND command parses as http.
-    if server_type == "http" || server_type == "sse" {
-        let url = object.get("url")?.as_str()?.to_string();
-        let headers = pair_list(object, "headers")?;
-        if server_type == "http" {
-            return Some(WireServer::Http { name, url, headers });
+    if server_type == "http" {
+        if let (Some(url), Some(headers)) = (
+            object.get("url").and_then(Value::as_str),
+            pair_list(object, "headers"),
+        ) {
+            return Some(WireServer::Http {
+                name,
+                url: url.to_string(),
+                headers,
+            });
         }
+    }
+    if server_type == "sse"
+        && object.get("url").and_then(Value::as_str).is_some()
+        && pair_list(object, "headers").is_some()
+    {
         return Some(WireServer::Unsupported {
             name,
             kind: "sse".to_string(),
         });
     }
-    if server_type == "acp" {
-        object.get("serverId").and_then(Value::as_str)?;
+    if server_type == "acp" && object.get("serverId").and_then(Value::as_str).is_some() {
         return Some(WireServer::Unsupported {
             name,
             kind: "acp".to_string(),
@@ -241,18 +252,18 @@ pub fn resolve_acp_mcp_servers(
                 if command.contains('\0') || args.iter().any(|arg| arg.contains('\0')) {
                     return Err(format!("MCP server {name} has an invalid stdio command"));
                 }
-                let env = env_entries(&name, &env)?;
+                env_entries(&name, &env)?;
                 resolved.push(AcpMcpServerConfig::Stdio {
                     name,
                     command,
                     args,
-                    cwd: cwd.display().to_string(),
+                    cwd: cwd.to_str().map(str::to_string),
                     env: env.into_iter().collect(),
                 });
             }
             WireServer::Http { name, url, headers } => {
                 let url = validate_http_url(&name, &url)?;
-                let headers = header_entries(&name, &headers)?;
+                header_entries(&name, &headers)?;
                 resolved.push(AcpMcpServerConfig::Http {
                     name,
                     url,
@@ -284,31 +295,56 @@ pub fn acp_mcp_tool_names(servers: &[AcpMcpServerConfig]) -> Result<Vec<String>,
     Ok(names)
 }
 
+/// Why a session's `mcpServers` were not admitted.
+///
+/// The two kinds map to the two JSON-RPC errors the ACP handlers send:
+/// a wire-shape rejection is `invalid params` (with a `reason` payload),
+/// a registration failure is an internal error (with `details`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AdmissionError {
+    /// The wire shape (or the kernel's transport policy) rejected the list.
+    InvalidParams(String),
+    /// The resolved servers could not be registered on the manager.
+    Internal(String),
+}
+
+impl AdmissionError {
+    /// The JSON-RPC error response for this failure, addressed to `id`:
+    /// the caller owns the request id and never rewrites it by hand.
+    #[must_use]
+    pub fn into_response(self, id: &Value) -> Value {
+        match self {
+            AdmissionError::InvalidParams(reason) => invalid_params_reason(id, &reason),
+            AdmissionError::Internal(details) => super::internal_error(id, &details),
+        }
+    }
+}
+
 /// Admit one session's `mcpServers` through the full TS pipeline:
 /// zod entry dropping, `resolveAcpMcpServers` validation, tool-name
-/// derivation, owner-scoped replace with cleanup on failure. Returns the
-/// queued JSON-RPC error response on rejection.
-pub fn admit_session_servers(
+/// derivation, owner-scoped replace with cleanup on failure.
+///
+/// The typed form: the caller turns the error into its JSON-RPC response
+/// with [`AdmissionError::into_response`] and the request's own id.
+pub fn admit_session_servers_typed(
     servers: &[Value],
     mode: &super::AcpModeState,
-) -> std::result::Result<(), Value> {
+) -> std::result::Result<(), AdmissionError> {
     let resolved = match resolve_acp_mcp_servers(servers, &mode.actual_cwd) {
         Ok(resolved) => resolved,
-        Err(reason) => {
-            return Err(invalid_params_reason(&Value::Null, &reason));
-        }
+        Err(reason) => return Err(AdmissionError::InvalidParams(reason)),
     };
     // The kernel's transport policy on top of the wire shape: a server it
     // would refuse to open is refused here, not at connect time.
     for server in &resolved {
         if let AcpMcpServerConfig::Http { name, url, .. } = server {
             if let Err(reason) = require_secure_url(name, url) {
-                return Err(invalid_params_reason(&Value::Null, &reason));
+                return Err(AdmissionError::InvalidParams(reason));
             }
         }
     }
     if let Err(details) = acp_mcp_tool_names(&resolved) {
-        return Err(super::internal_error(&serde_json::Value::Null, &details));
+        return Err(AdmissionError::Internal(details));
     }
     // A second admission first clears the previous session's servers, even
     // when the new list is empty.
@@ -333,7 +369,7 @@ pub fn admit_session_servers(
             })
     };
     if let Some(failure) = failure {
-        return Err(super::internal_error(&serde_json::Value::Null, &failure));
+        return Err(AdmissionError::Internal(failure));
     }
     if !resolved.is_empty() {
         *mode.mcp_server_names.lock().unwrap() = resolved
@@ -343,6 +379,17 @@ pub fn admit_session_servers(
             .collect();
     }
     Ok(())
+}
+
+/// The `Value`-returning admission the current `handler.rs` calls: it has no
+/// typed error yet, so the response is built with a null id (handler.rs
+/// rewrites it). Kept as a thin wrapper until that caller switches to
+/// [`admit_session_servers_typed`] + [`AdmissionError::into_response`].
+pub fn admit_session_servers(
+    servers: &[Value],
+    mode: &super::AcpModeState,
+) -> std::result::Result<(), Value> {
+    admit_session_servers_typed(servers, mode).map_err(|error| error.into_response(&Value::Null))
 }
 
 /// Release the admitted servers on `session/close` or a failed admission
@@ -451,7 +498,7 @@ mod tests {
         assert_eq!(name, "demo");
         assert_eq!(command, "cat");
         assert_eq!(args, &["-u".to_string()]);
-        assert_eq!(cwd, "/tmp/session");
+        assert_eq!(cwd.as_deref(), Some("/tmp/session"));
         assert_eq!(env.get("A").map(String::as_str), Some("1"));
     }
 
@@ -489,6 +536,47 @@ mod tests {
             servers.first(),
             Some(AcpMcpServerConfig::Http { .. })
         ));
+    }
+
+    #[test]
+    fn admission_errors_build_the_response_for_the_callers_id() {
+        let id = json!(7);
+        let response = AdmissionError::InvalidParams("bad shape".into()).into_response(&id);
+        assert_eq!(response["id"], id);
+        assert_eq!(
+            response["error"]["code"],
+            super::super::jsonrpc::INVALID_PARAMS
+        );
+        assert_eq!(response["error"]["data"]["reason"], "bad shape");
+        let response = AdmissionError::Internal("boom".into()).into_response(&id);
+        assert_eq!(response["id"], id);
+        assert_eq!(
+            response["error"]["code"],
+            super::super::jsonrpc::INTERNAL_ERROR
+        );
+        assert_eq!(response["error"]["data"]["details"], "boom");
+    }
+
+    #[test]
+    fn union_falls_through_to_stdio_when_the_tagged_variant_is_invalid() {
+        // `type: "http"` without a url does not validate as http; the union
+        // then tries stdio, which command/args/env satisfy.
+        let servers = resolve_acp_mcp_servers(
+            &[json!({ "name": "fallback", "type": "http", "command": "cat", "args": [], "env": [] })],
+            Path::new("/tmp"),
+        )
+        .unwrap();
+        assert!(matches!(
+            servers.first(),
+            Some(AcpMcpServerConfig::Stdio { .. })
+        ));
+        // An entry that validates as no variant is still dropped, not an error.
+        let servers = resolve_acp_mcp_servers(
+            &[json!({ "name": "neither", "type": "http", "headers": [] })],
+            Path::new("/tmp"),
+        )
+        .unwrap();
+        assert_eq!(servers, Vec::<AcpMcpServerConfig>::new());
     }
 
     #[test]

@@ -5,6 +5,7 @@
       "url": "https://mcp.example.com/mcp",
       "headers": { "X-Api-Key": "header-value" },
       "bearerTokenEnvVar": "MCP_TOKEN",
+      "oauth": true,
       "enabled": false,
       "enabledTools": ["search", "fetch"],
       "disabledTools": ["delete"],
@@ -16,7 +17,12 @@
       "command": "npx",
       "args": ["-y", "example-server"],
       "cwd": "/tmp",
-      "env": { "TOKEN": { "env": "SRC" } }
+      "env": { "TOKEN": { "env": "SRC" } },
+      "enabled": true,
+      "enabledTools": ["read"],
+      "disabledTools": ["write"],
+      "startupTimeoutMs": 5000,
+      "callTimeoutMs": 1500
     }
   },
   "acp_mcp_server_configs": {
@@ -24,7 +30,8 @@
       "type": "http",
       "name": "session-http",
       "url": "https://mcp.example.com/sse",
-      "headers": { "X-Session": "value" }
+      "headers": { "X-Session": "value" },
+      "credentialSource": "acp"
     },
     "stdio": {
       "type": "stdio",
@@ -32,7 +39,16 @@
       "command": "run-server",
       "args": ["--stdio"],
       "cwd": "/tmp",
-      "env": { "LITERAL": "literal-value" }
+      "env": { "LITERAL": "literal-value" },
+      "credentialSource": "acp"
+    },
+    "stdio-inherit-cwd": {
+      "type": "stdio",
+      "name": "session-inherit",
+      "command": "run-server",
+      "args": [],
+      "env": {},
+      "credentialSource": "acp"
     }
   },
   "connection_view": {
@@ -44,11 +60,47 @@
     "source": "acp",
     "setupHint": null
   },
+  "list_connections": {
+    "connections": [
+      {
+        "connectionId": "session-http",
+        "label": "session-http",
+        "status": "connected",
+        "usesOauth": false,
+        "transport": "http",
+        "source": "acp",
+        "setupHint": null
+      },
+      {
+        "connectionId": "remote",
+        "label": "remote",
+        "status": "not_connected",
+        "usesOauth": true,
+        "transport": "http",
+        "source": "user",
+        "setupHint": "Set the MCP_TOKEN environment variable to use this server."
+      }
+    ]
+  },
+  "timeout_ms": {
+    "valid": [1, 5000, 300000],
+    "invalid": [0, 300001]
+  },
   "urls": [
-    { "url": "https://mcp.example.com/sse", "kernel_ok": true },
-    { "url": "http://127.0.0.1:3000/mcp", "kernel_ok": true },
-    { "url": "http://192.168.1.1:8080/mcp", "kernel_ok": true },
-    { "url": "http://mcp.example.com/mcp", "kernel_ok": false },
-    { "url": "http://[::127.0.0.1]:3000/mcp", "kernel_ok": false }
+    { "url": "https://mcp.example.com/sse", "host": "mcp.example.com", "kernel_ok": true },
+    { "url": "http://127.0.0.1:3000/mcp", "host": "127.0.0.1", "kernel_ok": true },
+    { "url": "http://localhost:8080/mcp", "host": "localhost", "kernel_ok": true },
+    { "url": "http://192.168.1.1:8080/mcp", "host": "192.168.1.1", "kernel_ok": true },
+    { "url": "http://10.0.0.5/x", "host": "10.0.0.5", "kernel_ok": true },
+    { "url": "http://[::1]:9/x", "host": "::1", "kernel_ok": true },
+    { "url": "http://169.254.1.1/x", "host": "169.254.1.1", "kernel_ok": true },
+    { "url": "http://192.0.2.1/x", "host": "192.0.2.1", "kernel_ok": true },
+    { "url": "http://[::ffff:10.0.0.1]:3000/mcp", "host": "::ffff:10.0.0.1", "kernel_ok": true },
+    { "url": "http://mcp.example.com/mcp", "host": "mcp.example.com", "kernel_ok": false },
+    { "url": "http://8.8.8.8/x", "host": "8.8.8.8", "kernel_ok": false },
+    { "url": "http://[::127.0.0.1]:3000/mcp", "host": "::127.0.0.1", "kernel_ok": false },
+    { "url": "http://100.64.0.1/x", "host": "100.64.0.1", "kernel_ok": false },
+    { "url": "http://user:pw@127.0.0.1/x", "host": "127.0.0.1", "kernel_ok": false },
+    { "url": "https://user:pw@mcp.example.com/x", "host": "mcp.example.com", "kernel_ok": false }
   ]
 }
