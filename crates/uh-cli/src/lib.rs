@@ -86,15 +86,39 @@ pub(crate) fn stderr_line(text: &str) {
 /// Entry point shared by the binary and the integration tests. Returns the
 /// process exit code.
 pub fn main_with_runtime(args: &[String]) -> i32 {
-    let code = match main_impl(args) {
-        Ok(code) => code,
-        Err(error) => {
+    let code = match std::panic::catch_unwind(|| main_impl(args)) {
+        Ok(Ok(code)) => code,
+        Ok(Err(error)) => {
             crate::stderr_line(&format!("Error: {error}"));
             1
+        }
+        Err(payload) => {
+            // A panic used to leave no trace in harness.jsonl: its tail read
+            // the same for a crash, a SIGKILL and a live process, so nothing
+            // could attribute the end of a session. Log it (the sink writes
+            // unbuffered, so the line is on disk) and let the panic finish the
+            // process as it always did.
+            tracing::error!(
+                target: "harness.cli",
+                event = "cli_panic",
+                panic = %panic_message(payload.as_ref()),
+            );
+            std::panic::resume_unwind(payload);
         }
     };
     tracing::info!(target: "harness.cli", event = "cli_exit", code);
     code
+}
+
+/// The message a panic payload carries, when it carries one.
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(text) = payload.downcast_ref::<&str>() {
+        return (*text).to_string();
+    }
+    if let Some(text) = payload.downcast_ref::<String>() {
+        return text.clone();
+    }
+    "<non-string panic payload>".to_string()
 }
 
 fn main_impl(args: &[String]) -> Result<i32, String> {
