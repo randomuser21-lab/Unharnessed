@@ -24,7 +24,7 @@ from contextlib import AsyncExitStack
 from typing import Any
 from urllib.parse import urlsplit
 
-__all__ = ["McpIntegration", "McpToolError", "NotEnabled"]
+__all__ = ["McpDiscoveryError", "McpIntegration", "McpToolError", "NotEnabled"]
 
 # A server that accepts the transport and then goes quiet must not wedge the
 # agent's Python cell. This bounds initialize/list_tools/call_tool on the
@@ -33,6 +33,15 @@ _SESSION_TIMEOUT = 60.0
 
 # tools/list pagination: a server that paginates must not wedge discovery.
 _MAX_TOOL_PAGES = 25
+
+# Server data is untrusted and can be arbitrarily large: everything the kernel
+# caches or hands to the model is bounded so one server cannot exhaust the
+# kernel's memory with an oversized inventory, schema or result.
+_MAX_TOOL_COUNT = 1024
+_MAX_SCHEMA_BYTES = 256 * 1024
+_MAX_DESCRIPTION_BYTES = 16 * 1024
+_MAX_RESULT_BYTES = 1024 * 1024
+_TRUNCATION_MARKER = "…[truncated]"
 
 # Plaintext is tolerable for a local or private-network server; a remote bearer
 # must not be handed to the public internet in the clear.
@@ -136,37 +145,98 @@ def _resolve_streamable_http():
     return streamable_http_client
 
 
-def _open_http_transport(
+async def _open_http_transport(
     stack: AsyncExitStack, transport: Any, url: str, headers: dict[str, str], read_timeout: float
 ) -> Any:
-    """Awaitable returning the SDK's (read, write, *rest) streams for ``url``."""
+    """Enter the SDK's HTTP client and transport, returning its streams.
+
+    ``trust_env=False``: an ambient proxy must never route the bearer header,
+    and environment CA/proxy settings must not silently rewrite the endpoint.
+    """
     # The transport needs its companion httpx2 client (it calls client.sse()).
     import httpx2  # noqa: PLC0415
 
     # SDK-factory timeouts; the read cap must outlast the caller's own deadline.
     # No redirects: a redirecting endpoint must not receive the bearer header.
-    client = stack.enter_async_context(
+    client = await stack.enter_async_context(
         httpx2.AsyncClient(
             headers=headers,
             timeout=httpx2.Timeout(30.0, read=read_timeout),
             follow_redirects=False,
+            trust_env=False,
         )
     )
+    return await stack.enter_async_context(transport(url, http_client=client))
 
-    async def _streams() -> Any:
-        return await stack.enter_async_context(transport(url, http_client=await client))
 
-    return _streams()
+def _text_size(value: str) -> int:
+    return len(value.encode("utf-8", errors="replace"))
+
+
+def _truncate(value: str, limit: int = _MAX_RESULT_BYTES) -> str:
+    """Truncate ``value`` to ``limit`` UTF-8 bytes, ending with a marker."""
+    encoded = value.encode("utf-8", errors="replace")
+    if len(encoded) <= limit:
+        return value
+    keep = max(0, limit - _text_size(_TRUNCATION_MARKER))
+    return encoded[:keep].decode("utf-8", errors="ignore") + _TRUNCATION_MARKER
+
+
+def _json_text(value: Any) -> str:
+    try:
+        return json.dumps(value, ensure_ascii=False, default=str)
+    except (TypeError, ValueError):
+        return str(value)
+
+
+def _bounded_json(value: Any) -> Any:
+    """``value`` unchanged when its JSON form fits, else its truncated text."""
+    text = _json_text(value)
+    return value if _text_size(text) <= _MAX_RESULT_BYTES else _truncate(text)
 
 
 def _tool_row(tool: Any) -> dict[str, Any]:
-    """Normalize one SDK tool into the ``{name, description, inputSchema}`` row."""
+    """Normalize one SDK tool into a row.
+
+    The row always carries ``name``, ``description`` and ``inputSchema``;
+    ``outputSchema``, ``title`` and ``annotations`` (as JSON) are added when the
+    server provides them, so they are not silently lost. Description and title
+    are truncated to ``_MAX_DESCRIPTION_BYTES`` with a marker.
+    """
     schema = getattr(tool, "input_schema", None)
-    return {
+    description = getattr(tool, "description", "") or ""
+    if not isinstance(description, str):
+        description = str(description)
+    row: dict[str, Any] = {
         "name": tool.name,
-        "description": getattr(tool, "description", "") or "",
+        "description": _truncate(description, _MAX_DESCRIPTION_BYTES),
         "inputSchema": schema if isinstance(schema, dict) else {},
     }
+    output_schema = getattr(tool, "output_schema", None)
+    if isinstance(output_schema, dict):
+        row["outputSchema"] = output_schema
+    title = getattr(tool, "title", None)
+    if isinstance(title, str) and title:
+        row["title"] = _truncate(title, _MAX_DESCRIPTION_BYTES)
+    annotations = getattr(tool, "annotations", None)
+    if annotations is not None:
+        row["annotations"] = (
+            annotations.model_dump(mode="json", exclude_none=True)
+            if hasattr(annotations, "model_dump")
+            else annotations
+        )
+    return row
+
+
+def _check_tool_size(tool: Any, server: str) -> None:
+    """Refuse an oversized tool schema instead of caching it."""
+    for attribute in ("input_schema", "output_schema"):
+        schema = getattr(tool, attribute, None)
+        if isinstance(schema, dict) and _text_size(_json_text(schema)) > _MAX_SCHEMA_BYTES:
+            raise McpDiscoveryError(
+                f"MCP server '{server}' returned a tool schema larger than "
+                f"{_MAX_SCHEMA_BYTES} bytes; refusing it"
+            )
 
 
 async def _collect_tools(session: Any, server: str, *, max_pages: int = _MAX_TOOL_PAGES) -> list[Any]:
@@ -200,7 +270,10 @@ async def _collect_tools(session: Any, server: str, *, max_pages: int = _MAX_TOO
         # reported as such than as duplicate tools.
         cursor = getattr(response, "next_cursor", None)
         if cursor is not None:
-            if not isinstance(cursor, str) or not cursor:
+            # The spec makes cursors opaque strings: "" is legal, only a
+            # non-string is malformed. Repetition (including "") is the real
+            # non-termination risk and is caught below.
+            if not isinstance(cursor, str):
                 raise McpDiscoveryError(
                     f"MCP server '{server}' returned a malformed tools/list pagination cursor"
                 )
@@ -223,6 +296,12 @@ async def _collect_tools(session: Any, server: str, *, max_pages: int = _MAX_TOO
                     f"MCP server '{server}' returned duplicate tool '{name}' in tools/list; "
                     "refusing to overwrite it"
                 )
+            if len(tools) >= _MAX_TOOL_COUNT:
+                raise McpDiscoveryError(
+                    f"MCP server '{server}' returned more than {_MAX_TOOL_COUNT} tools; "
+                    "refusing the oversized inventory"
+                )
+            _check_tool_size(tool, server)
             names.add(name)
             tools.append(tool)
         if cursor is None:
@@ -337,6 +416,8 @@ class McpIntegration:
         the kernel's snapshot/restore, and per-call connect keeps this robust to
         idle sessions and token rotation at modest latency cost.
         """
+        if arguments is not None and not isinstance(arguments, dict):
+            raise TypeError("arguments must be a dict or None")
         async with AsyncExitStack() as stack:
             async with asyncio.timeout(_SESSION_TIMEOUT):
                 session = await self._open_session(stack)
@@ -344,6 +425,13 @@ class McpIntegration:
         return _parse_result(result)
 
     def __getattr__(self, name: str):
+        """Bind a tool name as an async method, or raise ``AttributeError``.
+
+        Only names not found normally reach here (``_``-prefixed names are
+        never tools). A tool whose name collides with a real attribute
+        (``server``, ``call_tool``, ...) is masked by it: reach it through
+        ``await self.call_tool(name, args)`` instead.
+        """
         # Only reached for names not found normally; bind as an async tool call.
         if name.startswith("_"):
             raise AttributeError(name)
@@ -366,28 +454,45 @@ class McpIntegration:
         return _call
 
 
-def _parse_result(result: Any) -> Any:
-    """Normalize a CallToolResult into plain Python (structured output preferred).
+def _block_payloads(blocks: list[Any]) -> list[Any]:
+    return [b.model_dump(mode="json") if hasattr(b, "model_dump") else b for b in blocks]
 
-    Raises McpToolError when the server flags the result as an error, so a failed
-    tool call doesn't look like a successful one to the caller.
+
+def _parse_result(result: Any) -> Any:
+    """Normalize a CallToolResult into bounded plain Python.
+
+    - an error result raises ``McpToolError`` (text blocks and the structured
+      payload joined into the message);
+    - ``structuredContent`` is preferred only when every content block is
+      text; when structured content and non-text blocks coexist, both are
+      returned as ``{"structuredContent": ..., "content": [...]}`` so neither
+      is lost;
+    - text-only content is joined; mixed content is returned block by block;
+    - empty content returns ``None``.
+
+    Text is truncated to ``_MAX_RESULT_BYTES`` with a marker, and a structured
+    payload (or block list) whose JSON form is over the limit is returned as
+    truncated JSON text instead of the full object.
     """
     blocks = list(getattr(result, "content", None) or [])
     texts = [block.text for block in blocks if isinstance(getattr(block, "text", None), str)]
     structured = getattr(result, "structured_content", None)
+    text_only = len(texts) == len(blocks)
     if getattr(result, "is_error", False):
-        details = list(texts)
+        details = [_truncate(text) for text in texts]
         if structured is not None:
-            details.append(json.dumps(structured, ensure_ascii=False, default=str))
+            details.append(_truncate(_json_text(structured)))
         raise McpToolError("\n".join(details) or "MCP tool returned an error")
 
     if structured is not None:  # falsy-but-valid payloads ({} / []) are real results
-        return structured
-    if blocks and len(texts) == len(blocks):
-        return "\n".join(texts)
-
-    # Mixed or non-text content (images, embedded resources): return every block
-    # as a plain dict rather than silently dropping the non-text ones.
+        bounded = _bounded_json(structured)
+        if text_only:
+            return bounded
+        return _bounded_json({"structuredContent": bounded, "content": _block_payloads(blocks)})
+    if blocks and text_only:
+        return _truncate("\n".join(texts))
     if blocks:
-        return [b.model_dump(mode="json") if hasattr(b, "model_dump") else b for b in blocks]
-    return result
+        # Mixed or non-text content (images, embedded resources): return every
+        # block as a plain dict rather than silently dropping the non-text ones.
+        return _bounded_json(_block_payloads(blocks))
+    return None

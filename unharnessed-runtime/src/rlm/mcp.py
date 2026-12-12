@@ -7,8 +7,8 @@ Two surfaces, one module:
   tools, and call them. Adding a service is data, not a new Python module.
 - Discovery: ``list_connections`` (the user's connections), ``search_tools`` /
   ``describe_tool`` (live tool metadata). Inventory calls are bounded and never
-  return credentials; live tool schemas and results are passed through
-  unmodified.
+  return credentials; live tool schemas and results pass through, bounded by
+  explicit size limits so one server cannot exhaust the kernel's memory.
 """
 
 from __future__ import annotations
@@ -27,6 +27,8 @@ from typing import Any, TypeVar
 from . import host_request
 from .mcp_base import (
     McpDiscoveryError,
+    McpToolError,
+    _MAX_TOOL_PAGES,
     _bearer_headers,
     _collect_tools,
     _open_http_transport,
@@ -40,6 +42,7 @@ __all__ = [
     "McpCredentialsUnavailable",
     "McpDiscoveryError",
     "McpStartupError",
+    "McpToolError",
     "call_tool",
     "close",
     "describe_tool",
@@ -54,13 +57,15 @@ _DEFAULT_CALL_TIMEOUT = 60.0
 _MAX_TIMEOUT_SECONDS = 300.0
 # Cross-loop dispatches need their own bound: the owner loop may be wedged.
 _DEFAULT_DISPATCH_TIMEOUT = _DEFAULT_CALL_TIMEOUT
-# Must stay strictly below the host's KERNEL_SHUTDOWN_TIMEOUT_MS (5s) kill deadline.
-_SHUTDOWN_TIMEOUT = 2.5
-# Per-generation teardown must leave room, inside the shutdown budget, to reap
-# the lifecycle tasks it belongs to.
-_TEARDOWN_TIMEOUT = 1.5
+# The host kills the kernel at KERNEL_SHUTDOWN_TIMEOUT_MS (5s). close() dispatches
+# with _SHUTDOWN_TIMEOUT + 1s, so _SHUTDOWN_TIMEOUT must stay strictly below 4s.
+_SHUTDOWN_TIMEOUT = 3.0
+# Per-generation teardown: a shared deadline for waiting on an in-flight call and
+# for the SDK stack close. The SDK's own graceful shutdown waits 2s for the child
+# to exit after stdin closes, so the budget covers that common case.
+_TEARDOWN_TIMEOUT = 2.0
 # After the shutdown deadline, how long to join the lifecycles it started
-# before handing the loop back (still inside the dispatch deadline below).
+# before handing the loop back (still inside the dispatch deadline above).
 _LIFECYCLE_JOIN_TIMEOUT = 0.5
 _T = TypeVar("_T")
 _STDERR_BYTE_LIMIT = 8 * 1024
@@ -72,8 +77,6 @@ _ANSI_ESCAPE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\)
 _CONTROL_CHAR = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
 # Host-backed inventory requests are interactive-sized, not tool-call-sized.
 _INVENTORY_TIMEOUT = 15.0
-# tools/list pagination: a server that paginates must not wedge discovery.
-_MAX_TOOL_PAGES = 25
 _DEFAULT_TOOL_SEARCH_LIMIT = 20
 _MAX_TOOL_SEARCH_LIMIT = 50
 _MAX_TOOL_SEARCH_SERVERS = 8
@@ -86,7 +89,7 @@ _SECRET_KEY_PATTERN = re.compile(r"token|secret|password|credential|authorizatio
 
 
 class McpStartupError(RuntimeError):
-    """A stdio server failed while completing the MCP startup handshake."""
+    """An MCP server failed while completing the MCP startup handshake."""
 
 
 class McpCredentialsUnavailable(RuntimeError):
@@ -148,6 +151,13 @@ class _StderrTail(io.TextIOBase):
                     self._buffer.extend(chunk)
                     if len(self._buffer) > _STDERR_BYTE_LIMIT:
                         del self._buffer[: len(self._buffer) - _STDERR_BYTE_LIMIT]
+                        # Keep whole lines only: a byte-trimmed line can hold
+                        # half a secret, which whole-value redaction would miss.
+                        cut = self._buffer.find(b"\n")
+                        if cut < 0:
+                            self._buffer.clear()
+                        else:
+                            del self._buffer[: cut + 1]
                     lines = self._buffer.splitlines(keepends=True)
                     if len(lines) > _STDERR_LINE_LIMIT:
                         self._buffer[:] = b"".join(lines[-_STDERR_LINE_LIMIT:])
@@ -189,6 +199,10 @@ class _Generation:
         # tearing down long after the awaiting caller was cancelled, so neither
         # the registry nor a tool call may hand this generation out again.
         self.closing = False
+        # Set by the session's message handler when its transport faults or the
+        # server's tool list changes: the cached inventory can no longer be
+        # trusted, so the generation is never reused.
+        self.dead = False
         self._call_lock = asyncio.Lock()
         self._stderr: _StderrTail | None = None
         self._stderr_secrets: tuple[str, ...] = ()
@@ -208,7 +222,8 @@ class _Generation:
     async def open(self) -> None:
         if self._lifecycle is not None:
             raise RuntimeError("MCP generation has already started")
-        ready = asyncio.get_running_loop().create_future()
+        loop = asyncio.get_running_loop()
+        ready = loop.create_future()
         lifecycle = self._lifecycle = asyncio.create_task(self._run_lifecycle(ready))
         try:
             await asyncio.shield(ready)
@@ -221,20 +236,25 @@ class _Generation:
             # cancellation. A single `await asyncio.shield(lifecycle)` is not
             # enough: a second interrupt (the KeyboardInterrupt storm) lands
             # during this cleanup, is swallowed below, and the bare `raise`
-            # would leave the lifecycle task orphaned — still running its
+            # would leave the lifecycle task orphaned - still running its
             # `finally` (anyio `aclose`, the stderr drain) on the only loop
-            # thread and contaminating every later cell. The
-            # lifecycle is bounded by its startup/shutdown deadlines, so this
-            # wait always terminates.
+            # thread and contaminating every later cell. The deadline below
+            # keeps even a teardown that never yields from wedging the cell.
+            deadline = (
+                loop.time() + self.startup_timeout + _TEARDOWN_TIMEOUT + _LIFECYCLE_JOIN_TIMEOUT
+            )
             while not lifecycle.done():
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    break
                 try:
-                    await asyncio.shield(lifecycle)
+                    await asyncio.wait({lifecycle}, timeout=remaining)
                 except asyncio.CancelledError:
                     continue
-                except BaseException:
-                    break
             if lifecycle.done() and not lifecycle.cancelled():
                 lifecycle.exception()  # mark retrieved; never "never retrieved"
+            if ready.done() and not ready.cancelled():
+                ready.exception()  # mark retrieved; never "never retrieved"
             raise exc
 
     async def _run_lifecycle(self, ready: asyncio.Future[None]) -> None:
@@ -246,20 +266,29 @@ class _Generation:
                     from mcp import ClientSession
 
                     self.session = await self.stack.enter_async_context(
-                        ClientSession(read, write, read_timeout_seconds=self.call_timeout)
+                        # No per-read cap: the handshake and tools/list are
+                        # bounded by the startup deadline above, and a tool
+                        # call by its own timeout. read_timeout_seconds would
+                        # also cut the handshake and discovery short.
+                        ClientSession(
+                            read,
+                            write,
+                            read_timeout_seconds=None,
+                            message_handler=self._on_session_message,
+                        )
                     )
-                    try:
-                        await self.session.initialize()
-                        await self.discover()
-                    except Exception as exc:
-                        # ExceptionGroups are formatted (and their stderr tail
-                        # shown) by _startup_error like any other failure; only
-                        # a server without a stderr pipe re-raises raw.
-                        if self._stderr is None:
-                            raise
-                        startup_failure = exc
-                    if startup_failure is None and self._stderr is not None:
+                    await self.session.initialize()
+                    await self.discover()
+                    if self._stderr is not None:
                         self._stderr.stop_capture()
+            except asyncio.CancelledError as exc:
+                if not ready.done():
+                    ready.set_exception(exc)
+                return
+            except Exception as exc:
+                # ExceptionGroups are formatted (and their stderr tail shown)
+                # by _startup_error like any other failure.
+                startup_failure = exc
             except BaseException as exc:
                 if not ready.done():
                     ready.set_exception(exc)
@@ -267,25 +296,71 @@ class _Generation:
 
             if startup_failure is not None:
                 if not ready.done():
-                    ready.set_exception(self._startup_error(startup_failure))
+                    if self._stderr is None and self.config.get("type") != "http":
+                        # A stdio config error before the spawn: our own text.
+                        ready.set_exception(startup_failure)
+                    else:
+                        ready.set_exception(self._startup_error(startup_failure))
                 return
 
             ready.set_result(None)
             await self._close_requested.wait()
         finally:
             try:
-                try:
-                    async with asyncio.timeout(_TEARDOWN_TIMEOUT):
-                        await self.stack.aclose()
-                except TimeoutError:
-                    pass
+                await self._teardown()
             finally:
                 if self._stderr is not None:
                     await asyncio.to_thread(self._stderr.close)
                 self.closed = True
 
-    def _startup_error(self, exc: Exception) -> McpStartupError:
-        assert self._stderr is not None
+    async def _on_session_message(self, message: Any) -> None:
+        """Mark this generation dead when its session can no longer be trusted.
+
+        The SDK delivers transport-level exceptions and server notifications
+        here. A transport fault, or a tool-list-changed notification (the
+        cached inventory is stale), means the next use must open a fresh
+        generation instead of reusing this one.
+        """
+        if isinstance(message, Exception):
+            self.dead = True
+            return
+        from mcp.types import ToolListChangedNotification
+
+        if isinstance(message, ToolListChangedNotification):
+            self.dead = True
+
+    async def _teardown(self) -> None:
+        """Close the SDK stack without ever cancelling its shutdown.
+
+        ``asyncio.timeout`` around ``stack.aclose()`` cancels the SDK's
+        shutdown before it can even signal the child: the SDK's own shield is
+        an anyio shield, which a native task.cancel() bypasses. The close must
+        also stay in this task - the one that entered the anyio contexts - as
+        anyio cancel scopes are task-local and exiting them from another task
+        raises. So aclose() runs here uncancelled, and the *callers* bound
+        their wait on this task instead (close()/wait paths, shutdown's
+        overall deadline): a stuck close delays nobody past those limits.
+        """
+        # Wait for an in-flight call before tearing down its session, but only
+        # for so long: a wedged call must not hold teardown forever.
+        loop = asyncio.get_running_loop()
+        try:
+            async with asyncio.timeout_at(loop.time() + _TEARDOWN_TIMEOUT):
+                await self._call_lock.acquire()
+        except TimeoutError:
+            pass
+        else:
+            self._call_lock.release()
+        await self.stack.aclose()
+
+    def _startup_error(self, exc: BaseException) -> McpStartupError:
+        """A redacted, bounded startup diagnostic for this generation.
+
+        stdio servers explain themselves with their stderr tail; HTTP
+        transports have no stderr, so only the sanitized exception text is
+        shown - never the raw SDK/httpx error, which can embed the URL,
+        headers and bearer.
+        """
         if self._stderr_disclosable:
             original = _sanitize_diagnostic(
                 _exception_text(exc),
@@ -297,11 +372,12 @@ class _Generation:
             original = f"{type(exc).__name__}: details omitted for safe redaction"
         stderr = (
             self._stderr.tail(self._stderr_secrets, self._diagnostic_private_values)
-            if self._stderr_disclosable
+            if self._stderr is not None and self._stderr_disclosable
             else ""
         )
         detail = f" Stderr tail:\n{stderr}" if stderr else ""
-        return McpStartupError(f"MCP stdio server failed during startup ({original}).{detail}")
+        transport = "stdio" if self._stderr is not None else "HTTP"
+        return McpStartupError(f"MCP {transport} server failed during startup ({original}).{detail}")
 
     async def _open_transport(self):
         kind = self.config.get("type")
@@ -316,6 +392,14 @@ class _Generation:
         if not isinstance(url, str) or not url:
             raise ValueError(f"MCP server '{self.server}' requires a URL")
         _require_secure_url(url)
+        # HTTP failures have no stderr tail: their diagnostic must redact the
+        # same connection values (plus the resolved bearer) instead.
+        token = _bearer_token(self.config)
+        self._diagnostic_private_values = _private_config_values(self.config) + (
+            (token,) if token else ()
+        )
+        # A short bearer cannot be redacted reliably from arbitrary text.
+        self._stderr_disclosable = not (0 < len(token) < 4)
         headers = await _headers(self.server, self.config)
         streams = await _open_http_transport(
             self.stack,
@@ -375,8 +459,13 @@ class _Generation:
             raise KeyError(f"MCP server '{self.server}' has no tool '{tool}'")
         if not self.allows(tool):
             raise PermissionError(f"MCP tool '{tool}' is disabled for server '{self.server}'")
-        async with self._call_lock:
-            async with asyncio.timeout(self.call_timeout):
+        # One deadline covers both the lock wait and the call itself.
+        async with asyncio.timeout(self.call_timeout):
+            async with self._call_lock:
+                # close() may have started while this call waited for the
+                # lock: never start work on a generation being torn down.
+                if self.closing or self.closed:
+                    raise RuntimeError(f"MCP server '{self.server}' is shutting down")
                 result = await self.session.call_tool(tool, arguments)
         return _parse_result(result)
 
@@ -384,21 +473,49 @@ class _Generation:
         """Request teardown and wait for it, without letting cancellation skip it.
 
         ``closing`` is set synchronously, so even a cancelled wait leaves the
-        generation permanently unusable and unregistered.
+        generation permanently unusable and unregistered. Teardown waits
+        (bounded) for an in-flight call's lock before unmounting the session,
+        and never cancels the SDK's own shutdown.
         """
         self.closing = True
         lifecycle = self._lifecycle
         if lifecycle is None:
             if not self.closed:
-                await self.stack.aclose()
-                if self._stderr is not None:
-                    await asyncio.to_thread(self._stderr.close)
-                self.closed = True
+                try:
+                    await self._teardown()
+                finally:
+                    if self._stderr is not None:
+                        await asyncio.to_thread(self._stderr.close)
+                    self.closed = True
             return
         if self.closed:
             return
         self._close_requested.set()
         await asyncio.shield(lifecycle)
+
+
+def _session_failure(exc: BaseException) -> bool:
+    """Whether ``exc`` means the MCP session/transport is unusable.
+
+    Only connection-level failures qualify: retrying a tool or policy error
+    would duplicate a call that did reach the server.
+    """
+    try:
+        from mcp import MCPError
+        from mcp.types import CONNECTION_CLOSED, INVALID_REQUEST
+    except ImportError:
+        return False
+    if isinstance(exc, MCPError):
+        return exc.code in (CONNECTION_CLOSED, INVALID_REQUEST)
+    if isinstance(exc, (PermissionError, TimeoutError)):
+        # OSError subtypes, but these are policy/call-deadline outcomes: a
+        # retry could duplicate a call that reached the server.
+        return False
+    try:
+        from anyio import BrokenResourceError, ClosedResourceError
+    except ImportError:
+        return isinstance(exc, OSError)
+    return isinstance(exc, (ClosedResourceError, BrokenResourceError, OSError))
 
 
 class _Registry:
@@ -447,6 +564,11 @@ class _Registry:
             self._operations.discard(task)
 
     async def get(self, server: str) -> _Generation:
+        """The live generation for ``server``, opened or replaced as needed.
+
+        This is the dispatch surface's entry point; tests drive it through
+        ``_get_locked`` (the per-server-locked seam) rather than the network.
+        """
         return await self._tracked(lambda: self._get(server))
 
     async def _get(self, server: str) -> _Generation:
@@ -473,19 +595,28 @@ class _Registry:
                 if self._generations.get(server) is current:
                     self._generations.pop(server, None)
                 try:
-                    await current.close()
+                    await self._close_bounded(current)
                 except Exception:
                     # A teardown failure must not mask the config error that
                     # explains why the generation is being dropped.
                     pass
             raise
         self._accepting_work()
-        if current and current.config == config and not current.closed and not current.closing:
+        if (
+            current
+            and current.config == config
+            and not current.closed
+            and not current.closing
+            and not current.dead
+        ):
             return current
         if current:
             if self._generations.get(server) is current:
                 self._generations.pop(server, None)
-            await current.close()
+            # Bounded: one server's slow teardown must not hold the per-server
+            # lock (or the new generation) hostage. close() shields the
+            # lifecycle, so this abandons the wait, not the teardown.
+            await self._close_bounded(current)
         self._accepting_work()
         generation = _Generation(server, config)
         self._generations[server] = generation
@@ -531,9 +662,47 @@ class _Registry:
             # list_tools/describe_tool/search_tools behind it and make a
             # healthy server look timed out in the host's connections view.
             generation = await self._get(server)
-            return await generation.call(tool, arguments)
+            try:
+                return await generation.call(tool, arguments)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                if not _session_failure(exc):
+                    raise
+                # The session is gone (a 404 "Session terminated", a stdio
+                # crash, a broken transport): evict it and retry exactly once
+                # on a fresh generation. A second failure propagates.
+                await self._discard(server, generation)
+                return await (await self._get(server)).call(tool, arguments)
 
         return await self._tracked(operation)
+
+    async def _discard(self, server: str, generation: _Generation) -> None:
+        """Evict a dead generation under the per-server lock, then close it."""
+        self._assert_owner()
+        generation.dead = True
+        lock = self._locks.setdefault(server, asyncio.Lock())
+        async with lock:
+            if self._generations.get(server) is generation:
+                self._generations.pop(server, None)
+            try:
+                await self._close_bounded(generation)
+            except Exception:
+                # A teardown failure must not mask the transport error that
+                # made the retry necessary.
+                pass
+
+    async def _close_bounded(self, generation: _Generation) -> None:
+        """Close one generation within the teardown budget, never longer.
+
+        close() shields its lifecycle wait, so a timeout abandons the wait -
+        not the teardown - and a slow server cannot hold the per-server lock.
+        """
+        try:
+            async with asyncio.timeout(_TEARDOWN_TIMEOUT + _LIFECYCLE_JOIN_TIMEOUT):
+                await generation.close()
+        except TimeoutError:
+            pass
 
     async def _close_name(self, name: str) -> None:
         self._assert_owner()
@@ -541,7 +710,7 @@ class _Registry:
         async with lock:
             generation = self._generations.pop(name, None)
             if generation:
-                await generation.close()
+                await self._close_bounded(generation)
 
     async def shutdown(self) -> None:
         self._assert_owner()
@@ -584,7 +753,10 @@ class _Registry:
                 # close() shields its lifecycle wait: a timed-out teardown
                 # leaves the tasks running. Join them (bounded) so the loop is
                 # not closed with MCP subprocesses still attached.
-                await asyncio.wait(pending, timeout=_LIFECYCLE_JOIN_TIMEOUT)
+                done, _ = await asyncio.wait(pending, timeout=_LIFECYCLE_JOIN_TIMEOUT)
+                for lifecycle in done:
+                    if not lifecycle.cancelled():
+                        lifecycle.exception()  # mark retrieved; never "never retrieved"
 
 
 _registry = _Registry()
@@ -624,9 +796,9 @@ async def _dispatch(
             return await wrapped
     except TimeoutError:
         if wrapped.done():
-            # The operation itself raised TimeoutError: it is not a dispatch
-            # deadline and must keep its own type/message.
-            raise
+            # The operation itself finished - often raising TimeoutError: its
+            # own result/exception wins over the dispatch deadline.
+            return await wrapped
         raise RuntimeError("Timed out waiting for the MCP owner loop") from None
     finally:
         # Covers both the dispatch deadline above and external cancellation of
@@ -651,7 +823,12 @@ def _cancel_owner_work(
 
 
 async def list_tools(server: str) -> list[dict[str, Any]]:
-    """The server's policy-allowed tools as isolated ``{name, description, inputSchema}`` copies."""
+    """The server's policy-allowed tools as isolated copies.
+
+    Each row always has ``name``, ``description`` and ``inputSchema``;
+    ``outputSchema``, ``title`` and ``annotations`` are present when the
+    server provides them.
+    """
     return await _dispatch(lambda: _registry.tools(server))
 
 
@@ -758,11 +935,13 @@ async def search_tools(
 
 
 async def describe_tool(connection_id: str, tool: str) -> dict[str, Any]:
-    """One live tool's ``{"name", "description", "inputSchema"}``.
+    """One live tool's metadata (``name``/``description``/``inputSchema``).
 
-    Raises ``KeyError`` when the tool or connection is unknown and
-    ``PermissionError`` when policy (``enabledTools``/``disabledTools``)
-    excludes the tool. Schemas pass through unmodified.
+    ``outputSchema``, ``title`` and ``annotations`` are included when the
+    server provides them. Raises ``KeyError`` when the tool or connection is
+    unknown and ``PermissionError`` when policy (``enabledTools``/
+    ``disabledTools``) excludes the tool. Schemas pass through bounded, not
+    rewritten.
     """
     _validate_name(connection_id, "connection")
     _validate_name(tool, "tool")
@@ -862,7 +1041,6 @@ def _bounded_error(exc: BaseException) -> str:
     return f"{type(exc).__name__}: {hint}"
 
 
-
 def _validate_limit(value: Any, label: str, maximum: int) -> None:
     if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= maximum:
         raise ValueError(f"{label} must be an integer between 1 and {maximum}")
@@ -893,7 +1071,7 @@ async def _config(server: str) -> dict[str, Any]:
     if config.get("type") == "http":
         config = dict(config)
         if config.get("credentialSource") != "acp":
-            config["_authIdentity"] = await _auth_identity(server, config)
+            config["_authIdentity"] = _auth_identity(server, config)
     return config
 
 
@@ -914,7 +1092,7 @@ def _credentials_unavailable(
     return McpCredentialsUnavailable(f"MCP credentials for '{server}' are not available. {hint}")
 
 
-def _bearer_token(server: str, config: dict[str, Any]) -> str:
+def _bearer_token(config: dict[str, Any]) -> str:
     """The bearer for this server, or ``""`` when the connection is anonymous.
 
     ``bearerTokenEnvVar`` is the only credential source (matching the host's
@@ -927,8 +1105,8 @@ def _bearer_token(server: str, config: dict[str, Any]) -> str:
     return os.environ.get(env_name, "").strip()
 
 
-async def _auth_identity(server: str, config: dict[str, Any]) -> str:
-    token = _bearer_token(server, config)
+def _auth_identity(server: str, config: dict[str, Any]) -> str:
+    token = _bearer_token(config)
     if not token:
         if config.get("oauth") is True or config.get("bearerTokenEnvVar"):
             raise _credentials_unavailable(server, config)
@@ -945,7 +1123,7 @@ async def _headers(server: str, config: dict[str, Any]) -> dict[str, str]:
     headers = dict(raw)
     if config.get("credentialSource") == "acp":
         return headers
-    token = _bearer_token(server, config)
+    token = _bearer_token(config)
     if token:
         headers = _bearer_headers(headers, token)
     elif config.get("oauth") is True or config.get("bearerTokenEnvVar"):
@@ -1009,6 +1187,12 @@ def _exception_text(exc: BaseException) -> str:
     return f"{type(exc).__name__}: {exc}"
 
 
+def _normalize_diagnostic(value: str) -> str:
+    """Flatten one diagnostic string into plain, single-line-ending text."""
+    value = value.replace("\r\n", "\n").replace("\r", "\n").replace("\t", " ")
+    return _CONTROL_CHAR.sub("", _ANSI_ESCAPE.sub("", value))
+
+
 def _sanitize_diagnostic(
     value: str,
     secrets: tuple[str, ...],
@@ -1016,8 +1200,23 @@ def _sanitize_diagnostic(
     *,
     byte_limit: int = _STDERR_BYTE_LIMIT,
 ) -> str:
-    value = _ANSI_ESCAPE.sub("", value.replace("\r\n", "\n").replace("\r", "\n").replace("\t", " "))
-    value = _CONTROL_CHAR.sub("", value)
+    """Normalize, bound, then redact one diagnostic string.
+
+    Truncation happens *before* redaction: cutting afterwards can leave the
+    tail half of a secret that no longer matches. The byte cut keeps the newest
+    output and drops the first (partial) line; secrets are normalized exactly
+    like the text so a tab or escape sequence cannot hide them.
+    """
+    value = _normalize_diagnostic(value)
+    encoded = value.encode("utf-8", errors="replace")
+    if len(encoded) > byte_limit:
+        value = encoded[-byte_limit:].decode("utf-8", errors="ignore")
+        newline = value.find("\n")
+        value = value[newline + 1 :] if newline != -1 else ""
+    secrets = tuple(filter(None, (_normalize_diagnostic(secret) for secret in secrets)))
+    private_values = tuple(
+        filter(None, (_normalize_diagnostic(private) for private in private_values))
+    )
     for secret in secrets:
         value = value.replace(secret, "[REDACTED]")
     for private in private_values:
@@ -1026,11 +1225,7 @@ def _sanitize_diagnostic(
         else:
             value = re.sub(rf"(?<!\w){re.escape(private)}(?!\w)", "[REDACTED]", value)
     lines = [line.strip() for line in value.splitlines() if line.strip()][-_STDERR_LINE_LIMIT:]
-    value = "\n".join(lines)
-    encoded = value.encode("utf-8", errors="replace")
-    if len(encoded) > byte_limit:
-        value = encoded[-byte_limit:].decode("utf-8", errors="ignore")
-    return value.strip()
+    return "\n".join(lines).strip()
 
 
 def _seconds(value: Any, default: float) -> float:
