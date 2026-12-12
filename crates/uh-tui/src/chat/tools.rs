@@ -192,6 +192,82 @@ impl Chat {
         }
     }
 
+    /// One compression block of the dynamic journal reached the screen: its
+    /// id, the refs it folds, what that saved and its summary.
+    ///
+    /// A block is ONE item for its whole life: a second update for the same
+    /// `blockId` (a resume replay, or the `expanded` transition `decompress`
+    /// journals) rewrites that item instead of adding a second block. An
+    /// update that names no block, or a negative gain, is dropped: the screen
+    /// must not invent a fold the journal does not have.
+    pub(super) fn folded(&mut self, now: f64, turn: usize, update: &Value) {
+        let Some(block_id) = update.get("blockId").and_then(Value::as_str) else {
+            return;
+        };
+        let block_id = clean(block_id);
+        if block_id.is_empty() {
+            return;
+        }
+        let tokens_before = update.get("tokensBefore").and_then(Value::as_u64);
+        let tokens_after = update.get("tokensAfter").and_then(Value::as_u64);
+        let gain = update.get("gain").and_then(Value::as_u64);
+        let summary = update
+            .get("summary")
+            .and_then(Value::as_str)
+            .map(clean)
+            .filter(|summary| !summary.trim().is_empty());
+        let expanded = update.get("expanded").and_then(Value::as_bool) == Some(true);
+        let refs = (update.get("refs"))
+            .or_else(|| update.get("coverageRefs"))
+            .map_or_else(String::new, fold_refs);
+        // A resume replay may carry less than the live event did: keep what
+        // the screen already knows rather than blanking it.
+        if let Some(item) = (self.turns.iter_mut())
+            .flat_map(|turn| turn.items.iter_mut())
+            .find(|item| {
+                matches!(&item.kind, Kind::ContextFold { block_id: known, .. } if *known == block_id)
+            })
+        {
+            let Kind::ContextFold {
+                refs: known_refs,
+                tokens_before: known_before,
+                tokens_after: known_after,
+                summary: known_summary,
+                expanded: known_expanded,
+                ..
+            } = &mut item.kind
+            else {
+                return;
+            };
+            if !refs.is_empty() {
+                *known_refs = refs;
+            }
+            if let Some(before) = tokens_before {
+                *known_before = before;
+            }
+            if let Some(after) = tokens_after {
+                *known_after = after;
+            }
+            if summary.is_some() {
+                *known_summary = summary;
+            }
+            *known_expanded |= expanded;
+            return;
+        }
+        self.push(
+            now,
+            turn,
+            Kind::ContextFold {
+                block_id,
+                refs,
+                tokens_before: tokens_before.unwrap_or(0).max(gain.unwrap_or(0)),
+                tokens_after: tokens_after.unwrap_or(0),
+                summary,
+                expanded,
+            },
+        );
+    }
+
     /// Said once per turn.
     pub(super) fn notice(&mut self, now: f64, turn: usize, tone: Tone, text: String) {
         let said = (self.turns[turn].items.iter())
@@ -261,5 +337,169 @@ impl Chat {
                 }
             }
         }
+    }
+}
+
+/// The covered refs an update names, as the model's fold header renders them:
+/// a list of `mNNNNN` becomes contiguous spans (`m00012–m00019`), a string is
+/// taken as it came. Any token that is not a ref is kept verbatim, so a wire
+/// change can never silently drop a covered row from the screen.
+fn fold_refs(value: &Value) -> String {
+    let tokens: Vec<&str> = match value {
+        Value::Array(values) => values.iter().filter_map(Value::as_str).collect(),
+        Value::String(text) => return clean(text),
+        _ => return String::new(),
+    };
+    let ordinals: Option<Vec<u64>> = tokens
+        .iter()
+        .map(|token| token.strip_prefix('m')?.parse().ok())
+        .collect();
+    let Some(mut ordinals) = ordinals else {
+        return tokens.join(",");
+    };
+    ordinals.sort_unstable();
+    ordinals.dedup();
+    if ordinals.is_empty() {
+        return String::new();
+    }
+    let mut spans: Vec<String> = Vec::new();
+    let (mut start, mut end) = (ordinals[0], ordinals[0]);
+    for &ordinal in &ordinals[1..] {
+        if ordinal == end + 1 {
+            end = ordinal;
+            continue;
+        }
+        spans.push(ref_span(start, end));
+        start = ordinal;
+        end = ordinal;
+    }
+    spans.push(ref_span(start, end));
+    spans.join(",")
+}
+
+fn ref_span(start: u64, end: u64) -> String {
+    if start == end {
+        format!("m{start:05}")
+    } else {
+        format!("m{start:05}\u{2013}m{end:05}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::super::{Chat, Kind, Turn, TurnState};
+    use super::fold_refs;
+
+    // The failure list these cover (see the module's sibling `update`):
+    // - contiguous refs are read one per token (`m00012,m00013`) instead of
+    //   the span the header shows, or a gap is swallowed into one span;
+    // - a wire that sends a string loses it, or a token that is not a ref is
+    //   dropped from the coverage;
+    // - a second update for one block adds a second block;
+    // - an `expanded` transition blanks the refs/summary the live event gave;
+    // - an update with no block id invents a block.
+    fn chat() -> Chat {
+        let mut chat = Chat::default();
+        chat.turns.push(Turn {
+            prompt: Some("go".to_string()),
+            images: Vec::new(),
+            rewind: None,
+            wake: None,
+            state: TurnState::Running,
+            items: Vec::new(),
+            at: 0.0,
+            began: 0.0,
+            ended: None,
+            side: false,
+            replayed: false,
+        });
+        chat
+    }
+
+    fn folds(chat: &Chat) -> Vec<(&str, &str, u64, u64, bool)> {
+        (chat.turns[0].items.iter())
+            .filter_map(|item| {
+                let Kind::ContextFold {
+                    block_id,
+                    refs,
+                    tokens_before,
+                    tokens_after,
+                    expanded,
+                    ..
+                } = &item.kind
+                else {
+                    return None;
+                };
+                Some((
+                    block_id.as_str(),
+                    refs.as_str(),
+                    *tokens_before,
+                    *tokens_after,
+                    *expanded,
+                ))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn refs_render_as_the_header_spans() {
+        assert_eq!(
+            fold_refs(&json!(["m00012", "m00013", "m00014", "m00020"])),
+            "m00012\u{2013}m00014,m00020"
+        );
+        // Any order, duplicates collapsed.
+        assert_eq!(
+            fold_refs(&json!(["m00020", "m00012", "m00013", "m00012"])),
+            "m00012\u{2013}m00013,m00020"
+        );
+        // A string is taken as it came; junk tokens are kept, never dropped.
+        assert_eq!(
+            fold_refs(&json!("m00012\u{2013}m00014")),
+            "m00012\u{2013}m00014"
+        );
+        assert_eq!(fold_refs(&json!(["m00012", "x"])), "m00012,x");
+        assert_eq!(fold_refs(&json!([])), "");
+        assert_eq!(fold_refs(&json!(null)), "");
+    }
+
+    #[test]
+    fn a_block_is_one_item_for_its_whole_life() {
+        let mut chat = chat();
+        chat.folded(
+            0.0,
+            0,
+            &json!({
+                "blockId": "b1",
+                "refs": ["m00012", "m00013"],
+                "tokensBefore": 6000,
+                "tokensAfter": 200,
+                "summary": "They greeted each other.",
+                "expanded": false,
+            }),
+        );
+        assert_eq!(folds(&chat), [("b1", "m00012\u{2013}m00013", 6000, 200, false)]);
+
+        // The `expanded` transition carries no refs or summary: it must not
+        // blank what the live event gave, and must not add a second block.
+        chat.folded(1.0, 0, &json!({ "blockId": "b1", "expanded": true }));
+        assert_eq!(folds(&chat), [("b1", "m00012\u{2013}m00013", 6000, 200, true)]);
+        // The summary survives, so the opened block still reads.
+        assert!(matches!(
+            &chat.turns[0].items[0].kind,
+            Kind::ContextFold { summary: Some(summary), .. } if summary == "They greeted each other."
+        ));
+
+        // A different block is its own item, and a nameless update is nothing.
+        chat.folded(2.0, 0, &json!({ "blockId": "b2", "gain": 900 }));
+        chat.folded(3.0, 0, &json!({ "refs": ["m00030"] }));
+        assert_eq!(
+            folds(&chat),
+            [
+                ("b1", "m00012\u{2013}m00013", 6000, 200, true),
+                ("b2", "", 900, 0, false),
+            ]
+        );
     }
 }

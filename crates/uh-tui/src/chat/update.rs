@@ -80,6 +80,7 @@ impl Chat {
                 );
             }
             "tool_call_update" => self.tool_done(turn, update, meta),
+            "context_fold" => self.folded(now, turn, update),
             "session_info_update" => self.info(now, turn, meta),
             _ => {}
         }

@@ -903,6 +903,9 @@ fn item_lines(
                 .collect()
         }
         Kind::Compaction { .. } => compaction(item, Fold::Item(index, at), ui, width, now),
+        Kind::ContextFold { .. } => {
+            context_fold(item, Fold::Item(index, at), ui, width)
+        }
         Kind::Kernel { restored: true } => {
             let words = glyphs("Python kernel restored", Ink::text(), 0);
             wrap(words, width).into_iter().map(Line::of).collect()
@@ -997,6 +1000,89 @@ fn compaction(item: &Item, fold: Fold, ui: &Ui, width: usize, now: f64) -> Vec<L
         under.push(pad);
         out.extend(folded(under, open));
     }
+    out
+}
+
+/// One compression block of the dynamic journal. A folded block reads as its
+/// id, the refs it hides and what that saved; an unfolded one says so, naming
+/// the coverage that came back. A click opens the summary under it, on its own
+/// surface. It is laid out like the compaction record (a head, then a folded
+/// surface) but it is its own block: the base summarizer cut the conversation,
+/// a block only masks the rows it names, and they are still in the session.
+fn context_fold(item: &Item, fold: Fold, ui: &Ui, width: usize) -> Vec<Line> {
+    let Kind::ContextFold {
+        block_id,
+        refs,
+        tokens_before,
+        tokens_after,
+        summary,
+        expanded,
+    } = &item.kind
+    else {
+        return Vec::new();
+    };
+    let open = ui.folds.amount(fold, ui.wall, 0.0);
+    let clickable = summary.is_some();
+    let saved = tokens_before.saturating_sub(*tokens_after);
+    let mut words = joined([
+        chevron(open > 0.5),
+        glyphs(
+            &format!(" {block_id}"),
+            if *expanded { Ink::muted() } else { Ink::accent() },
+            0,
+        ),
+    ]);
+    // What the block does, in the vocabulary of its wire: `folds` while it
+    // masks, `unfolded` once `decompress` brought the coverage back. The refs
+    // come from the block's own header, so the screen names what the model
+    // sees.
+    let detail = if *expanded {
+        if refs.is_empty() {
+            "unfolded".to_string()
+        } else {
+            format!("unfolded · {refs} back in the conversation")
+        }
+    } else {
+        let coverage = if refs.is_empty() {
+            "folds its coverage".to_string()
+        } else {
+            format!("folds {refs}")
+        };
+        if saved == 0 {
+            coverage
+        } else {
+            format!("{coverage} · {} tokens saved", short(saved))
+        }
+    };
+    words.extend(glyphs(&format!(" {detail}"), Ink::faint(), 0));
+    let words = lifted(fit(words, width), clickable && ui.hover == Some(fold));
+    let mut first = Line::of(words);
+    if clickable {
+        first = first.heads(fold);
+    }
+    let mut out = vec![first];
+    let Some(summary) = summary else {
+        return out;
+    };
+    if open <= 0.0 {
+        return out;
+    }
+    // The summary on its own surface, set in by two cells, like the compaction
+    // record's.
+    let face = RAISED;
+    let pad = Line::surface(face, 0, width);
+    let mut under = vec![Line::blank(), pad.clone()];
+    let rows = markdown::render(summary, width.saturating_sub(4), Ink::muted());
+    under.extend(rows.into_iter().map(|row| {
+        let row = row.shifted(2);
+        if row.fill.is_some() {
+            row
+        } else {
+            row.on(face, 0, width)
+        }
+    }));
+    under.push(pad);
+    out.extend(folded(under, open));
     out
 }
 

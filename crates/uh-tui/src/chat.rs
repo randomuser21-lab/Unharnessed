@@ -141,6 +141,23 @@ pub(crate) enum Kind {
         tokens: u64,
         summary: Option<String>,
     },
+    /// One compression block of the dynamic compaction journal: the id the
+    /// model's `<context-fold bN …>` line names, the refs its coverage hides,
+    /// what folding them saved, and its summary. Distinct from
+    /// [`Kind::Compaction`]: that is the base summarizer's record, this is one
+    /// reversible fold whose originals stay in the session.
+    ContextFold {
+        block_id: String,
+        /// The covered `mNNNNN` refs, as the header renders them
+        /// (`m00012–m00019`), or empty when the event named none.
+        refs: String,
+        tokens_before: u64,
+        tokens_after: u64,
+        summary: Option<String>,
+        /// `decompress` stopped this block masking: its coverage is served
+        /// again, and the block reads as unfolded instead of folded.
+        expanded: bool,
+    },
     /// The kernel came back with the conversation's variables, or could
     /// not: a line of its own, which lands when it comes.
     Kernel {
