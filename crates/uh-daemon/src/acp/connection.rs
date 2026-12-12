@@ -122,7 +122,9 @@ pub async fn run_acp_mode(options: AcpOptions) -> Result<i32> {
         mcp: options.engine.mcp_manager.clone(),
         mcp_owner_id: Arc::new(uuid::Uuid::new_v4().to_string()),
         mcp_server_names: Arc::new(std::sync::Mutex::new(Vec::new())),
-        session_lease: Arc::new(Mutex::new(AcpSessionLease::new(options.session_lease))),
+        session_lease: Arc::new(std::sync::Mutex::new(AcpSessionLease::new(
+            options.session_lease,
+        ))),
         model_catalog: Arc::new(tokio::sync::Mutex::new(
             config_options::ModelCatalogCache::new(),
         )),
