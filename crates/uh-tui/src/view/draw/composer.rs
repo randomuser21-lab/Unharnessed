@@ -18,6 +18,11 @@ use crate::view::{CHANGE, DROP, EDIT, END, GONE, IMAGE, NOW, PLACEHOLDER, RESUME
 
 use super::{joined, short, Area, Edited, Ui, Waiting};
 
+/// The message box, a surface `rows` high: the messages that wait on top,
+/// while some do; the message being written (what the box asks for, while
+/// there is none) with its caret; and under it the box's bar. Answers where
+/// the mark that stops the agent is, while it works, and where a click
+/// lands on what the box leads to.
 pub(super) fn composer(
     canvas: &mut Canvas,
     chat: &Chat,

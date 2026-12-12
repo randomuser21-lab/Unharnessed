@@ -10,6 +10,8 @@ use crate::canvas::Canvas;
 use crate::cell::{python, summary};
 use crate::chat::{Chat, Item, Kind, Ran, Stream, Tone, ToolStatus, Turn, TurnState};
 use crate::connect::Spot;
+use crate::draft::Laid;
+use crate::float::{self, Row};
 use crate::fold::Fold;
 use crate::history;
 use crate::line::{cells, Line};
@@ -34,12 +36,11 @@ use super::{
 pub(crate) mod composer;
 mod panel;
 
-use self::composer::{composer, image, queue};
+use self::composer::{composer, image, queue, Tray};
 use self::panel::{panel, rail};
 
 /// Draws the screen. `kept` holds what the frame before it laid out and
 /// that has not moved since.
-#[allow(clippy::too_many_lines)]
 pub(crate) fn draw(canvas: &mut Canvas, chat: &Chat, ui: &Ui, now: f64, kept: &mut Kept) -> Screen {
     let (w, h) = (canvas.width, canvas.height);
     if w < 44 || h < 12 {
@@ -67,6 +68,57 @@ pub(crate) fn draw(canvas: &mut Canvas, chat: &Chat, ui: &Ui, now: f64, kept: &m
     };
     let top = TOP;
     let roomy = h >= ROOMY_FROM;
+    let plan = planned(chat, ui, h, column, top, roomy, now);
+    let (composer, box_rows) = (plan.composer, plan.box_rows);
+    // A row of the page stays between the conversation and the message box.
+    let area = (top, composer - 1 - top, column);
+    let (most, first, length, mut hits, turns) = conversation(canvas, chat, ui, area, now, kept);
+    let rows = usize::from(area.1);
+    // Over the conversation's last rows; a row of the page stays under it.
+    let area = (MARGIN, top, composer - 1, column);
+    over(canvas, chat, ui, area, &mut hits, &mut spots);
+    let area = (MARGIN, composer, column, box_rows);
+    let boxed = boxed(canvas, chat, ui, &plan, area);
+    spots.extend(boxed.links);
+    let mut scrolls = None;
+    if panel > 0 {
+        let area = (w - panel - 1, top, panel, composer + box_rows - top);
+        scrolls = glass(canvas, chat, ui, area, now, &mut hits, &mut spots);
+    }
+    Screen {
+        most,
+        first,
+        length,
+        draft: plan.draft,
+        hits,
+        stop: boxed.stop,
+        field: boxed.field,
+        spots,
+        panel: scrolls,
+        rows,
+        turns,
+    }
+}
+
+/// The rows under the message box, as its column lays them out.
+struct Plan {
+    /// The rows the box takes, and the row it starts at.
+    box_rows: u16,
+    composer: u16,
+    /// The message as the box lays it out, and the cells of its field.
+    laid: Laid,
+    draft: usize,
+    /// The rows that stand over the message, and the messages that wait for
+    /// the agent.
+    tops: u16,
+    tray: Tray,
+}
+
+/// The message box's rows, and where it starts, on a screen `h` rows high
+/// whose conversation starts at `top` and runs `column` cells wide: the
+/// message laid out in it, what stands over it, and the messages that wait on
+/// top of it, in the room the conversation leaves.
+fn planned(chat: &Chat, ui: &Ui, h: u16, column: u16, top: u16, roomy: bool, now: f64) -> Plan {
     // The message box grows with the message, to a part of the screen.
     let draft = usize::from(column.saturating_sub(4));
     let most = usize::from(if roomy { ((h - 14) / 3).clamp(1, 8) } else { 1 });
@@ -77,23 +129,37 @@ pub(crate) fn draw(canvas: &mut Canvas, chat: &Chat, ui: &Ui, now: f64, kept: &m
         marked(row, &found);
     }
     let noted = noted(chat, ui);
-    let top_rows = tops(ui, roomy, noted.as_ref());
-    let box_rows = cells(laid.rows.len().max(1)) + if roomy { 4 } else { 3 } + top_rows;
+    let tops = tops(ui, roomy, noted.as_ref());
+    let box_rows = cells(laid.rows.len().max(1)) + if roomy { 4 } else { 3 } + tops;
     // On top of it all, the messages that wait: in what the screen has
     // left once the conversation has a few rows.
     let left = h.saturating_sub(box_rows + u16::from(roomy) + top + 5);
     let most = usize::from(if roomy { left } else { left.min(1) }).min(QUEUE_ROWS + 5);
     let tray = queue(chat, ui, draft, most, now);
-    let tray_rows = cells(tray.rows.len());
-    let box_rows = box_rows + tray_rows;
+    let box_rows = box_rows + cells(tray.rows.len());
     let composer = h - box_rows - u16::from(roomy);
+    Plan {
+        box_rows,
+        composer,
+        laid,
+        draft,
+        tops,
+        tray,
+    }
+}
 
-    // A row of the page stays between the conversation and the message box.
-    let area = (top, composer - 1 - top, column);
-    let (most, first, length, mut hits, turns) = conversation(canvas, chat, ui, area, now, kept);
-    let rows = usize::from(area.1);
-    // Over the conversation's last rows; a row of the page stays under it.
-    let area = (MARGIN, top, composer - 1, column);
+/// The menus and the floating panels over the conversation's last rows
+/// (`area`: its left, its first row, the row it ends before, its width). A
+/// click on one is not one on the line it covers, so the lines they cover
+/// leave `hits`, and where a click lands on a menu goes into `spots`.
+fn over(
+    canvas: &mut Canvas,
+    chat: &Chat,
+    ui: &Ui,
+    area: (u16, u16, u16, u16),
+    hits: &mut Vec<Hit>,
+    spots: &mut Vec<Area>,
+) {
     let menu = match (&ui.pick, &ui.slash, &ui.menu) {
         (Some(pick), ..) => pick::draw(canvas, pick, chat, ui, area),
         (None, Some(slash), _) => slash::draw(canvas, slash, ui, area),
@@ -111,46 +177,64 @@ pub(crate) fn draw(canvas: &mut Canvas, chat: &Chat, ui: &Ui, now: f64, kept: &m
         if let Some(covered) = crate::todo::draw(canvas, &state, area) {
             hits.retain(|hit| hit.y < covered);
         }
-    }
-    // The side question (`/btw`) as a transient follow-up over the last rows.
-    if !ui.todo {
-        if let Some(index) = chat.side_turn() {
-            if let Some(covered) = side(canvas, &chat.turns[index], area) {
-                hits.retain(|hit| hit.y < covered);
-            }
+    } else if let Some(index) = chat.side_turn() {
+        // The side question (`/btw`) as a transient follow-up over the last rows.
+        if let Some(covered) = side(canvas, &chat.turns[index], area) {
+            hits.retain(|hit| hit.y < covered);
         }
     }
-    let area = (MARGIN, composer, column, box_rows);
-    let (stop, links) = self::composer(canvas, chat, &laid, area, ui, top_rows, &tray);
-    spots.extend(links);
+}
+
+/// The message box as it was drawn.
+struct Boxed {
+    /// Where the mark that stops the agent is, while it works.
+    stop: Option<(u16, u16)>,
+    /// The field the message is written in: its first cell, how wide it runs,
+    /// how many rows.
+    field: Option<(u16, u16, u16, u16)>,
+    /// Where a click lands on what the box leads to.
+    links: Vec<Area>,
+}
+
+/// The message box in `area` (its left, its first row, its width, its rows):
+/// what `plan` laid out, drawn.
+fn boxed(
+    canvas: &mut Canvas,
+    chat: &Chat,
+    ui: &Ui,
+    plan: &Plan,
+    area: (u16, u16, u16, u16),
+) -> Boxed {
+    let (x, y, w, _) = area;
+    let (stop, links) = composer(canvas, chat, &plan.laid, area, ui, plan.tops, &plan.tray);
     let field = (!ui.draft.is_empty()).then(|| {
-        let wide = column.saturating_sub(4);
-        let first = composer + 1 + tray_rows + top_rows;
-        (MARGIN + 2, first, wide, cells(laid.rows.len()))
+        let wide = w.saturating_sub(4);
+        let first = y + 1 + cells(plan.tray.rows.len()) + plan.tops;
+        (x + 2, first, wide, cells(plan.laid.rows.len()))
     });
-    let mut scrolls = None;
-    let area = (w - panel - 1, top, panel, composer + box_rows - top);
-    if panel == RAIL {
+    Boxed { stop, field, links }
+}
+
+/// The kernel's panel on the right, in `area`, or the rail it leaves once
+/// closed: where a click lands on its rows and its marks, and, when it is
+/// open, its column and how far it scrolls.
+fn glass(
+    canvas: &mut Canvas,
+    chat: &Chat,
+    ui: &Ui,
+    area: (u16, u16, u16, u16),
+    now: f64,
+    hits: &mut Vec<Hit>,
+    spots: &mut Vec<Area>,
+) -> Option<(u16, usize)> {
+    if area.2 == RAIL {
         spots.extend(rail(canvas, &chat.kernel, ui, area, now));
-    } else if panel > 0 {
-        let (rows, marks, most) = self::panel(canvas, &chat.kernel, ui, area, now);
-        hits.extend(rows);
-        spots.extend(marks);
-        scrolls = Some((area.0, most));
+        return None;
     }
-    Screen {
-        most,
-        first,
-        length,
-        draft,
-        hits,
-        stop,
-        field,
-        spots,
-        panel: scrolls,
-        rows,
-        turns,
-    }
+    let (rows, marks, most) = panel(canvas, &chat.kernel, ui, area, now);
+    hits.extend(rows);
+    spots.extend(marks);
+    Some((area.0, most))
 }
 
 /// What stands over the message in its box, a row each: the message being
@@ -386,11 +470,6 @@ fn header(canvas: &mut Canvas, ui: &Ui, links: bool) -> Vec<Area> {
     areas
 }
 
-/// The message box, a surface `rows` high: the messages that wait on top,
-/// while some do; the message being written (what the box asks for, while
-/// there is none) with its caret; and under it the box's bar. Answers where
-/// the mark that stops the agent is, while it works, and where a click
-/// lands on what the box leads to.
 fn short(n: u64) -> String {
     let (value, unit) = match n {
         0..1_000 => return n.to_string(),
@@ -425,6 +504,27 @@ fn folded(mut lines: Vec<Line>, open: f64) -> Vec<Line> {
     let keep = (lines.len() as f64 * open.clamp(0.0, 1.0)).round() as usize;
     lines.truncate(keep);
     lines
+}
+
+/// What a fold opens a summary on, `width` cells wide: a row of the page,
+/// the summary on a surface of its own, set in by two cells, and a row of
+/// that surface under it — the first `open` (0 to 1) of them in view. The
+/// fold is the caller's: the opening it is given here is the row's own.
+fn summary_fold(summary: &str, width: usize, open: f64) -> Vec<Line> {
+    let face = RAISED;
+    let pad = Line::surface(face, 0, width);
+    let mut under = vec![Line::blank(), pad.clone()];
+    let rows = markdown::render(summary, width.saturating_sub(4), Ink::muted());
+    under.extend(rows.into_iter().map(|row| {
+        let row = row.shifted(2);
+        if row.fill.is_some() {
+            row
+        } else {
+            row.on(face, 0, width)
+        }
+    }));
+    under.push(pad);
+    folded(under, open)
 }
 
 /// What starts a line that folds: a mark in its two cells, then a space.
@@ -467,13 +567,12 @@ fn lifted(mut glyphs: Vec<Glyph>, hover: bool) -> Vec<Glyph> {
     glyphs
 }
 
-/// A stretch of the conversation's rows: a turn.
 /// The side question (`/btw`) as a transient follow-up, over the last rows of
 /// the column `area` gives (its left, its first row, the row it ends before,
 /// its width): the question, then the agent's answer as it streams. Answers
 /// the first row it covers. It is never part of the transcript.
 fn side(canvas: &mut Canvas, turn: &Turn, area: (u16, u16, u16, u16)) -> Option<u16> {
-    let (x, top, bottom, column) = area;
+    let (_, top, bottom, column) = area;
     let wide = usize::from(column);
     let inner = wide.saturating_sub(4);
     let room = usize::from(bottom.saturating_sub(top)).saturating_sub(3);
@@ -489,12 +588,9 @@ fn side(canvas: &mut Canvas, turn: &Turn, area: (u16, u16, u16, u16)) -> Option<
         rows.extend(wrap(glyphs(question, Ink::text(), 0), inner));
     }
     let mut answer = String::new();
-    let mut thought = false;
     for item in &turn.items {
-        match &item.kind {
-            Kind::Text(stream) => answer.push_str(&stream.text),
-            Kind::Thought { .. } => thought = true,
-            _ => {}
+        if let Kind::Text(stream) = &item.kind {
+            answer.push_str(&stream.text);
         }
     }
     let answer = answer.trim();
@@ -502,27 +598,14 @@ fn side(canvas: &mut Canvas, turn: &Turn, area: (u16, u16, u16, u16)) -> Option<
         rows.push(Vec::new());
         rows.extend(wrap(glyphs(answer, Ink::text(), 0), inner));
     } else if turn.running() {
-        let _ = thought;
         rows.push(fit(glyphs("thinking…", Ink::faint(), 0), inner));
     }
     let shown = rows.len().min(room);
-    if shown == 0 {
-        return None;
-    }
-    let first = bottom - cells(shown) - 2;
-    canvas.wipe(first - 1, x, x + column);
-    for y in first..bottom {
-        canvas.wipe(y, x, x + column);
-        canvas.line(x, y, column, &Line::surface(RAISED_2, 0, wide));
-    }
-    let end = x + cells(wide);
-    for (at, row) in rows.into_iter().take(shown).enumerate() {
-        let y = first + 1 + cells(at);
-        canvas.put(x + 2, y, end, &row, 1.0);
-    }
-    Some(first - 1)
+    let rows: Vec<Row> = rows.into_iter().take(shown).map(Row::plain).collect();
+    float::panel(canvas, area, wide, &rows)
 }
 
+/// A stretch of the conversation's rows: a turn.
 struct Part {
     /// Its first row in the conversation, and how many it takes.
     from: usize,
@@ -992,21 +1075,7 @@ fn compaction(item: &Item, fold: Fold, ui: &Ui, width: usize, now: f64) -> Vec<L
     let mut out = vec![line.heads(fold)];
     let open = ui.folds.amount(fold, ui.wall, 0.0);
     if open > 0.0 {
-        // A row of the page, then the summary on its surface, set in by two cells.
-        let face = RAISED;
-        let pad = Line::surface(face, 0, width);
-        let mut under = vec![Line::blank(), pad.clone()];
-        let rows = markdown::render(summary, width.saturating_sub(4), Ink::muted());
-        under.extend(rows.into_iter().map(|row| {
-            let row = row.shifted(2);
-            if row.fill.is_some() {
-                row
-            } else {
-                row.on(face, 0, width)
-            }
-        }));
-        under.push(pad);
-        out.extend(folded(under, open));
+        out.extend(summary_fold(summary, width, open));
     }
     out
 }
@@ -1075,22 +1144,7 @@ fn context_fold(item: &Item, fold: Fold, ui: &Ui, width: usize) -> Vec<Line> {
     if open <= 0.0 {
         return out;
     }
-    // The summary on its own surface, set in by two cells, like the compaction
-    // record's.
-    let face = RAISED;
-    let pad = Line::surface(face, 0, width);
-    let mut under = vec![Line::blank(), pad.clone()];
-    let rows = markdown::render(summary, width.saturating_sub(4), Ink::muted());
-    under.extend(rows.into_iter().map(|row| {
-        let row = row.shifted(2);
-        if row.fill.is_some() {
-            row
-        } else {
-            row.on(face, 0, width)
-        }
-    }));
-    under.push(pad);
-    out.extend(folded(under, open));
+    out.extend(summary_fold(summary, width, open));
     out
 }
 

@@ -60,24 +60,41 @@ const TOLD: [(&str, &str, &str, &str); 3] = [
          already unfolded changes nothing; an unknown id is an error.",
     ),
 ];
-/// The screen's own commands: the name of each, the other names it goes
-/// by, and what it does.
-const OWN: [(&str, &[&str], &str); 7] = [
-    ("new", &[], "Starts a new conversation."),
+/// The screen's own commands, as the dispatcher knows them: the menu takes
+/// the name and the about from the table below, `submit` matches on this
+/// and runs it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Own {
+    New,
+    History,
+    Model,
+    Effort,
+    Todo,
+    Btw,
+    Quit,
+}
+
+/// The screen's own commands: which one each is, the name of each, the other
+/// names it goes by, and what it does. The one list: the menu reads it, and
+/// so does the dispatcher (`runs`).
+const OWN: [(Own, &str, &[&str], &str); 7] = [
+    (Own::New, "new", &[], "Starts a new conversation."),
     (
+        Own::History,
         "history",
         &["resume"],
         "Opens a saved conversation of this folder.",
     ),
-    ("model", &[], "Chooses the model."),
-    ("effort", &[], "Sets the reasoning effort."),
-    ("todo", &[], "Shows the plan and its steps."),
+    (Own::Model, "model", &[], "Chooses the model."),
+    (Own::Effort, "effort", &[], "Sets the reasoning effort."),
+    (Own::Todo, "todo", &[], "Shows the plan and its steps."),
     (
+        Own::Btw,
         "btw",
         &["side"],
         "Asks a side question without adding it to the session.",
     ),
-    ("quit", &["exit"], "Leaves Unharnessed."),
+    (Own::Quit, "quit", &["exit"], "Leaves Unharnessed."),
 ];
 /// What a skill takes after its name.
 const TAKES: &str = "instructions";
@@ -125,8 +142,8 @@ impl Command {
         match self.kind {
             Kind::Skill => names.extend(self.name.strip_prefix(SKILL)),
             Kind::Own => {
-                let own = OWN.iter().filter(|own| own.0 == self.name);
-                names.extend(own.flat_map(|own| own.1.iter().copied()));
+                let own = OWN.iter().filter(|own| own.1 == self.name);
+                names.extend(own.flat_map(|own| own.2.iter().copied()));
             }
             Kind::Command | Kind::Prompt => {}
         }
@@ -195,9 +212,9 @@ pub(crate) fn listed(update: &Value) -> Vec<Command> {
 /// screen's.
 #[must_use]
 pub(crate) fn with_own(agent: &[Command]) -> Vec<Command> {
-    let own = |name: &str| (OWN.iter()).any(|own| own.0 == name || own.1.contains(&name));
+    let own = |name: &str| (OWN.iter()).any(|own| own.1 == name || own.2.contains(&name));
     let agent = agent.iter().filter(|command| !own(&command.name)).cloned();
-    let own = OWN.iter().map(|(name, _, about)| Command {
+    let own = OWN.iter().map(|(_, name, _, about)| Command {
         name: (*name).to_string(),
         kind: Kind::Own,
         takes: None,
@@ -205,6 +222,19 @@ pub(crate) fn with_own(agent: &[Command]) -> Vec<Command> {
         whole: None,
     });
     agent.chain(own).collect()
+}
+
+/// Which of the screen's own a message runs: its exact name, with its `/`
+/// and nothing after it (`/new`, `/exit`), and this is what the dispatcher
+/// matches on, so a command added to the table and not handled there does
+/// not compile.
+#[must_use]
+pub(crate) fn runs(text: &str) -> Option<Own> {
+    let name = text.strip_prefix('/')?;
+    let named = |(own, known, other, _): &(Own, &str, &[&str], &str)| {
+        (*known == name || other.contains(&name)).then_some(*own)
+    };
+    OWN.iter().find_map(named)
 }
 
 /// What a message opens of the menu.
