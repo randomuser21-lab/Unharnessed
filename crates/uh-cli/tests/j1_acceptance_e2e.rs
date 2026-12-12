@@ -740,6 +740,14 @@ fn c_three_restarts_keep_the_refs_and_render_the_same_context_byte_for_byte() {
     );
     assert_eq!(code, 0, "third process stderr: {stderr}");
     let third_echo = echoed_context(&events(&stdout));
+    // The third process really started from the SECOND state: its context
+    // carries the rows that state already held, on top of everything the
+    // second one rendered.
+    assert!(
+        message_lines(&third_echo).len() > message_lines(&second_echo).len(),
+        "the third process resumed the second state instead of replaying the first:\n\
+         --- second ---\n{second_echo}\n--- third ---\n{third_echo}"
+    );
     let third_file = home.path().join("j1-third-process.jsonl");
     std::fs::copy(&file, &third_file).expect("save the third state");
 
@@ -1292,8 +1300,11 @@ const UNBOUNDED_WINDOW: u64 = 1 << 31;
 /// The band the fold turn must run inside: `NudgeBand::EAGER_RATIO`, the
 /// fraction of the RAW window at which the nudge arms and the fold window
 /// opens. The RATIO is the contract; every token window below is derived from
-/// it.
+/// it, and the band's own threshold is `75` in the `_meta` readout.
 const EAGER_BAND_RATIO: f64 = 0.75;
+/// The same band as the integer threshold the `_meta.unharnessed.context`
+/// payload prints (`45`, `75`, `95`).
+const EAGER_BAND_THRESHOLD: u64 = 75;
 
 /// What one probe run measured on the real binary: the readout turn's own
 /// numbers, under the window the probe ran with.
@@ -1394,7 +1405,8 @@ fn probe_geometry(tasks: [&str; 3], answers: &[Value], window: u64) -> Geometry 
 /// (`NudgeBand::EAGER_RATIO` of the raw window) under: the candidate the second
 /// probe measures the nudge-carrying turns with.
 fn eager_floor_window(unbounded: &Geometry) -> u64 {
-    (unbounded.estimate as f64 / EAGER_BAND_RATIO).ceil() as u64
+    // ceil(estimate / 0.75), in integers: no float cast to lose a sign over.
+    unbounded.estimate.div_ceil(3) * 4
 }
 
 /// The window the scenario needs, from two measured bounds: the compaction
@@ -1575,12 +1587,11 @@ fn d_a_rewind_after_a_fold_keeps_the_refs_and_no_block_masks_by_mistake() {
     let updates = acp_prompt(&mut client, &session_id, "fold the opening now");
     assert_no_auto_compaction("fold the opening now", &updates, threshold);
     let fold_meta = context_meta_at_tool_call(&updates);
-    let fold_band = fold_meta["band"].as_u64().map_or_else(
-        || panic!("the fold turn names the band it starts in: {fold_meta}"),
-        |band| band,
-    );
+    let fold_band = fold_meta["band"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("the fold turn names the band it starts in: {fold_meta}"));
     assert!(
-        fold_band >= EAGER_BAND_RATIO as u64 * 100,
+        fold_band >= EAGER_BAND_THRESHOLD,
         "the fold turn must start inside the eager band (band {fold_band} of the {window}-token \
          window, readout at {estimate}; the previous turn ended in {readout_band:?}): \
          the nudge never armed, so the fold window never opened"
