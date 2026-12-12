@@ -1187,7 +1187,6 @@ mod context_tests {
         assert_eq!(session_context.messages.len(), 2);
         assert_eq!(broken, None);
     }
-
 }
 
 #[cfg(test)]

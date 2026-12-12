@@ -156,7 +156,6 @@ impl SessionManager {
             block_id_scan_highest: std::sync::atomic::AtomicU64::new(0),
             persist_listeners: Vec::new(),
             context_cache: std::sync::OnceLock::new(),
-            branch_cache: std::sync::OnceLock::new(),
         };
         match session_file {
             Some(file) => manager.set_session_file(file, None),

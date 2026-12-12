@@ -158,16 +158,11 @@ pub struct SessionManager {
     /// mutation that appends a row or moves the leaf. **Any other mutation
     /// that changes the rendered context must call
     /// [`Self::invalidate_context_cache`]** (it is `pub(crate)` for that
-    /// reason: a masking set held outside `file_entries` flips the rendered
-    /// context without appending anything, and the memo would keep serving
-    /// the pre-masking snapshot to the provider).
+    /// reason: a whole-file replacement can repeat the length, the
+    /// child-usage fold rewrites a row in place, and a masking set held
+    /// outside `file_entries` flips the rendered context without appending
+    /// anything — the memo would keep serving the pre-masking snapshot to the
+    /// provider).
     context_cache:
         std::sync::OnceLock<(u64, Option<String>, std::sync::Arc<super::SessionContext>)>,
-    /// The served branch's rows, root-first, and the entry state it was
-    /// built from (`file_entries` length + served leaf): every branch
-    /// getter (cost, cache, settings scans) re-read it, and walking the
-    /// parent chain per getter is O(n) each time. The append/reindex/
-    /// replace/leaf arms drop it through `invalidate_context_cache`, so a
-    /// memo can only be served when no write happened since it was built.
-    branch_cache: std::sync::OnceLock<(u64, Option<String>, std::sync::Arc<[usize]>)>,
 }

@@ -77,7 +77,7 @@ pub struct SessionUsage {
     /// Dollars, over the active branch.
     pub cost: f64,
     /// Prompt tokens each reply could reuse from the request before it,
-    /// and those it did ([`crate::session::SessionManager::branch_cache`]).
+    /// and those it did (`SessionManager::branch_usage_totals`).
     pub cache_reusable: u64,
     pub cache_reused: u64,
     /// Dollars the cache reads saved, at each reply's own prices.

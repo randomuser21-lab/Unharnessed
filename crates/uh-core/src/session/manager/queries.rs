@@ -62,17 +62,17 @@ impl SessionManager {
             .or_else(|| self.get_leaf_id())
     }
 
-    /// Drop the memoized [`Self::active_context`] and the branch memo.
+    /// Drop the memoized [`Self::active_context`].
     ///
-    /// Every arm that appends a row or moves the leaf calls it, and so must
-    /// every arm that changes the rendered context without doing either —
-    /// the memos are keyed on `(file_entries.len(), served leaf)` and cannot
-    /// see such a mutation (a masking set, a settings overlay held outside
-    /// the entries). `pub(crate)` because that caller may sit outside this
-    /// module.
+    /// The memo is keyed on `(file_entries.len(), served leaf)`, so every arm
+    /// that appends a row or moves the leaf already supersedes it. The arms
+    /// that change the rendered context *without* doing either must call this:
+    /// a whole-file replacement (the length can repeat), the child-usage fold
+    /// that rewrites a loaded row in place, and a masking set or settings
+    /// overlay held outside the entries. `pub(crate)` because that caller may
+    /// sit outside this module.
     pub(crate) fn invalidate_context_cache(&mut self) {
         self.context_cache = std::sync::OnceLock::new();
-        self.branch_cache = std::sync::OnceLock::new();
     }
 
     /// Loaded current-context records; not a whole-history view.
@@ -115,25 +115,20 @@ impl SessionManager {
             .sum()
     }
 
-    /// How the active branch's loaded replies reused the provider's
-    /// cache, as `(reusable, reused, saved)`. A reply's request extends the
-    /// one before it, so all of that earlier request (`input + cacheRead +
-    /// cacheWrite`) is reusable, and the reply's `cacheRead` is what it
-    /// reused: new content (a tool result) counts in neither, a pause past
-    /// the cache's lifetime shows as reusable tokens not reused. A model,
-    /// thinking-level or compaction change starts the chain over (the cache
-    /// cannot carry across it). `saved` is the dollars every cache read
-    /// saved, compaction summaries included, at each request's own recorded
-    /// prices (its input cost per input token, less what its cache reads
-    /// cost), so a model switch does not reprice the past.
-    #[must_use]
-    pub fn branch_cache(&self) -> (u64, u64, f64) {
-        self.branch_usage_totals().1
-    }
-
-    /// The cache-reuse fold over an already-walked active branch. Split out of
-    /// [`Self::branch_cache`] so the usage report folds the rows of its single
-    /// walk instead of walking the branch a second time.
+    /// The cache-reuse fold over an already-walked active branch, as
+    /// `(reusable, reused, saved)`. A reply's request extends the one before
+    /// it, so all of that earlier request (`input + cacheRead + cacheWrite`)
+    /// is reusable, and the reply's `cacheRead` is what it reused: new content
+    /// (a tool result) counts in neither, a pause past the cache's lifetime
+    /// shows as reusable tokens not reused. A model, thinking-level or
+    /// compaction change starts the chain over (the cache cannot carry across
+    /// it). `saved` is the dollars every cache read saved, compaction
+    /// summaries included, at each request's own recorded prices (its input
+    /// cost per input token, less what its cache reads cost), so a model
+    /// switch does not reprice the past.
+    ///
+    /// Folded here rather than in a getter of its own: the usage report owns
+    /// the only caller and feeds both folds from one walk.
     #[must_use]
     fn branch_cache_loaded<'a>(
         entries: impl IntoIterator<Item = &'a FileEntry>,
@@ -227,25 +222,14 @@ impl SessionManager {
             .any(|entry| matches!(entry, FileEntry::ServiceTierChange { .. }))
     }
 
-    /// The active branch's rows, root-first, memoized per entry/leaf state.
-    /// Every branch getter (cost, cache, settings scans) asks for this, so
-    /// re-walking the parent chain per getter was O(n) each time. The memo
-    /// holds the index path behind an `Arc`: a repeat read is an `Arc` clone
-    /// plus a fresh `Vec` of references (O(1) for the walk, the reference
-    /// vector is the O(n) the caller's own `Vec` already costs), and the next
-    /// mutation drops the memo through `invalidate_context_cache` (O(n) once
-    /// per append, O(1) amortized per read).
+    /// The active branch's rows, root-first.
+    ///
+    /// One parent-chain walk: a `by_id` lookup per level on a real session
+    /// (p50 6 rows above the header, p90 16, max 147), so re-walking per
+    /// getter stays cheaper than a memo that every mutation point has to
+    /// invalidate.
     fn active_branch_entries(&self) -> Vec<&FileEntry> {
         let leaf_id = self.served_leaf_id();
-        let revision = self.file_entries.len() as u64;
-        if let Some((cached_revision, cached_leaf, branch)) = self.branch_cache.get() {
-            if *cached_revision == revision && cached_leaf.as_deref() == leaf_id {
-                return branch
-                    .iter()
-                    .map(|&index| &self.file_entries[index])
-                    .collect();
-            }
-        }
         let mut branch = Vec::new();
         let mut visited = std::collections::HashSet::new();
         // Same served tip as `active_context`: a retained-but-unpersisted
@@ -275,15 +259,9 @@ impl SessionManager {
             id = self.file_entries[index].parent_id();
         }
         branch.reverse();
-        let branch: std::sync::Arc<[usize]> = branch.into();
-        let _ = self.branch_cache.set((
-            revision,
-            leaf_id.map(str::to_string),
-            std::sync::Arc::clone(&branch),
-        ));
         branch
-            .iter()
-            .map(|&index| &self.file_entries[index])
+            .into_iter()
+            .map(|index| &self.file_entries[index])
             .collect()
     }
 
