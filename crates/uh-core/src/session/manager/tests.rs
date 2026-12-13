@@ -602,16 +602,15 @@ fn a_session_without_seqs_is_refused() {
 // ---------------------------------------------------------------------------
 
 fn test_block(block_id: &str, coverage: &[&str]) -> crate::context::CompressionBlock {
-    crate::context::CompressionBlock {
-        block_id: block_id.to_string(),
-        run_id: "r1".to_string(),
-        tier: 0,
-        topic: "setup".to_string(),
-        summary: "what happened".to_string(),
-        coverage: coverage.iter().map(|id| (*id).to_string()).collect(),
-        compressed_tokens: 6_000,
-        created_at: "2026-01-01T00:00:00.000Z".to_string(),
-    }
+    crate::context::CompressionBlock::new(
+        block_id,
+        "r1",
+        0,
+        "setup",
+        "what happened",
+        coverage.iter().map(|id| (*id).to_string()).collect(),
+        6_000,
+    )
 }
 
 #[test]

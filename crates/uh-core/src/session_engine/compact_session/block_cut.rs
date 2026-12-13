@@ -13,7 +13,7 @@
 //! target (the retained tail stays under the post-compaction ceiling), and
 //! otherwise journals one `retired` transition per stranded block (an event,
 //! never a mutation) so the journal says exactly what the cut did.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use uh_types::session::FileEntry;
 
@@ -94,15 +94,21 @@ pub(super) fn resolve_cut_around_blocks(
     // A block's own row always follows the rows it covers (it is journaled
     // after them), so the earliest covered row is the safe re-anchor: keeping
     // from there keeps the whole coverage AND the block's own row.
+    // `stranded` names the ROOTS (`blocks_stranded_by_cut`), so this is the
+    // whole subtree of every block the cut would strand. The direct list is not
+    // enough here: the shift must keep the ROOT whole — it is the block that
+    // goes on masking — and a root can cover ranks earlier than its child's
+    // first one. Missing those would re-anchor inside the root's own coverage
+    // and strand it anyway.
+    let file_ids: HashSet<&str> = by_id.keys().copied().collect();
     let coverage_head = stranded
         .iter()
         .filter_map(|block_id| journal.get(block_id))
         .filter_map(|block| {
-            block
-                .block
-                .coverage
+            journal
+                .effective_coverage(&block.block.block_id, &file_ids)
                 .iter()
-                .filter_map(|id| by_id.get(id.as_str()).copied())
+                .filter_map(|id| by_id.get(*id).copied())
                 .min()
                 .or_else(|| by_id.get(block.entry_id.as_str()).copied())
         })

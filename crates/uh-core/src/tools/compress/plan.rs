@@ -107,6 +107,17 @@
 //!     inconsistent — never silently folded against a wrong entry;
 //! 30. ranges widened into each other fold once: the earlier range keeps the
 //!     entries and the later one is noted, never double-covered.
+//!
+//! Where a fold STOPS (decision `cache-suffixe`):
+//! 31. a batch that leaves foldable rows after its last covered row is noted
+//!     by name, with the tokens left behind and the ref that would reach the
+//!     end. A fold is paid by what it leaves behind it — the call right after
+//!     it re-writes everything past the folded range at the full input price —
+//!     so stopping short is the expensive shape, not folding old content;
+//! 32. that note is judged on the COVERAGE (after protection, widening and the
+//!     overlap retraction), never on the requested span, and it never fires on
+//!     a batch that reaches `foldable_runs_of(branch).last()`, on a branch with
+//!     no advertised run, or on a pure resubmission (`Outcome::NothingToDo`).
 
 use std::collections::{HashMap, HashSet};
 
@@ -201,6 +212,9 @@ pub struct ServedEntry<'a> {
     /// The active compression block whose coverage already contains this
     /// entry, if any (the executor's block masks).
     pub covered_by: Option<&'a str>,
+    /// True when this row is a served `<context-fold bN …>` line: its `id` is
+    /// then a BLOCK id (`b3`), not a ref — a fold target (§2.4 D2a).
+    pub fold_line: bool,
     /// True only for a turn the USER typed ([`AgentMessage::User`]).
     ///
     /// [`Role::User`] is wider on purpose — bash, custom and compaction rows
@@ -242,6 +256,8 @@ pub struct OwnedEntry {
     pub media: Option<Media>,
     /// The active block whose coverage already contains this row, if any.
     pub covered_by: Option<String>,
+    /// True when this row is a served fold line (its `id` is then a block id).
+    pub fold_line: bool,
     /// True only for a turn the USER typed ([`AgentMessage::User`]); see
     /// [`ServedEntry::user_authored`].
     pub user_authored: bool,
@@ -272,6 +288,10 @@ impl OwnedEntry {
             tool_failed: acp_exchange_failed(message),
             media: media_of(message),
             covered_by: covered_by.map(str::to_string),
+            // Read from the row itself: a fold line is the only rendering whose
+            // identity is a block, and every caller that builds a branch gets
+            // that identity without having to remember to pass it in.
+            fold_line: crate::context::fold_line_block_id(message).is_some(),
             user_authored: matches!(message, AgentMessage::User(_)),
         }
     }
@@ -288,6 +308,7 @@ impl OwnedEntry {
             tool_failed: self.tool_failed,
             media: self.media.clone(),
             covered_by: self.covered_by.as_deref(),
+            fold_line: self.fold_line,
             user_authored: self.user_authored,
         }
     }
@@ -679,6 +700,16 @@ pub enum Adjustment {
         /// The earlier range that keeps the shared entries.
         earlier: String,
     },
+    /// The batch stops before the newest foldable row, so the call right after
+    /// the fold re-writes what it left behind (decision `cache-suffixe`).
+    LeavesFoldableAfter {
+        /// The last range as it folds.
+        range: String,
+        /// Foldable tokens the fold leaves behind it.
+        tokens: u64,
+        /// The newest foldable row: what a fold has to reach.
+        newest: String,
+    },
 }
 
 impl Adjustment {
@@ -758,6 +789,16 @@ impl Adjustment {
                 "Skipped range ({range}) — widening it overlapped an earlier range in the batch \
                  ({earlier}); the earlier range takes precedence. Keep ranges disjoint."
             ),
+            Self::LeavesFoldableAfter {
+                range,
+                tokens,
+                newest,
+            } => format!(
+                "Range {range} stops short: {tokens} foldable tokens stay after it, up to {newest}. \
+                 The call right after a fold re-writes everything past the folded range at the \
+                 full input price, so a fold that leaves foldable content behind pays that price \
+                 for nothing. Next call, fold up to {newest} — one call, every range you keep."
+            ),
         }
     }
 }
@@ -811,6 +852,19 @@ pub enum Refusal {
         /// The first entry inside an active block.
         reference: String,
         /// The block covering it.
+        block: String,
+    },
+    /// A range would fold a fold line it never named, because completing a tool
+    /// exchange widened it.
+    #[error(
+        "Range {range} would fold the fold line {block}, which it never named — the range only \
+         reaches it because it was widened to complete a tool exchange. Folding it would hide a \
+         whole subtree behind a summary nobody asked for. Nothing was folded. Name it          (\"compress bN–bN\" for that subtree alone) or split the range around it"
+    )]
+    StraddlesFoldLine {
+        /// The requested range.
+        range: String,
+        /// The fold line's block id.
         block: String,
     },
     /// Protection left nothing to fold.
@@ -945,6 +999,21 @@ pub fn plan(branch: &[ServedEntry<'_>], request: Decision) -> Result<Outcome, Re
         let start = index[range.start_ref.as_str()];
         let end = index[range.end_ref.as_str()];
         let widened = widen(branch, start, end);
+
+        // §2.4 D2b/D2c: the model's own bounds may span a fold line — a range
+        // takes everything between them — but a fold line reached only by the
+        // tool-pair WIDENING was never named. Folding it would swallow a whole
+        // subtree the model did not ask for, and its summary would silently
+        // replace rows the call never mentioned.
+        if let Some(at) = (widened.start..=widened.end)
+            .filter(|at| *at < start || *at > end)
+            .find(|at| branch[*at].fold_line)
+        {
+            return Err(Refusal::StraddlesFoldLine {
+                range: requested,
+                block: branch[at].id.to_string(),
+            });
+        }
 
         // Protection: trim the tail, then the live ACP exchanges. A trim can
         // only remove entries, so one pass per zone is enough.
@@ -1093,6 +1162,16 @@ pub fn plan(branch: &[ServedEntry<'_>], request: Decision) -> Result<Outcome, Re
         });
     }
 
+    if let Some((tokens, newest)) = leaves_foldable_after(branch, &index, &claimed) {
+        adjustments.push(Adjustment::LeavesFoldableAfter {
+            range: coverage.last().map_or_else(String::new, |kept| {
+                span(kept.start_ref.as_str(), kept.end_ref.as_str())
+            }),
+            tokens,
+            newest,
+        });
+    }
+
     let mut seen_handles: HashSet<(String, String)> = HashSet::new();
     media_handles
         .retain(|handle| seen_handles.insert((handle.reference.clone(), handle.handle.clone())));
@@ -1105,6 +1184,55 @@ pub fn plan(branch: &[ServedEntry<'_>], request: Decision) -> Result<Outcome, Re
         adjustments,
         media_handles,
     }))
+}
+
+/// The foldable tokens a plan leaves AFTER its last covered row, with the ref of
+/// the newest foldable row.
+///
+/// A fold is paid by what it leaves behind it (decision `cache-suffixe`): the
+/// call right after the fold re-writes everything past the folded range at the
+/// full input price, while those tokens were nearly free as cache reads. The
+/// cost variable is therefore `U` (the tokens after the fold), not where the
+/// fold starts: the only shape that pays for itself is a fold that is a suffix
+/// of the unfoldable region, i.e. one that reaches the newest foldable row.
+///
+/// The runs are the SAME ones the readout advertises to the model
+/// ([`foldable_runs_of`], one truth — rule C5), so `newest` is exactly the row
+/// the prompt asks a fold to reach. A run trimmed at an edge by the pair rule
+/// reports its trimmed end, never the untrimmed one.
+///
+/// `None` when the batch already reaches that row, when no run is advertised
+/// (nothing clears the batch floor), and when `covered` is empty.
+fn leaves_foldable_after(
+    branch: &[ServedEntry<'_>],
+    index: &HashMap<&str, usize>,
+    covered: &HashSet<usize>,
+) -> Option<(u64, String)> {
+    let runs = foldable_runs_of(branch);
+    // The defensive case: a branch with nothing foldable has nothing to leave
+    // behind. `plan` cannot reach it with a non-empty coverage (the coverage
+    // floor would have refused first), so this is a contract, not a path.
+    let newest = runs.last()?.end_ref.clone();
+    let last = covered.iter().copied().max()?;
+    let mut tokens = 0u64;
+    for run in &runs {
+        let (Some(&start), Some(&end)) = (
+            index.get(run.start_ref.as_str()),
+            index.get(run.end_ref.as_str()),
+        ) else {
+            continue;
+        };
+        // Only the rows the fold does NOT cover are left behind: a run the
+        // fold stops in the middle of counts its tail, never its whole size.
+        let from = if start > last { start } else { last + 1 };
+        if from > end {
+            continue;
+        }
+        for entry in &branch[from..=end] {
+            tokens = tokens.saturating_add(u64::from(entry.tokens));
+        }
+    }
+    (tokens > 0).then_some((tokens, newest))
 }
 
 /// The batch-wide summary pre-control, restated here so a plan trimmed below
@@ -1488,6 +1616,7 @@ mod tests {
         failed: bool,
         media: Option<Media>,
         covered: Option<String>,
+        fold_line: bool,
         user_authored: bool,
     }
 
@@ -1502,6 +1631,7 @@ mod tests {
                 failed: false,
                 media: None,
                 covered: None,
+                fold_line: false,
                 user_authored: false,
             }
         }
@@ -1537,6 +1667,12 @@ mod tests {
 
         fn covered(mut self, block: &str) -> Self {
             self.covered = Some(block.to_string());
+            self
+        }
+
+        /// A served fold line: its `id` is a block id, not a ref.
+        fn fold_line(mut self) -> Self {
+            self.fold_line = true;
             self
         }
     }
@@ -1582,6 +1718,7 @@ mod tests {
                 tool_failed: spec.failed,
                 media: spec.media.clone(),
                 covered_by: spec.covered.as_deref(),
+                fold_line: spec.fold_line,
                 user_authored: spec.user_authored,
             })
             .collect()
@@ -1606,6 +1743,47 @@ mod tests {
             .collect();
         let branch = range::Branch::new(entries, masked);
         range::plan(&branch, request, summary).ok()
+    }
+
+    /// §2.4 D2c — a fold line the call never named, reached only by completing a
+    /// tool exchange.
+    ///
+    /// Failure list (written before the code):
+    ///  - widening pulls the fold line at position 2 into a range whose bounds
+    ///    stop before it, so `compress` folds a whole subtree the model never
+    ///    named and its summary silently replaces rows the call never mentioned;
+    ///  - the refusal is not atomic, so the rest of the batch is applied;
+    ///  - a range whose OWN bounds span a fold line is refused too — D2b says a
+    ///    range takes everything between its bounds, and over-refusing makes a
+    ///    fold line an impassable wall.
+    #[test]
+    fn w31_widening_onto_a_fold_line_is_refused() {
+        let mut specs = plain(10, 2_000);
+        // A tool exchange whose halves sit around a fold line: the call at 1
+        // and the result at 4, the fold line at 2.
+        specs[1] = Spec::new(specs[1].id.clone(), 2_000).call("c1", "bash");
+        specs[2] = Spec::new("b1", 900).fold_line();
+        specs[4] = Spec::new(specs[4].id.clone(), 2_000).result("c1");
+        // The range names the call half only: widening pulls the result, and
+        // the fold line comes with it.
+        let error = decide(&specs, "m00002", 100).expect_err("the fold line is in the way");
+        match error {
+            Refusal::StraddlesFoldLine { range, block } => {
+                assert_eq!(block, "b1", "the fold line is named");
+                assert!(range.contains("m00002"), "{range}");
+            }
+            other => panic!("expected a fold-line straddle, got {other:?}"),
+        }
+        // A range whose own bounds span the fold line is NOT refused (D2b).
+        let decision = decide(&specs, "m00002–m00005", 100).expect("named bounds take the line");
+        let Outcome::Fold(plan) = decision else {
+            panic!("expected a fold");
+        };
+        assert!(
+            plan.covered_ids.iter().any(|id| id == "b1"),
+            "{:?}",
+            plan.covered_ids
+        );
     }
 
     fn decide(specs: &[Spec], request: &str, summary: u32) -> Result<Outcome, Refusal> {
@@ -1830,7 +2008,10 @@ mod tests {
     // 12: an entry older than both windows folds normally, with no note.
     #[test]
     fn f12_old_entry_folds_without_note() {
-        let specs = plain(40, 300);
+        // `plain(23, 300)`: the protected tail starts at m00007, so m00006 is
+        // the newest foldable row and the batch below is complete (cache-suffixe:
+        // a batch that stops short is noted, and this test asserts no note).
+        let specs = plain(23, 300);
         let plan = fold(&specs, "m00002–m00006", 20);
         assert_eq!(
             ids(&plan),
@@ -1889,7 +2070,9 @@ mod tests {
     // 16: a failed compress exchange is refuse, not metadata: it folds.
     #[test]
     fn f16_failed_exchange_is_not_protected() {
-        let mut specs = plain(60, 300);
+        // `plain(27, 300)`: the protected tail starts at m00011, so m00010 is
+        // the newest foldable row and the batch below is complete.
+        let mut specs = plain(27, 300);
         specs[4] = Spec::new("m00005", 300).call("cX", "compress");
         specs[9] = Spec::new("m00010", 300).result("cX").failed();
         let plan = fold(&specs, "m00003–m00010", 20);
@@ -2339,6 +2522,188 @@ mod tests {
                     _ => None,
                 }),
             Some(vec!["m00003".to_string()])
+        );
+    }
+
+    // 36-41 (cache-suffixe): a fold is paid by what it LEAVES behind it. The
+    // call right after a fold re-writes everything past the folded range at the
+    // full input price, while those tokens were nearly free as cache reads, so
+    // stopping short of the newest foldable row pays that price for nothing.
+    // Failure list (written before the code):
+    //  a. an old batch that leaves foldable rows after it gets no note — the
+    //     expensive shape is silent (it is `f04`'s shape);
+    //  b. a batch that reaches the newest foldable row gets a note anyway;
+    //  c. a branch with nothing foldable has nothing to note, and the empty run
+    //     list does not panic;
+    //  d. the note judges the REQUESTED span instead of the coverage, so a
+    //     range trimmed by the protected tail reports pre-trim numbers, or
+    //     fires when the trim already reaches the end;
+    //  e. a pure resubmission (`NothingToDo`) grows a note nobody asked for;
+    //  f. a batch of several runs ending on the newest foldable row is noted
+    //     (off-by-one on the last run);
+    //  g. the note counts the whole run it stops in instead of the rows that
+    //     stay after the fold.
+    #[test]
+    fn f36_a_fold_that_stops_short_is_noted() {
+        let specs = plain(60, 300);
+        // (a) + (g): `m00003–m00007` folds 5 rows and leaves 36 foldable rows
+        // (10 800 tokens) behind it — the shape the old "oldest ranges" invited.
+        let plan = fold(&specs, "m00003–m00007", 20);
+        assert_eq!(
+            ids(&plan),
+            vec!["m00003", "m00004", "m00005", "m00006", "m00007"],
+            "the fold still lands: the note is a signal, not a gate"
+        );
+        let note = plan
+            .adjustments
+            .iter()
+            .find(|adjustment| matches!(adjustment, Adjustment::LeavesFoldableAfter { .. }));
+        assert_eq!(
+            note,
+            Some(&Adjustment::LeavesFoldableAfter {
+                range: "m00003–m00007".to_string(),
+                tokens: 36 * 300,
+                newest: "m00043".to_string(),
+            }),
+            "the note names the last covered range, the tokens left and the ref to reach: {:?}",
+            plan.adjustments
+        );
+        let message = note.expect("the note").message();
+        assert!(
+            message.contains("10800 foldable tokens") && message.contains("m00043"),
+            "(g) the tokens are the rows AFTER the fold, never the whole run: {message}"
+        );
+    }
+
+    // (b): the batch that reaches the newest foldable row has nothing to leave
+    // behind, so the receipt stays silent.
+    #[test]
+    fn f37_a_fold_that_reaches_the_newest_foldable_gets_no_note() {
+        let specs = plain(60, 300);
+        let plan = fold(&specs, "m00003–m00043", 20);
+        assert_eq!(plan.coverage[0].end_ref, "m00043");
+        assert!(
+            !plan
+                .adjustments
+                .iter()
+                .any(|adjustment| matches!(adjustment, Adjustment::LeavesFoldableAfter { .. })),
+            "{:?}",
+            plan.adjustments
+        );
+    }
+
+    // (c): a branch whose foldable runs do not clear the batch floor advertises
+    // nothing, so there is no "newest" to reach and nothing to leave behind —
+    // and the empty run list is not a panic.
+    #[test]
+    fn f38_nothing_foldable_has_nothing_to_leave_behind() {
+        let lone = vec![
+            Spec::new("m00001", 350),
+            Spec::new("m00002", 350),
+            Spec::new("m00003", 100).media(Media::Unrecoverable),
+            Spec::new("m00004", 2_000),
+            Spec::new("m00005", 2_000),
+            Spec::new("m00006", 2_000),
+        ];
+        let views = view(&lone);
+        assert!(super::foldable_runs_of(&views).is_empty());
+        let index = super::index_branch(&views).expect("index");
+        assert_eq!(
+            super::leaves_foldable_after(&views, &index, &std::collections::HashSet::from([0])),
+            None
+        );
+    }
+
+    // (d): the note measures the COVERAGE, after the tail trim — never the
+    // span the call asked for.
+    #[test]
+    fn f39_the_note_judges_the_coverage_not_the_request() {
+        // plain(30, 300): the protected tail starts at m00014, so m00013 is the
+        // newest foldable row.
+        let specs = plain(30, 300);
+        // The request reaches into the tail and is trimmed onto that row: there
+        // is nothing left to note.
+        let plan = fold(&specs, "m00008–m00020", 20);
+        assert_eq!(ids(&plan).last().copied(), Some("m00013"));
+        assert!(
+            !plan
+                .adjustments
+                .iter()
+                .any(|adjustment| matches!(adjustment, Adjustment::LeavesFoldableAfter { .. })),
+            "the trim already reaches the end: {:?}",
+            plan.adjustments
+        );
+        // The same shape stopping in the middle: the numbers are the rows left
+        // AFTER the coverage (m00009–m00013, 5 x 300), never the requested
+        // span's.
+        let plan = fold(&specs, "m00005–m00009", 20);
+        assert_eq!(
+            plan.adjustments
+                .iter()
+                .find_map(|adjustment| match adjustment {
+                    Adjustment::LeavesFoldableAfter { tokens, newest, .. } =>
+                        Some((*tokens, newest.clone())),
+                    _ => None,
+                }),
+            Some((4 * 300, "m00013".to_string()))
+        );
+    }
+
+    // (e): a pure resubmission is `range.rs`'s success no-op — it decided
+    // nothing, so it leaves nothing to note.
+    #[test]
+    fn f40_a_resubmission_never_gets_the_note() {
+        let mut specs = plain(40, 300);
+        for (offset, spec) in specs[2..=4].iter_mut().enumerate() {
+            *spec = Spec::new(format!("m{:05}", offset + 3), 300).covered("b1");
+        }
+        match decide(&specs, "m00003–m00005", 20) {
+            Ok(Outcome::NothingToDo { notes }) => assert!(!notes.is_empty()),
+            other => panic!("expected the no-op pass-through, got {other:?}"),
+        }
+    }
+
+    // (f): several runs in one batch, ending on the newest foldable row: no
+    // note. The batch that stops at the first run leaves the second one behind
+    // and says so.
+    #[test]
+    fn f41_a_batch_of_runs_ending_on_the_last_one_is_not_noted() {
+        let specs = two_small_runs();
+        assert_eq!(
+            runs_of(&specs).last().map(|run| run.1.as_str()),
+            Some("m00005")
+        );
+        let plan = fold(&specs, "m00001–m00002, m00004–m00005", 20);
+        assert!(
+            !plan
+                .adjustments
+                .iter()
+                .any(|adjustment| matches!(adjustment, Adjustment::LeavesFoldableAfter { .. })),
+            "{:?}",
+            plan.adjustments
+        );
+        // Two runs split by an UNFOLDABLE row (media with no handle): the batch
+        // cannot reach across it, so stopping at the first run is the only
+        // shape, and the note names the second run it leaves behind.
+        let mut split = plain(30, 300);
+        split[10] = Spec::new("m00011", 100).media(Media::Unrecoverable);
+        assert_eq!(
+            runs_of(&split)
+                .iter()
+                .map(|run| (run.0.as_str(), run.1.as_str()))
+                .collect::<Vec<_>>(),
+            vec![("m00001", "m00010"), ("m00012", "m00013")]
+        );
+        let plan = fold(&split, "m00001–m00010", 20);
+        assert_eq!(
+            plan.adjustments
+                .iter()
+                .find_map(|adjustment| match adjustment {
+                    Adjustment::LeavesFoldableAfter { tokens, newest, .. } =>
+                        Some((*tokens, newest.clone())),
+                    _ => None,
+                }),
+            Some((2 * 300, "m00013".to_string()))
         );
     }
 

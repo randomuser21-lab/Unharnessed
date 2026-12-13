@@ -34,8 +34,8 @@ use uh_core::prompts::system_prompt::{
     system_prompt_breakdown, BuildSystemPromptOptions, SegmentKind,
 };
 use uh_core::session_engine::compact_session::nudge::{
-    render_fold_request, render_nudge, FOLD_REQUEST, GENTLE_HEADER, NUDGE_HOW_TO_COMPRESS,
-    REFUSAL_RIGHT,
+    render_fold_request, render_nudge, FOLD_REQUEST, FORCED_TURN_REQUEST, GENTLE_HEADER,
+    NUDGE_HOW_TO_COMPRESS, REFUSAL_RIGHT,
 };
 use uh_core::session_engine::messages::{
     create_context_compaction_request_message, create_context_compaction_request_message_with,
@@ -522,7 +522,7 @@ fn bundled_skills_match_the_ts_packaged_set() {
     );
     assert_eq!(
         mcp_skill.description,
-        "Use this to call tools on the user's MCP services."
+        "Use this to call tools on the user's MCP servers."
     );
 }
 
@@ -1416,8 +1416,12 @@ const ACP_FOLD_CLAUSES: &[(&str, &str)] = &[
         "Format: dense scannable bullets under short thematic headers, not narrative prose; every line earns its place.",
     ),
     (
-        "the fold request itself: one call, whole consumed ranges",
-        "call `compress` on the oldest consumed ranges you are done with — ONE call, one self-contained summary per range, with the refs it covers from the Compressible ranges below. Fold a whole consumed range, never a sliver"
+        "the fold request itself: one call, whole consumed ranges, up to the newest foldable",
+        "call `compress` on the consumed ranges you are done with, ending at the newest foldable one — ONE call, one self-contained summary per range, with the refs it covers from the Compressible ranges below"
+    ),
+    (
+        "the fold request prices a fold by what it LEAVES behind it",
+        "The call right after a fold re-writes everything past it at the full input price, so a fold that stops short pays that price for nothing: reach the newest foldable range."
     ),
     (
         "the ban on a hand-written <context-fold> line",
@@ -1646,6 +1650,53 @@ fn the_fold_prose_names_no_tier_and_no_percentage() {
             "{where_} promises tiers this fork has not got"
         );
     }
+}
+
+/// Decision `cache-suffixe`: a fold is paid by what it LEAVES behind it, not by
+/// where it starts, so the prose sells `one call` up to the newest foldable
+/// range — and it never bills a fold on every later turn (FALSE: only the call
+/// right after the fold re-writes, then the new prefix is hot).
+///
+/// Failure list (written before the code):
+///  a. the cost bullet keeps the reference's claim that every later turn re-pays
+///     what follows the fold, which bills a fold at ~10x its cost;
+///  b. the cost bullet stops naming what a fold is actually paid on (the tokens
+///     it leaves behind), so a model reads "compression saves tokens" again;
+///  c. the cost bullet loses the planner's floor (1 250), the number
+///     `the_prose_floor_is_the_planners_constant` pins;
+///  d. the fold request keeps ordering the OLDEST ranges, the one instruction
+///     that pushes the expensive shape;
+///  e. one voice stops saying `one call` while the other still does.
+#[test]
+fn the_fold_prose_prices_a_fold_by_what_it_leaves_behind() {
+    let prose = compress_tools::WHEN_NOT_TO_COMPRESS;
+    assert!(
+        !prose.contains("every later turn re-pays"),
+        "a: the prose still bills the fold on every later turn: {prose}"
+    );
+    assert!(
+        prose.contains("fold up to the newest foldable range, in ONE call"),
+        "b: the prose must say what a fold is paid on: {prose}"
+    );
+    assert!(
+        prose.contains("under 1 250 tokens"),
+        "c: the fold floor left the cost bullet: {prose}"
+    );
+    for (where_, text) in [
+        ("the section", prose),
+        ("the fold request", FOLD_REQUEST),
+        ("the forced turn", FORCED_TURN_REQUEST),
+    ] {
+        assert!(
+            !text.contains("oldest consumed"),
+            "d: {where_} still orders the OLDEST ranges, which is the shape that pays twice: {text}"
+        );
+    }
+    assert!(
+        FOLD_REQUEST.contains("ending at the newest foldable one")
+            && FORCED_TURN_REQUEST.contains("ending at the newest foldable one"),
+        "e: neither fold voice may stop asking for the newest foldable range"
+    );
 }
 
 /// The prose states the floor the planner enforces: the "1 250" in

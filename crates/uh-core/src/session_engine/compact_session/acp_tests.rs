@@ -340,6 +340,95 @@ mod tests {
         assert_eq!(state_rows(&session), 0, "a ref never unmasks a block");
     }
 
+    /// An assistant row that CALLS a tool.
+    fn tool_call_message(
+        call_id: &str,
+        name: &str,
+        arguments: serde_json::Value,
+    ) -> AgentMessage {
+        AgentMessage::Assistant(uh_types::ai::AssistantMessage {
+            content: vec![uh_types::ai::AssistantContentBlock::ToolCall(
+                uh_types::ai::ToolCall {
+                    id: call_id.to_string(),
+                    name: name.to_string(),
+                    arguments: arguments.as_object().cloned().unwrap_or_default(),
+                    thought_signature: None,
+                    rest: serde_json::Map::default(),
+                },
+            )],
+            api: "openai-completions".to_string(),
+            provider: "test".to_string(),
+            model: "m".to_string(),
+            response_model: None,
+            response_id: None,
+            diagnostics: None,
+            usage: uh_types::ai::Usage::default(),
+            stop_reason: uh_types::ai::StopReason::Stop,
+            stop_reason_raw: None,
+            error_message: None,
+            timestamp: 0,
+            rest: serde_json::Map::default(),
+        })
+    }
+
+    // 6b: a CALL renders its arguments. The failure list, written before the
+    // fix: (a) `[tool call: bash toolu_x]` carried the name and id only, so the
+    // command that produced a result was gone from every read surface while
+    // `DECOMPRESS_DESCRIPTION` promised "the exact bytes of entries"; (b) the
+    // arguments lost their escaping (quotes, newlines, NUL, CJK) on the way
+    // out; (c) the identity (name + id) disappeared, so a search by tool name
+    // stopped matching; (d) a row with empty arguments rendered nothing at all.
+    #[tokio::test]
+    async fn t06b_a_tool_call_ref_renders_its_arguments_verbatim() {
+        let mut session = session();
+        session
+            .append_message(row("the task statement"))
+            .expect("append");
+        let arguments = serde_json::json!({
+            "command": "git rebase -i HEAD~3",
+            "note": "a \"quoted\" line\nsecond line\ttab \u{0} 漢字 \\ backslash",
+        });
+        session
+            .append_message(tool_call_message("toolu_01ABC", "bash", arguments.clone()))
+            .expect("append");
+        session
+            .append_message(tool_call_message(
+                "toolu_empty",
+                "noop",
+                serde_json::json!({}),
+            ))
+            .expect("append");
+        let refs = refs(&session);
+        let rt = test_runtime(session);
+
+        let out = acp_decompress(&rt, &[], &[refs[1].clone()], None)
+            .await
+            .unwrap();
+        assert!(
+            out.contains("[tool call: bash toolu_01ABC]"),
+            "the identity still names the call, for a search by tool: {out}"
+        );
+        assert!(
+            out.contains("git rebase -i HEAD~3"),
+            "the command a fold hid comes back: {out}"
+        );
+        // Verbatim: the arguments render as the JSON the row stores, so every
+        // escape survives unchanged.
+        let stored = serde_json::to_string(&arguments).expect("arguments serialize");
+        assert!(
+            out.contains(&stored),
+            "the arguments are rendered verbatim ({stored}): {out}"
+        );
+
+        let empty = acp_decompress(&rt, &[], &[refs[2].clone()], None)
+            .await
+            .unwrap();
+        assert!(
+            empty.contains("[tool call: noop toolu_empty] {}"),
+            "empty arguments render as {{}}, never as an empty body: {empty}"
+        );
+    }
+
     // 7: an unknown ref is a named error, not an empty body.
     #[tokio::test]
     async fn t07_an_unknown_ref_is_a_named_error() {
@@ -431,16 +520,15 @@ mod tests {
 
         // The summary is searched too, and the hit names the block.
         session
-            .append_compression_block(&crate::context::CompressionBlock {
-                block_id: "b2".to_string(),
-                run_id: "call-2".to_string(),
-                tier: 0,
-                topic: "second".to_string(),
-                summary: "a summary mentioning xylophone-unique".to_string(),
-                coverage: Vec::new(),
-                compressed_tokens: 0,
-                created_at: "2026-01-01T00:00:00.000Z".to_string(),
-            })
+            .append_compression_block(&crate::context::CompressionBlock::new(
+                "b2",
+                "call-2",
+                0,
+                "second",
+                "a summary mentioning xylophone-unique",
+                Vec::new(),
+                0,
+            ))
             .unwrap();
         let out = acp_search(&session, "xylophone-unique", None);
         assert!(out.contains("block b2"), "{out}");
@@ -800,42 +888,44 @@ mod tests {
 
     // 24 (arch C2): the "on the branch" domain is what the branch RETAINS.
     //
-    // The report's damage sequence (a block whose own row another block covers
-    // is declared off-branch) does NOT reproduce: `BlockMasks` serves a block's
-    // fold line when the block is served, and that lookup runs BEFORE the
-    // covered lookup, so a covered block row still renders. What the report is
-    // right about is the domain itself: a block row and a transition row are
-    // `FileEntry::Custom`, which renders NO message, so they are in neither
-    // `rows` nor `folded` — and once the journal is read per branch, dropping
-    // them would ignore every transition the branch itself wrote.
+    // The report's damage sequence did reproduce until the pagoda's first step:
+    // `BlockMasks` tested the fold map BEFORE the covered map, so a block whose
+    // own row another block covered served a fold line anyway — two summaries
+    // for one rank set, the inner one at a position the branch no longer
+    // renders. That precedence is gone; what the report is right about is the
+    // domain itself: a block row and a transition row are `FileEntry::Custom`,
+    // which renders NO message, so they are in neither `rows` nor `folded` —
+    // and once the journal is read per branch, dropping them would ignore every
+    // transition the branch itself wrote.
     #[tokio::test]
     async fn t24_the_branch_domain_is_what_it_retains_not_what_it_renders() {
         let (mut session, refs) = foldable_big();
         fold(&mut session, &format!("{}–{}", refs[1], refs[2]), SUMMARY);
         let b1_row = block_row_id(&session, "b1");
-        let outer = crate::context::CompressionBlock {
-            block_id: "b2".to_string(),
-            run_id: "call-2".to_string(),
-            tier: 0,
-            topic: "the block".to_string(),
-            summary: "The opening rows were folded into a block of their own, and this says so."
-                .to_string(),
-            coverage: vec![b1_row.clone()],
-            compressed_tokens: 4_001,
-            created_at: "2024-01-01T00:00:00.000Z".to_string(),
-        };
-        session.append_compression_block(&outer).expect("append b2");
-        let context = session.active_context();
-        // Refutation, recorded: the nested block does not hide the inner block's
-        // row — b1 still serves its own fold line, and the branch holds it.
-        assert!(
-            context.rows.iter().any(|row| row.entry_id == b1_row),
-            "the served block keeps its fold line even under another coverage"
+        let outer = crate::context::CompressionBlock::new(
+            "b2",
+            "call-2",
+            0,
+            "the block",
+            "The opening rows were folded into a block of their own, and this says so.",
+            vec![b1_row.clone()],
+            4_001,
         );
+        session.append_compression_block(&outer).expect("append b2");
+        let b2_row = block_row_id(&session, "b2");
+        let context = session.active_context();
+        // The nested block's own row is a covered rank like any other: it
+        // serves NO fold line (its summary has no position left), the outer
+        // block's line stands in its place, and the branch still RETAINS the
+        // row — that is the domain this case is about.
+        assert!(
+            context.rows.iter().all(|row| row.entry_id != b1_row),
+            "a block whose own line is covered serves no fold line"
+        );
+        assert!(context.rows.iter().any(|row| row.entry_id == b2_row));
         assert!(context.folded.iter().all(|row| row.entry_id != b1_row));
         let ids = context.branch_entry_ids();
         assert!(ids.contains(b1_row.as_str()), "the block row is retained");
-        let b2_row = block_row_id(&session, "b2");
         assert!(
             ids.contains(b2_row.as_str()),
             "a block row renders nothing and is still on the branch"
@@ -854,13 +944,38 @@ mod tests {
         );
         drop(context);
         let rt = test_runtime(session);
-        let out = acp_decompress(&rt, &["b1".to_string()], &[], None)
+        let rows_before_refusal = {
+            let session = rt.session.lock().await;
+            session.retained_entries().len()
+        };
+        // §2.4 D1a: the child alone is NOT addressable — b2's line is the one
+        // the branch serves, so unfolding b1 by itself would journal a
+        // transition whose effect cannot happen. The refusal names the root and
+        // the batch that does work.
+        let error = acp_decompress(&rt, &["b1".to_string()], &[], None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("b1 is a source of b2"), "{error}");
+        assert!(error.contains("\"b2\",\"b1\""), "{error}");
+        {
+            let session = rt.session.lock().await;
+            assert_eq!(
+                session.retained_entries().len(),
+                rows_before_refusal,
+                "the refusal wrote nothing"
+            );
+            assert_eq!(state_rows(&session), 0, "no transition was journaled");
+        }
+        // The chain, in one call: both lines go, one rebuild.
+        let out = acp_decompress(&rt, &["b1".to_string(), "b2".to_string()], &[], None)
             .await
             .unwrap();
         assert!(!out.contains("no longer holds"), "{out}");
         assert!(out.contains("b1 expanded"), "{out}");
-        // The transition the call just wrote renders nothing either, and the
-        // NEXT call must still read it as this branch's.
+        assert!(out.contains("b2 expanded"), "{out}");
+        // ... and the transitions are read back from the branch, and a second
+        // call lands on "already expanded" for BOTH.
         let again = acp_decompress(&rt, &["b1".to_string()], &[], None)
             .await
             .unwrap();
@@ -868,8 +983,377 @@ mod tests {
         let session = rt.session.lock().await;
         assert_eq!(
             state_rows(&session),
-            1,
-            "one transition, read back from the branch"
+            2,
+            "one transition per block, read back from the branch"
+        );
+    }
+
+    /// A session with `b1` covering two rows and `b2` covering b1's ROW (plus
+    /// one row of its own): the pagoda, one level deep.
+    fn nested() -> (SessionManager, Vec<String>, String) {
+        let (mut session, refs) = foldable_big();
+        fold(&mut session, &format!("{}–{}", refs[1], refs[2]), SUMMARY);
+        let b1_row = block_row_id(&session, "b1");
+        session
+            .append_compression_block(&crate::context::CompressionBlock::new(
+                "b2",
+                "call-2",
+                0,
+                "the parent",
+                "The opening rows were folded into a block of their own, and this says so.",
+                vec![b1_row.clone(), refs[3].clone()],
+                4_001,
+            ))
+            .expect("append b2");
+        let b2_row = block_row_id(&session, "b2");
+        let _ = b2_row;
+        (session, refs, b1_row)
+    }
+
+    /// D1 — `decompress` on a hierarchy. Failure list, written before the code:
+    /// 1. `decompress b1` (covered) journals a transition and the context does
+    ///    not change (a lying receipt) — refused atomically instead;
+    /// 2. the refusal names b1 itself, or a block whose line is covered too, so
+    ///    the address it gives the model is unusable (D1a: the ROOT);
+    /// 3. `decompress b2` folds b1 away as well (an implicit cascade: the
+    ///    model loses a summary it never asked to lose) — one level only, and
+    ///    the receipt says what stays folded;
+    /// 4. `["b2","b1"]` applies one and loses the other, or the order changes
+    ///    the answer;
+    /// 5. `refs` on a row of a covered block returns nothing, leaving the
+    ///    refusal with no exit.
+    #[tokio::test]
+    async fn t36_decompress_addresses_only_the_lines_the_branch_serves() {
+        // (1) + (2): the child alone is refused, and the address is the root.
+        let (session, _refs, b1_row) = nested();
+        let rt = test_runtime(session);
+        let error = acp_decompress(&rt, &["b1".to_string()], &[], None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("b1 is a source of b2"), "{error}");
+        assert!(
+            !error.contains("decompress(\"b1\")") && error.contains("[\"b2\",\"b1\"]"),
+            "the usable batch is named, root first: {error}"
+        );
+        {
+            let session = rt.session.lock().await;
+            assert_eq!(state_rows(&session), 0, "(1) nothing was written");
+        }
+
+        // (3) + (5): the parent unfolds ONE level; b1 stays folded and the
+        // receipt says so; its rows are still readable by `refs`.
+        let out = acp_decompress(&rt, &["b2".to_string()], &[], None)
+            .await
+            .unwrap();
+        assert!(out.contains("b2 expanded"), "{out}");
+        assert!(
+            out.contains("b1 stays folded (it is a source of b2)"),
+            "(3) the receipt names what stayed folded: {out}"
+        );
+        {
+            let session = rt.session.lock().await;
+            let context = session.active_context();
+            let served: Vec<&str> = context
+                .rows
+                .iter()
+                .filter_map(|row| row.reference.as_deref())
+                .collect();
+            assert!(
+                !served.contains(&"m00003"),
+                "b1's rows are still folded: {served:?}"
+            );
+            assert!(
+                context.folded.iter().any(|row| row.entry_id == b1_row || row.block_id == "b1"),
+                "b1 masks its ranks again, at its own row"
+            );
+        }
+        let restored = acp_decompress(&rt, &[], &["m00003".to_string()], None)
+            .await
+            .unwrap();
+        assert!(
+            restored.contains("marker-1"),
+            "(5) the `refs` escape still reads a covered row"
+        );
+
+        // (4) the chain in one call, both orders, one transition each.
+        for order in [["b2", "b1"], ["b1", "b2"]] {
+            let (session, _refs, _row) = nested();
+            let rt = test_runtime(session);
+            let ids: Vec<String> = order.iter().map(|id| (*id).to_string()).collect();
+            let out = acp_decompress(&rt, &ids, &[], None).await.unwrap();
+            assert!(out.contains("b1 expanded"), "{order:?}: {out}");
+            assert!(out.contains("b2 expanded"), "{order:?}: {out}");
+            let session = rt.session.lock().await;
+            assert_eq!(state_rows(&session), 2, "{order:?}: one transition each");
+            assert!(
+                session.active_context().folded.is_empty(),
+                "{order:?}: the whole subtree is served"
+            );
+        }
+    }
+
+    /// D1.10 / §4: a `toFile` naming a covered block is refused ATOMICALLY —
+    /// no file is created, not an empty one.
+    #[tokio::test]
+    async fn t37_to_file_of_a_covered_block_writes_nothing() {
+        let (session, _refs, _row) = nested();
+        let rt = test_runtime(session);
+        let dir = tempfile::TempDir::new().unwrap();
+        let target = dir.path().join("b1.md");
+        let error = acp_decompress(&rt, &["b1".to_string()], &[], target.to_str())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("b1 is a source of b2"), "{error}");
+        assert!(
+            !target.exists(),
+            "an archive that cannot hold the subtree is not created at all"
+        );
+    }
+
+    /// D5.1 — the three surfaces name ONE block. Failure list (before the
+    /// code): `search_context` says "active" for a covered block, `decompress`
+    /// refuses it by naming the root, and `compress` refuses the same rows by
+    /// naming... whoever built the mask. Three surfaces, two answers, and the
+    /// model loops.
+    #[tokio::test]
+    async fn t38_every_surface_names_the_block_the_model_can_address() {
+        let (session, refs, _b1_row) = nested();
+        // 1. search: the covered block is reported as INSIDE its root.
+        let hits = acp_search(&session, "the opening rows were folded", None);
+        assert!(
+            hits.contains("block b2 (active,"),
+            "the root is plainly active: {hits}"
+        );
+        let rt = test_runtime(session);
+        // The child's own summary is a different needle: it must be found and
+        // labelled `inside b2`.
+        {
+            let session = rt.session.lock().await;
+            let journal = crate::context::BlockJournal::scan(session.retained_entries())
+                .expect("journal");
+            let b1_summary = journal.get("b1").expect("b1").block.summary.clone();
+            let hits = acp_search(&session, &b1_summary, None);
+            assert!(
+                hits.contains("block b1 (active, inside b2,"),
+                "the child's hit names the root it is inside: {hits}"
+            );
+        }
+        // 2. decompress: the same root, in a refusal.
+        let error = acp_decompress(&rt, &["b1".to_string()], &[], None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("b1 is a source of b2"), "{error}");
+        // 3. compress: folding a row that is already covered names the root,
+        //    never the child (the model would be sent to an unusable block).
+        let receipt = {
+            let mut session = rt.session.lock().await;
+            let window = crate::session_engine::compaction_arms::WindowCredit::default();
+            window.open();
+            crate::tools::compress::exec::execute(
+                &mut session,
+                "call-3",
+                &format!(
+                    "{}–{}\ntopic\nA summary spanning rows that are already folded and \
+                     rows that are not.",
+                    refs[1], refs[5]
+                ),
+                &window,
+            )
+            .expect("executor")
+        };
+        assert!(
+            receipt.text.contains("b2"),
+            "the stale-range refusal names the addressable block: {}",
+            receipt.text
+        );
+        assert!(
+            !receipt.text.contains("decompress b1"),
+            "and never sends the model to a block decompress refuses: {}",
+            receipt.text
+        );
+    }
+
+    // 39 (§2.4 D2a, §7): the model can BUILD the pagoda with the tools it has.
+    //
+    // Failure list, written before the code:
+    //  1. the grammar refuses `b1` ("a block id, not a message ref"), so a
+    //     two-level journal can never exist and every earlier step is dead code;
+    //  2. the fold line is missing from the planner's branch, so its cost is
+    //     invisible to the net-gain gate and its row cannot be covered;
+    //  3. the new block stores `tier: 0` while it covers a block, so the journal
+    //     contradicts itself and `tier_mismatch` refuses it on the next call;
+    //  4. `compressed_tokens` counts the raw subtree instead of the rows the
+    //     branch serves;
+    //  5. a second fold of the same line is accepted (it is not served any
+    //     more) instead of being refused by name.
+    #[tokio::test]
+    async fn t39_a_fold_line_is_a_fold_target() {
+        let (mut session, refs) = foldable_big();
+        fold(&mut session, &format!("{}–{}", refs[1], refs[2]), SUMMARY);
+        let b1_row = block_row_id(&session, "b1");
+        // The session goes on: a fold line appended at the very end of the
+        // branch sits in the protected recent tail, and nothing may fold it
+        // (that is the protection contract, not a hierarchy rule).
+        for index in 0..6 {
+            let mut text = format!("late row {index} marker-late-{index}");
+            while text.chars().count() < 8_000 {
+                text.push_str(" filler");
+            }
+            session.append_message(row(&text)).expect("append");
+        }
+        // (1)+(2): the served fold line is addressable as `b1`, and folding it
+        // with the row after it plans against its SERVED cost. Two ranges, not
+        // one `b1–m00004`: a pair that mixes the id spaces has no single
+        // reading, and the refusal says so.
+        let second = "The opening rows were themselves folded into a block of their own, and this \
+                      says so in place of both.";
+        // Two blocks in one content: one header line per range, blank-line
+        // separated — the fold line first, then the row after it.
+        let receipt = {
+            let window = crate::session_engine::compaction_arms::WindowCredit::default();
+            window.open();
+            let content = format!(
+                "b1 its own fold line\n{second}\n\n{} the row after it\n{second}",
+                refs[3]
+            );
+            let receipt = crate::tools::compress::exec::execute(
+                &mut session,
+                "call-2",
+                &content,
+                &window,
+            )
+            .expect("executor");
+            assert!(receipt.applied, "{}", receipt.text);
+            receipt.text
+        };
+        assert!(receipt.contains("Compressed"), "{receipt}");
+        assert!(
+            receipt.contains("m00002") && receipt.contains("m00004"),
+            "the receipt's header names the whole subtree the call folded (the ranks b1 \
+             stood in for too), exactly as the next rebuild will: {receipt}"
+        );
+        {
+            let journal = crate::context::BlockJournal::scan(session.retained_entries())
+                .expect("journal");
+            let b2 = journal.get("b2").expect("b2 exists");
+            // (3) the depth is derived, not written as 0.
+            assert_eq!(
+                b2.block.tier(),
+                1,
+                "b2 stands in for a block; coverage={:?} b1row={b1_row} receipt={receipt}",
+                b2.block.direct_coverage()
+            );
+            assert_eq!(journal.tier_mismatch(), None, "the journal agrees with itself");
+            // The coverage names the block's ROW: that is what makes it a parent.
+            assert!(
+                b2.block.direct_coverage().contains(&b1_row),
+                "the fold line's own row is the covered entry: {:?}",
+                b2.block.direct_coverage()
+            );
+            // (4) `compressed_tokens` is what the branch served, not the raw
+            // subtree: two rows of b1 are ~4k tokens, the fold line is ~50.
+            assert!(
+                b2.block.compressed_tokens < 5_000,
+                "the served cost, not the raw subtree: {}",
+                b2.block.compressed_tokens
+            );
+        }
+        let context = session.active_context();
+        // One line serves the whole subtree ...
+        let folds: Vec<String> = context
+            .messages
+            .iter()
+            .filter_map(|message| {
+                matches!(message, uh_types::session::AgentMessage::Custom(custom) if custom.custom_type == crate::context::CONTEXT_FOLD)
+                    .then(|| serde_json::to_string(message).expect("message"))
+            })
+            .collect();
+        assert_eq!(folds.len(), 1, "one fold line for the whole subtree");
+        // ... and none of b1's rows is served.
+        let served: Vec<&str> = context
+            .rows
+            .iter()
+            .filter_map(|row| row.reference.as_deref())
+            .collect();
+        assert!(!served.contains(&"m00002"), "{served:?}");
+        assert!(!served.contains(&"m00003"), "{served:?}");
+        // (5) b1's line is gone: folding it again is refused BY NAME, and the
+        // refusal sends the model to the line that exists.
+        let again = {
+            let mut session = session;
+            let window = crate::session_engine::compaction_arms::WindowCredit::default();
+            window.open();
+            crate::tools::compress::exec::execute(
+                &mut session,
+                "call-4",
+                &format!("b1\ntopic\n{second}"),
+                &window,
+            )
+            .expect("executor")
+        };
+        assert!(!again.applied, "a line that is gone cannot be folded again");
+        assert!(again.text.contains("b1"), "{}", again.text);
+        assert!(
+            again.text.contains("acp_status") || again.text.contains("decompress"),
+            "the refusal says what to do instead: {}",
+            again.text
+        );
+    }
+
+    // 35 (§4): the archive of a block IS its subtree, or it is not an archive.
+    //
+    // Failure list (written before the fix):
+    //  (a) `toFile b2` writes the direct rows only, so a file named "the
+    //      content of b2" is missing everything b2 stands in for through b1 —
+    //      and the model recopies that truncation into a summary;
+    //  (b) the receipt counts the direct list ("2 covered entries") for that
+    //      truncated file, so nothing in the answer says what is missing;
+    //  (c) `search_context` counts the same list, so a hit on b2 promises fewer
+    //      ranks than the block hides.
+    #[tokio::test]
+    async fn t35_to_file_of_a_parent_writes_its_subtree_and_counts_both_planes() {
+        let (mut session, refs) = foldable_big();
+        fold(&mut session, &format!("{}–{}", refs[1], refs[2]), SUMMARY);
+        // b2 stands in for b1's ROW: everything b1 hides arrives through b1.
+        let b1_row = block_row_id(&session, "b1");
+        session
+            .append_compression_block(&crate::context::CompressionBlock::new(
+                "b2",
+                "call-2",
+                0,
+                "the block",
+                "The opening rows were folded into a block of their own, and this says so.",
+                vec![b1_row],
+                4_001,
+            ))
+            .expect("append b2");
+        // (c) the readout counts the subtree, not the direct list.
+        let search = acp_search(&session, "opening rows were folded", None);
+        assert!(
+            search.contains("block b2 (active, 2 covered entries"),
+            "the summary hides two ranks through b1: {search}"
+        );
+
+        let rt = test_runtime(session);
+        let dir = tempfile::TempDir::new().unwrap();
+        let target = dir.path().join("b2.md");
+        let out = acp_decompress(&rt, &["b2".to_string()], &[], target.to_str())
+            .await
+            .unwrap();
+        let written = std::fs::read_to_string(&target).unwrap();
+        // (a) the rows b1 hides are IN the file.
+        assert!(
+            written.contains("marker-0") && written.contains("marker-1"),
+            "the subtree, not the direct list"
+        );
+        assert_eq!(written.matches("marker-").count(), 2, "exactly the two rows");
+        // (b) ... and the receipt says both planes.
+        assert!(
+            out.contains("- b2 written: its 2 covered entries (2 of them through b1)"),
+            "{out}"
         );
     }
 
