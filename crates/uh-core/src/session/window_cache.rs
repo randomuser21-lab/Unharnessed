@@ -1,11 +1,79 @@
 //! Disposable, generation-certified session window snapshots.
-use super::window::{WindowReadStats, WindowStats};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::{File, Metadata};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
+
+use uh_types::session::FileEntry;
+
+/// Whole-branch accounting older than the retained suffix.
+#[derive(Default, Clone, Debug, Serialize, Deserialize)]
+pub struct WindowStats {
+    pub total_messages: u64,
+    pub user_messages: u64,
+    pub assistant_messages: u64,
+    pub tool_results: u64,
+    pub tool_calls: u64,
+    pub input: u64,
+    pub output: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+    #[serde(with = "float_bits")]
+    pub cost: f64,
+}
+
+/// Actual source read ranges and sidecar bytes for this open.
+#[derive(Default, Clone, Debug)]
+pub struct WindowReadStats {
+    pub jsonl_bytes: u64,
+    pub jsonl_ranges: Vec<(u64, u64)>,
+    pub cache_bytes: u64,
+    pub cache_hit: bool,
+}
+
+/// Live-append folding of one durable row into the retained snapshot: the
+/// same fold a full walk performs, applied as rows land.
+pub(in crate::session) fn update_snapshot(snapshot: &mut Snapshot, entry: &FileEntry) {
+    if !matches!(
+        entry,
+        FileEntry::Header { .. }
+            | FileEntry::ModelChange { .. }
+            | FileEntry::ThinkingLevelChange { .. }
+            | FileEntry::ServiceTierChange { .. }
+    ) {
+        snapshot.non_bootstrap = true;
+    }
+    if let Some(todo) = crate::todos::persisted_todo_state(entry) {
+        snapshot.todo = Some(todo);
+    }
+    match entry {
+        FileEntry::ThinkingLevelChange { payload, .. } => {
+            snapshot.thinking.clone_from(&payload.thinking_level);
+            snapshot.thinking_present = true;
+        }
+        FileEntry::ServiceTierChange { payload, .. } => {
+            snapshot.tier = payload.service_tier;
+            snapshot.tier_present = true;
+        }
+        FileEntry::ModelChange { payload, .. } => {
+            snapshot.model = Some((payload.provider.clone(), payload.model_id.clone()));
+        }
+        FileEntry::Message { message, .. } => {
+            snapshot.message_count += 1;
+            if let uh_types::session::AgentMessage::Assistant(message) = message {
+                snapshot.model = Some((message.provider.clone(), message.model.clone()));
+            }
+            if snapshot.first_user.is_none()
+                && matches!(message, uh_types::session::AgentMessage::User(_))
+            {
+                snapshot.first_user = serde_json::to_value(message).ok();
+            }
+        }
+        _ => {}
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Generation {
@@ -18,7 +86,9 @@ pub(super) struct Generation {
     ctime_ns: i64,
 }
 impl Generation {
-    #[cfg(unix)]
+    /// The unix inode identity the certificate rests on (this tree is
+    /// Unix-only; `std::os::unix` is already used unconditionally elsewhere
+    /// in this crate, e.g. `platform/perms.rs`).
     pub(super) fn of(meta: &Metadata) -> Self {
         use std::os::unix::fs::MetadataExt;
         Self {
@@ -31,22 +101,9 @@ impl Generation {
             ctime_ns: meta.ctime_nsec(),
         }
     }
-    #[cfg(not(unix))]
-    pub(super) fn of(meta: &Metadata) -> Self {
-        Self {
-            len: meta.len(),
-            dev: 0,
-            ino: 0,
-            mtime: 0,
-            mtime_ns: 0,
-            ctime: 0,
-            ctime_ns: 0,
-        }
-    }
+
     pub(super) fn valid(&self, file: &File, path: &Path) -> io::Result<bool> {
-        Ok(cfg!(unix)
-            && *self == Self::of(&file.metadata()?)
-            && *self == Self::of(&std::fs::metadata(path)?))
+        Ok(*self == Self::of(&file.metadata()?) && *self == Self::of(&std::fs::metadata(path)?))
     }
 }
 /// The snapshot format version: a sidecar serves only at exactly this
@@ -248,6 +305,7 @@ pub(crate) fn sync_call_count(path: &Path) -> u64 {
         .unwrap_or(0)
 }
 
+/// Record one `sync_data` for the test-only call counter.
 #[cfg(test)]
 fn note_sync(path: &Path) {
     *sync_counts()
@@ -256,9 +314,6 @@ fn note_sync(path: &Path) {
         .entry(path.to_owned())
         .or_insert(0) += 1;
 }
-
-#[cfg(not(test))]
-fn note_sync(_path: &Path) {}
 
 /// Make every row appended to `path` durable with one `sync_data` call.
 /// A path with no pending rows is a no-op, so turn boundaries can call this
@@ -277,6 +332,7 @@ pub fn sync_pending(path: &Path) -> io::Result<()> {
         return Ok(());
     }
     let file = std::fs::OpenOptions::new().append(true).open(path)?;
+    #[cfg(test)]
     note_sync(path);
     file.sync_data()?;
     unsynced()
@@ -290,24 +346,32 @@ pub fn sync_pending(path: &Path) -> io::Result<()> {
 /// its own line. A file that already ends in a newline (or is empty) is left
 /// untouched — one `read` of the final byte, no write.
 ///
+/// Returns whether a torn tail was re-terminated. The caller warns when it was:
+/// the fragment is now a terminated, unparseable row that only the open-time
+/// repair can remove, and the suspicion window it scans is the last 1 MiB — a
+/// large row appended right behind the fragment pushes it out of that window,
+/// so the loss would otherwise become invisible. Naming it here, at the moment
+/// it is made invisible, is the only chance to.
+///
 /// # Errors
 ///
 /// Returns the seek/read/write error when the tail cannot be inspected or
 /// re-terminated.
-fn terminate_torn_tail(file: &mut File) -> io::Result<()> {
+fn terminate_torn_tail(file: &mut File) -> io::Result<bool> {
     use std::io::{Read, Seek, SeekFrom};
     let len = file.metadata()?.len();
     if len == 0 {
-        return Ok(());
+        return Ok(false);
     }
     file.seek(SeekFrom::End(-1))?;
     let mut last = [0u8; 1];
     file.read_exact(&mut last)?;
     if last[0] == b'\n' {
-        return Ok(());
+        return Ok(false);
     }
     // `O_APPEND` puts the write at the end; the read offset is irrelevant.
-    file.write_all(b"\n")
+    file.write_all(b"\n")?;
+    Ok(true)
 }
 
 /// Cut the file back to `offset`, dropping the fragment of a row whose write
@@ -353,7 +417,15 @@ pub fn append_cached(path: &Path, bytes: &[u8], ownership: AppendOwnership) -> i
         .read(true)
         .append(true)
         .open(path)?;
-    terminate_torn_tail(&mut file)?;
+    if terminate_torn_tail(&mut file)? {
+        tracing::warn!(
+            event = "session_torn_tail_terminated",
+            path = %path.display(),
+            "a torn row was re-terminated before this append: the row it held is unreadable \
+             and only the open-time repair drops it (past the 1 MiB suspicion window it is just \
+             skipped at load, and the rows above it lose their parent link)"
+        );
+    }
     // Never default this to 0 on a failed `metadata`: `offset` is what a failed
     // write truncates back to, and 0 would throw the whole journal away.
     let offset = file.metadata()?.len();
@@ -390,11 +462,7 @@ pub fn append_cached(path: &Path, bytes: &[u8], ownership: AppendOwnership) -> i
             return Ok(());
         };
         if entry.parent_id() != Some(snapshot.leaf.as_str())
-            || matches!(
-                entry,
-                uh_types::session::FileEntry::Compaction { .. }
-                    | uh_types::session::FileEntry::ChildUsageAttributed { .. }
-            )
+            || matches!(entry, uh_types::session::FileEntry::Compaction { .. })
         {
             snapshots.remove(path);
             return Ok(());
@@ -408,7 +476,7 @@ pub fn append_cached(path: &Path, bytes: &[u8], ownership: AppendOwnership) -> i
             return Ok(());
         }
         id.clone_into(&mut snapshot.leaf);
-        super::window::update_snapshot(snapshot, &entry);
+        update_snapshot(snapshot, &entry);
     }
     snapshot.generation = generation;
     Ok(())

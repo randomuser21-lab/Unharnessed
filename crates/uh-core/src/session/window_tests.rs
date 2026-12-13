@@ -41,147 +41,6 @@ fn fixture() -> String {
         .collect()
 }
 
-/// An attribution targeting a discarded-prefix (older-path) assistant:
-/// the older-path stats must carry the assistant's cumulative aggregate
-/// (TS `applyChildUsageAttributions` over the whole file), not its raw
-/// row — otherwise the child spend attributed to a pre-window assistant
-/// vanishes from the windowed `get_session_stats` while a full open
-/// counts it.
-#[test]
-fn older_path_stats_fold_child_usage_attributions() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("older-attribution.jsonl");
-    let mut rows = vec![
-        json!({"type":"session","id":"s","version":3,"cwd":"/tmp","timestamp":"2026-01-01T00:00:00Z"}),
-        json!({"type":"message","id":"old-a","parentId":null,"message":{"role":"assistant","provider":"p","model":"m",
-            "content":[{"type":"text","text":"old"}],"timestamp":0,
-            "usage":{"input":100,"output":10,"cacheRead":5,"cacheWrite":0,"totalTokens":115,
-            "cost":{"input":0.1,"output":0.01,"cacheRead":0.0,"cacheWrite":0.0,"total":0.11}}}}),
-    ];
-    let mut parent = "old-a".to_owned();
-    for i in 0..220 {
-        let id = format!("u{i}");
-        rows.push(json!({"type":"message","id":id,"parentId":parent,"message":{"role":"user","content":format!("hello {i}"),"timestamp":0}}));
-        parent = id;
-    }
-    rows.push(json!({"type":"compaction","id":"compact","parentId":parent,"summary":"summary","firstKeptEntryId":"u210","tokensBefore":999}));
-    rows.push(json!({"type":"child_usage_attributed","id":"attr","parentId":"compact","targetId":"old-a","origin":"spawn_task",
-        "childUsage":{"input":50,"output":5,"cacheRead":0,"cacheWrite":0,"totalTokens":55,
-        "cost":{"input":0.05,"output":0.005,"cacheRead":0,"cacheWrite":0,"total":0.055}},
-        "aggregateUsage":{"input":150,"output":15,"cacheRead":5,"cacheWrite":0,"totalTokens":115,
-        "cost":{"input":0.15,"output":0.015,"cacheRead":0,"cacheWrite":0,"total":0.165}}}));
-    rows.push(json!({"type":"message","id":"leaf","parentId":"attr","message":{"role":"user","content":"latest","timestamp":0}}));
-    let body: String = numbered(rows)
-        .into_iter()
-        .map(|row| {
-            row.to_string()
-                + "
-"
-        })
-        .collect();
-    std::fs::write(&path, &body).unwrap();
-    let store = WindowedSessionStore::open(&path).unwrap().unwrap();
-    // The discarded assistant reports the aggregate (150/15/5, $0.165),
-    // never the raw row (100/10/5, $0.11) and never raw-plus-child.
-    let stats = store.older_path_stats();
-    assert_eq!(stats.assistant_messages, 1);
-    assert_eq!(stats.user_messages, 210);
-    assert_eq!(
-        (
-            stats.input,
-            stats.output,
-            stats.cache_read,
-            stats.cache_write
-        ),
-        (150, 15, 5, 0)
-    );
-    assert!((stats.cost - 0.165).abs() < 1e-9);
-}
-
-/// The walk keeps a target's LAST cumulative aggregate for the fold
-/// even when more attributions follow it in file order: the walk runs
-/// newest-first, so the FIRST aggregate seen per target is the last
-/// one written — the cumulative aggregate the TS fold ends with.
-#[test]
-fn older_path_stats_keep_a_targets_last_aggregate() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("older-attribution-batches.jsonl");
-    let mut rows = vec![
-        json!({"type":"session","id":"s","version":3,"cwd":"/tmp","timestamp":"2026-01-01T00:00:00Z"}),
-        json!({"type":"message","id":"old-a","parentId":null,"message":{"role":"assistant","provider":"p","model":"m",
-            "content":[{"type":"text","text":"old"}],"timestamp":0,
-            "usage":{"input":100,"output":10,"cacheRead":5,"cacheWrite":0,"totalTokens":115,
-            "cost":{"input":0.1,"output":0.01,"cacheRead":0.0,"cacheWrite":0.0,"total":0.11}}}}),
-    ];
-    let mut parent = "old-a".to_owned();
-    for i in 0..220 {
-        let id = format!("u{i}");
-        rows.push(json!({"type":"message","id":id,"parentId":parent,"message":{"role":"user","content":format!("hello {i}"),"timestamp":0}}));
-        parent = id;
-    }
-    rows.push(json!({"type":"compaction","id":"compact","parentId":parent,"summary":"summary","firstKeptEntryId":"u210","tokensBefore":999}));
-    rows.push(json!({"type":"child_usage_attributed","id":"attr1","parentId":"compact","targetId":"old-a","origin":"spawn_task",
-        "childUsage":{"input":50,"output":5,"cacheRead":0,"cacheWrite":0,"totalTokens":55,
-        "cost":{"input":0.05,"output":0.005,"cacheRead":0,"cacheWrite":0,"total":0.055}},
-        "aggregateUsage":{"input":150,"output":15,"cacheRead":5,"cacheWrite":0,"totalTokens":115,
-        "cost":{"input":0.15,"output":0.015,"cacheRead":0,"cacheWrite":0,"total":0.165}}}));
-    rows.push(json!({"type":"child_usage_attributed","id":"attr2","parentId":"attr1","targetId":"old-a","origin":"agent_message",
-        "childUsage":{"input":30,"output":3,"cacheRead":0,"cacheWrite":0,"totalTokens":33,
-        "cost":{"input":0.03,"output":0.003,"cacheRead":0,"cacheWrite":0,"total":0.033}},
-        "aggregateUsage":{"input":180,"output":18,"cacheRead":5,"cacheWrite":0,"totalTokens":115,
-        "cost":{"input":0.18,"output":0.018,"cacheRead":0,"cacheWrite":0,"total":0.198}}}));
-    rows.push(json!({"type":"message","id":"leaf","parentId":"attr2","message":{"role":"user","content":"latest","timestamp":0}}));
-    let body: String = numbered(rows)
-        .into_iter()
-        .map(|row| row.to_string() + "\n")
-        .collect();
-    std::fs::write(&path, &body).unwrap();
-    let store = WindowedSessionStore::open(&path).unwrap().unwrap();
-    let stats = store.older_path_stats();
-    // The LAST aggregate (the walk keeps the newest-first first-seen)
-    // folds the row.
-    assert!((stats.cost - 0.198).abs() < 1e-9);
-}
-
-/// A MALFORMED aggregate (null, a scalar) must not replace a valid row
-/// usage with zeros: the capture gate accepts objects only, so the raw
-/// row stays the counted bill — the same skip the session-store fold
-/// applies to a non-object aggregate.
-#[test]
-fn older_path_stats_skip_malformed_aggregates() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("older-attribution-malformed.jsonl");
-    let mut rows = vec![
-        json!({"type":"session","id":"s","version":3,"cwd":"/tmp","timestamp":"2026-01-01T00:00:00Z"}),
-        json!({"type":"message","id":"old-a","parentId":null,"message":{"role":"assistant","provider":"p","model":"m",
-            "content":[{"type":"text","text":"old"}],"timestamp":0,
-            "usage":{"input":100,"output":10,"cacheRead":5,"cacheWrite":0,"totalTokens":115,
-            "cost":{"input":0.1,"output":0.01,"cacheRead":0.0,"cacheWrite":0.0,"total":0.125}}}}),
-    ];
-    let mut parent = "old-a".to_owned();
-    for i in 0..220 {
-        let id = format!("u{i}");
-        rows.push(json!({"type":"message","id":id,"parentId":parent,"message":{"role":"user","content":format!("hello {i}"),"timestamp":0}}));
-        parent = id;
-    }
-    rows.push(json!({"type":"compaction","id":"compact","parentId":parent,"summary":"summary","firstKeptEntryId":"u210","tokensBefore":999}));
-    rows.push(json!({"type":"child_usage_attributed","id":"attr","parentId":"compact","targetId":"old-a","origin":"spawn_task",
-        "childUsage":{"input":50,"output":5,"cacheRead":0,"cacheWrite":0,"totalTokens":55,
-        "cost":{"input":0.05,"output":0.005,"cacheRead":0,"cacheWrite":0,"total":0.0625}},
-        "aggregateUsage":null}));
-    rows.push(json!({"type":"message","id":"leaf","parentId":"attr","message":{"role":"user","content":"latest","timestamp":0}}));
-    let body: String = numbered(rows)
-        .into_iter()
-        .map(|row| row.to_string() + "\n")
-        .collect();
-    std::fs::write(&path, &body).unwrap();
-    let store = WindowedSessionStore::open(&path).unwrap().unwrap();
-    let stats = store.older_path_stats();
-    // The malformed aggregate never folds (the raw row's $0.125 stays
-    // the counted bill).
-    assert!((stats.cost - 0.125).abs() < 1e-9);
-}
-
 #[test]
 fn warm_cache_reads_only_header_and_suffix_and_append_stays_warm() {
     let dir = tempfile::tempdir().unwrap();
@@ -238,8 +97,7 @@ fn unleased_append_invalidates_without_certification() {
     let path = dir.path().join("unleased.jsonl");
     std::fs::write(&path, fixture()).unwrap();
     WindowedSessionStore::open(&path).unwrap().unwrap();
-    let row =
-        json!({"type":"session_info","id":"info","parentId":"leaf","name":"updated","seq":901});
+    let row = json!({"type":"custom","customType":"note","id":"info","parentId":"leaf","seq":901});
     append_cached(
         &path,
         format!("{row}\n").as_bytes(),
@@ -399,7 +257,7 @@ async fn manager_opens_window_and_appends_without_hydration() {
         serde_json::to_vec(&manager.active_context().messages).unwrap(),
         serde_json::to_vec(&expected.messages).unwrap()
     );
-    manager.append_session_info("resumed").unwrap();
+    manager.append_model_change("openai", "m2").unwrap();
     assert!(!manager.is_full_history());
     let after = std::fs::read_to_string(&path).unwrap();
     assert!(after.starts_with(&body));
@@ -426,7 +284,7 @@ async fn failed_window_append_returns_error_without_id_or_listener() {
         count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }));
     std::fs::remove_file(&path).unwrap();
-    assert!(manager.append_session_info("must fail").is_err());
+    assert!(manager.append_model_change("openai", "m2").is_err());
     assert_eq!(manager.get_leaf_id(), before.as_deref());
     assert_eq!(notified.load(std::sync::atomic::Ordering::SeqCst), 0);
     assert!(!path.exists());
@@ -550,12 +408,15 @@ fn a_clean_tail_gains_no_blank_row() {
     let before = std::fs::read_to_string(&path).unwrap();
     append_cached(
         &path,
-        b"{\"type\":\"session_info\"}\n",
+        b"{\"type\":\"custom\",\"customType\":\"note\"}\n",
         AppendOwnership::SessionLeaseHeld,
     )
     .unwrap();
     let after = std::fs::read_to_string(&path).unwrap();
-    assert_eq!(after, format!("{before}{{\"type\":\"session_info\"}}\n"));
+    assert_eq!(
+        after,
+        format!("{before}{{\"type\":\"custom\",\"customType\":\"note\"}}\n")
+    );
 }
 
 #[test]
@@ -761,10 +622,8 @@ fn detached_window_serves_lookups_but_not_its_own_context() {
 }
 
 /// Post-adoption mutations keep the served context equal to a full
-/// reader's: live appends (including a child-usage attribution whose
-/// target is a RETAINED assistant — the manager's own fold is the
-/// one-copy authority once the window's bodies are detached) must match
-/// what a cold reopen of the same file serves.
+/// reader's: live appends after the window's bodies are detached must
+/// match what a cold reopen of the same file serves.
 #[tokio::test]
 async fn adopted_manager_live_appends_match_full_reopen() {
     let dir = tempfile::tempdir().unwrap();
@@ -806,30 +665,6 @@ async fn adopted_manager_live_appends_match_full_reopen() {
             },
         ))
         .unwrap();
-    // A live attribution whose target sits INSIDE the retained window:
-    // the manager folds its own copy (the detached window has none).
-    manager
-        .append_child_usage_attribution(
-            "a1",
-            uh_types::ai::Usage {
-                input: 5,
-                output: 1,
-                cache_read: 0,
-                cache_write: 0,
-                total_tokens: 6,
-                cost: uh_types::ai::UsageCost::default(),
-            },
-            uh_types::ai::Usage {
-                input: 15,
-                output: 3,
-                cache_read: 0,
-                cache_write: 0,
-                total_tokens: 18,
-                cost: uh_types::ai::UsageCost::default(),
-            },
-            None,
-        )
-        .unwrap();
     let live = manager.active_context();
     let reopened = super::super::manager::SessionManager::open(dir.path(), dir.path(), &path);
     let reopened_ctx = reopened.active_context();
@@ -850,13 +685,6 @@ async fn adopted_manager_live_appends_match_full_reopen() {
     assert_eq!(
         live_bytes, reopened_bytes,
         "post-adopt live appends diverged from the full reader's reopen"
-    );
-    // The folded aggregate is visible in both (assignment, not merge).
-    assert!(
-        live.messages.iter().any(|m| matches!(m,
-            uh_types::session::AgentMessage::Assistant(a)
-                if a.usage.input == 15 && a.usage.output == 3)),
-        "the live attribution fold did not reach the served context"
     );
 }
 

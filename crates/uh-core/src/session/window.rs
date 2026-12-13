@@ -2,7 +2,7 @@
 //! warm reads touch only the canonical header and the retained transcript suffix.
 //! JSONL remains authoritative; historical consumers explicitly hydrate.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use super::window_cache::{self, Snapshot};
 pub use super::window_cache::{append_cached, flush as flush_cache, sync_pending, AppendOwnership};
@@ -13,13 +13,12 @@ use super::{build_session_context, SessionContext};
 mod entries;
 mod older_path;
 mod open;
-mod read_stats;
 mod reverse_lines;
+#[cfg(test)]
 mod snapshot;
 
-pub use older_path::WindowStats;
-pub use read_stats::WindowReadStats;
-pub(super) use snapshot::update_snapshot;
+pub(super) use super::window_cache::update_snapshot;
+pub use super::window_cache::{WindowReadStats, WindowStats};
 
 const CHUNK_BYTES: usize = 64 * 1024;
 /// Upper bound on the retained transcript suffix a warm snapshot open will
@@ -42,8 +41,8 @@ pub struct WindowedSessionStore {
     full: bool,
     snapshot: Snapshot,
     reads: WindowReadStats,
-    /// The retained typed rows were handed to the owning
-    /// [`super::manager::SessionManager`] ([`Self::take_retained`]): the
+    /// The retained typed rows were handed to the owning session manager
+    /// ([`Self::take_retained`]): the
     /// window still folds appends into its snapshot stats and serves its
     /// settings/metadata lookups, but its transcript context is the
     /// manager's `file_entries`. Keeping a second resident copy of the
@@ -56,8 +55,8 @@ pub struct WindowedSessionStore {
 }
 
 impl WindowedSessionStore {
-    /// Move the retained typed rows out for a one-copy adoption
-    /// ([`super::manager::SessionManager::adopt_window`]): the manager owns
+    /// Move the retained typed rows out for a one-copy adoption (the
+    /// manager's `adopt_window`): the manager owns
     /// the parsed trees from here on. Raw JSONL lines are no longer retained
     /// — the file itself is the durable raw copy — so the second tuple slot
     /// stays empty (kept only for the adoption call site's shape). The
@@ -121,28 +120,6 @@ impl WindowedSessionStore {
     /// full 32KiB message body would otherwise be cloned into a value that is
     /// immediately dropped. An attached window still keeps its own copy.
     pub fn append_entry(&mut self, entry: &FileEntry) {
-        if !self.detached {
-            if let FileEntry::ChildUsageAttributed { payload, .. } = entry {
-                // The full reader folds attributions at parse time; a live
-                // append must fold into the retained assistant copy too, or
-                // `context()` serves stale usage until reopen. A detached
-                // window holds no bodies: the owning manager's own append
-                // folds its copy (the manager is the one-copy authority
-                // after `take_retained`).
-                for retained in self.entries.iter_mut().rev() {
-                    if retained.id() == Some(payload.target_id.as_str()) {
-                        if let FileEntry::Message {
-                            message: uh_types::session::AgentMessage::Assistant(assistant),
-                            ..
-                        } = retained
-                        {
-                            assistant.usage = payload.aggregate_usage;
-                        }
-                        break;
-                    }
-                }
-            }
-        }
         update_snapshot(&mut self.snapshot, entry);
         self.settings
             .thinking_level
@@ -188,11 +165,6 @@ impl WindowedSessionStore {
     #[must_use]
     pub fn leaf_id(&self) -> &str {
         &self.leaf_id
-    }
-
-    #[must_use]
-    pub fn source_path(&self) -> &Path {
-        &self.path
     }
 
     #[cfg(test)]

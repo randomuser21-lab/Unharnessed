@@ -6,7 +6,8 @@
 use uh_agent::stream::{LlmContext, StreamFn, StreamRequestOptions};
 use uh_agent::types::Model as AgentModel;
 use uh_core::session::discovery::{
-    find_most_recent_session_for_cwd, resolve_session_path, ResolvedSession, SessionSelectorError,
+    find_most_recent_session_for_cwd, loadable_sessions_for_cwd, resolve_session_path,
+    ResolvedSession, SessionSelectorError,
 };
 use uh_core::session_engine::provider_adapter::{map_thinking_level, stream_once, ProviderTarget};
 use uh_types::ai::Model;
@@ -436,18 +437,64 @@ async fn build_session_manager_with_lease(
         };
     }
     if options.launch.cli.continue_ {
-        let most_recent = find_most_recent_session_for_cwd(&session_dir, &cwd);
-        return match most_recent {
-            Some(path) => {
-                let lease = lease_session_file(&path, LeaseFailure::Required).await?;
-                let manager =
-                    open_session_file(&path, &session_dir, &cwd, explicit_cwd_override).await?;
-                Ok((manager, lease))
-            }
-            None => Ok(fresh_session_with_lease(&cwd, &session_dir).await),
-        };
+        return continue_session(&session_dir, &cwd, explicit_cwd_override).await;
     }
     Ok(fresh_session_with_lease(&cwd, &session_dir).await)
+}
+
+/// `--continue`: the newest saved session this build can open.
+///
+/// mtime alone is not an order the load can honour. A session folder that
+/// predates the entry-ref format holds files an older build wrote (a v3 header
+/// over rows that carry no `seq`), and the newest of them is usually the one the
+/// operator's last run touched: taking it made `--continue` die on a folder full
+/// of loadable sessions. The candidates are therefore walked newest first, and
+/// only a format refusal passes to the next one — a session another process
+/// holds, or one whose stored working directory is gone, still stops the run
+/// instead of silently continuing something else.
+///
+/// When nothing in the folder loads, the newest file is opened anyway: its
+/// refusal is the answer (it names the format to deal with), not a fresh
+/// session that would look like a successful continuation.
+async fn continue_session(
+    session_dir: &std::path::Path,
+    cwd: &std::path::Path,
+    explicit_cwd_override: Option<&std::path::Path>,
+) -> Result<
+    (
+        uh_core::session::manager::SessionManager,
+        Option<uh_daemon::lease::SessionLease>,
+    ),
+    String,
+> {
+    let mut refusal: Option<String> = None;
+    for path in loadable_sessions_for_cwd(session_dir, cwd) {
+        let lease = lease_session_file(&path, LeaseFailure::Required).await?;
+        match open_session_file(&path, session_dir, cwd, explicit_cwd_override).await {
+            Ok(manager) => return Ok((manager, lease)),
+            Err(error) => {
+                // The selection read only the first row: a later one can still
+                // be refused. Only that refusal passes to the next candidate
+                // (the exact load decides), and the lease drops with the arm.
+                if uh_core::session::manager::load_entries_from_file(&path, false).is_err() {
+                    refusal.get_or_insert(error);
+                    continue;
+                }
+                return Err(error);
+            }
+        }
+    }
+    if let Some(refusal) = refusal {
+        return Err(refusal);
+    }
+    match find_most_recent_session_for_cwd(session_dir, cwd) {
+        Some(path) => {
+            let lease = lease_session_file(&path, LeaseFailure::Required).await?;
+            let manager = open_session_file(&path, session_dir, cwd, explicit_cwd_override).await?;
+            Ok((manager, lease))
+        }
+        None => Ok(fresh_session_with_lease(cwd, session_dir).await),
+    }
 }
 
 /// Build a FRESH persisted manager and lease its eagerly selected file

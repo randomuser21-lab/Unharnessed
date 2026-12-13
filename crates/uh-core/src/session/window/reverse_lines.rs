@@ -2,7 +2,7 @@
 
 use std::io::{self, Read, Seek, SeekFrom};
 
-use super::read_stats::WindowReadStats;
+use super::WindowReadStats;
 use super::CHUNK_BYTES;
 
 pub(super) struct ReverseLines {
