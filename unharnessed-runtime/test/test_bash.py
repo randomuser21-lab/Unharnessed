@@ -950,17 +950,20 @@ class BashTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("partial-before-crash", result.output)
 
     async def test_pump_read_error_marks_output_truncated(self):
-        original = bash_module.BashHandle._consume_output
-        calls = []
+        # Make the pump's own os.read fail (not _consume_output): the truncated
+        # marker belongs to the read-error path.
+        real_read = os.read
+        pump_fd: list[int] = []
 
-        def broken(handle_self, chunk):
-            if not calls:
-                calls.append(chunk)
-                original(handle_self, chunk)
+        def failing_read(fd, size):
+            chunk = real_read(fd, size)
+            if pump_fd and fd == pump_fd[0]:
                 raise OSError("pipe read failed")
-            original(handle_self, chunk)
+            if b"partial-output" in chunk:
+                pump_fd.append(fd)
+            return chunk
 
-        with mock.patch.object(bash_module.BashHandle, "_consume_output", broken):
+        with mock.patch.object(bash_module.os, "read", failing_read):
             result = await asyncio.wait_for(bash("printf partial-output"), timeout=5)
         self.assertIn("partial-output", result.output)
         self.assertIn("output truncated", result.output)
