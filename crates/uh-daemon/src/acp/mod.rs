@@ -10,9 +10,8 @@
 //! `session/cancel` / `session/close` stop work. The
 //! `_unharnessed/providers/*` methods list the providers
 //! (`providers.rs`); the `_unharnessed/settings/*` ones read
-//! and write the global settings file (`settings.rs`), the
-//! `_unharnessed/mcp/*` ones list the MCP servers and remove their
-//! sign-ins (`mcp_servers.rs`), and the `_unharnessed/skills/*` ones list
+//! and write the global settings file (`settings.rs`), and the
+//! `_unharnessed/skills/*` ones list
 //! the skills and turn them on or off (`skills.rs`). `session/list` lists
 //! the saved conversations, `session/load` replays the one this process
 //! resumed, and `_unharnessed/sessions/delete` deletes one (`history.rs`);
@@ -44,8 +43,7 @@ mod in_process_config;
 mod jsonrpc;
 mod kernel;
 mod mcp;
-mod mcp_servers;
-mod meta;
+pub(crate) use uh_types::acp::{meta, types};
 mod producer;
 mod prompt;
 mod providers;
@@ -55,8 +53,9 @@ mod settings;
 mod skills;
 mod state;
 mod steer;
+#[cfg(test)]
+mod test_bed;
 mod transport;
-mod types;
 mod usage;
 
 use std::path::{Path, PathBuf};

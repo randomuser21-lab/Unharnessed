@@ -17,7 +17,7 @@ use super::super::session::{self, AcpSession, TurnBoundary};
 use super::super::types::AcpSessionUpdate;
 use super::super::ConnectionState;
 use super::super::{events, internal_error, producer, AcpModeState};
-use super::settle::{cancelled_before_start, clear_prompt_slot, settle_turn};
+use super::settle::{cancelled_before_start, clear_prompt_slot, settle_turn, PromptAnswer};
 use super::turn::{admit_wake, retry_failed_turn, TurnStart};
 
 /// Hard ceiling on the settle loop's boundary re-issues: a backstop against
@@ -43,6 +43,16 @@ pub(super) async fn run_prompt_turn(
     mode: AcpModeState,
     tx: producer::FrameSink,
 ) {
+    // The request this turn answers (a wake answers none): owned by a guard
+    // so a bounded close that aborts this task still answers it with the
+    // cancelled stop reason instead of leaving its responder parked.
+    let mut answer = PromptAnswer::new(
+        match &start {
+            TurnStart::Prompt { id, .. } => Some(id.clone()),
+            TurnStart::Wake(_) => None,
+        },
+        tx,
+    );
     // Where the conversation stands before the prompt: going back there
     // sends it again, changed.
     let rewind_to = match &start {
@@ -65,9 +75,9 @@ pub(super) async fn run_prompt_turn(
     // prompt from a wake by it.
     let turn_start = meta::UnharnessedTurnStartMeta {
         origin: match &start {
-            TurnStart::Prompt { side: true, .. } => "side",
-            TurnStart::Prompt { .. } => "prompt",
-            TurnStart::Wake(_) => "wake",
+            TurnStart::Prompt { side: true, .. } => uh_types::acp::meta::turn_origin::SIDE,
+            TurnStart::Prompt { .. } => uh_types::acp::meta::turn_origin::PROMPT,
+            TurnStart::Wake(_) => uh_types::acp::meta::turn_origin::WAKE,
         }
         .to_string(),
         wake: match &start {
@@ -130,19 +140,14 @@ pub(super) async fn run_prompt_turn(
     // otherwise the agent would stream and persist a full turn after the
     // client was told it was cancelled.
     if session.cancel_requested() {
-        let prompt_id = match &start {
-            TurnStart::Prompt { id, .. } => Some(id.clone()),
-            TurnStart::Wake(_) => None,
-        };
         cancelled_before_start(
             &state,
             &session,
-            prompt_id.as_ref(),
+            answer,
             &session_id,
             turn_id,
             generation,
             &mode.config_refresh_pending,
-            tx,
         )
         .await;
         return;
@@ -203,8 +208,8 @@ pub(super) async fn run_prompt_turn(
             }
         })
     };
-    let (id, admission) = match start {
-        TurnStart::Prompt { id, prompt, side } => {
+    let admission = match start {
+        TurnStart::Prompt { prompt, side, .. } => {
             let images = prompt
                 .images
                 .into_iter()
@@ -230,9 +235,9 @@ pub(super) async fn run_prompt_turn(
                     .prompt_with_images(&prompt.text, images, options)
                     .await
             };
-            (Some(id), admission)
+            admission
         }
-        TurnStart::Wake(wake) => (None, admit_wake(&mode, wake).await),
+        TurnStart::Wake(wake) => admit_wake(&mode, wake).await,
     };
     let _ = done_tx.send(());
     cancel_guard.abort();
@@ -250,12 +255,11 @@ pub(super) async fn run_prompt_turn(
         cancelled_before_start(
             &state,
             &session,
-            id.as_ref(),
+            answer,
             &session_id,
             turn_id,
             generation,
             &mode.config_refresh_pending,
-            tx,
         )
         .await;
         return;
@@ -277,12 +281,11 @@ pub(super) async fn run_prompt_turn(
                     cancelled_before_start(
                         &state,
                         &session,
-                        id.as_ref(),
+                        answer,
                         &session_id,
                         turn_id,
                         generation,
                         &mode.config_refresh_pending,
-                        tx,
                     )
                     .await;
                     return;
@@ -301,9 +304,9 @@ pub(super) async fn run_prompt_turn(
                     )
                     .await;
                     session.producer().finish_prompt(turn_id).await;
-                    if let Some(id) = &id {
-                        let _ = tx.send_response(internal_error(id, &failure)).await;
-                    }
+                    answer
+                        .answer_with(|id| internal_error(id, &failure))
+                        .await;
                     clear_prompt_slot(&state, &session, &session_id, generation).await;
                     return;
                 }
@@ -316,12 +319,11 @@ pub(super) async fn run_prompt_turn(
             cancelled_before_start(
                 &state,
                 &session,
-                id.as_ref(),
+                answer,
                 &session_id,
                 turn_id,
                 generation,
                 &mode.config_refresh_pending,
-                tx,
             )
             .await;
             return;
@@ -339,9 +341,9 @@ pub(super) async fn run_prompt_turn(
             )
             .await;
             session.producer().finish_prompt(turn_id).await;
-            if let Some(id) = &id {
-                let _ = tx.send_response(internal_error(id, &failure)).await;
-            }
+            answer
+                .answer_with(|id| internal_error(id, &failure))
+                .await;
             clear_prompt_slot(&state, &session, &session_id, generation).await;
             return;
         }
@@ -499,13 +501,12 @@ pub(super) async fn run_prompt_turn(
     settle_turn(
         &state,
         &session,
-        id.as_ref(),
+        answer,
         &session_id,
         turn_id,
         generation,
         &mode.config_refresh_pending,
         turn_failure,
-        tx,
     )
     .await;
 }

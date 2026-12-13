@@ -5,8 +5,12 @@
 //! The faux provider registry is process-global, so every test holds
 //! `crate::FAUX_TEST_LOCK` like the daemon engine tests.
 
+// A shared bed serves batteries that use different parts of it.
+#![allow(dead_code)]
+
 use serde_json::json;
 use tokio::sync::Mutex;
+use uh_agent::stream::{ModelStream, StreamFn};
 use uh_core::session::manager::SessionManager;
 use uh_core::session_engine::engine::{create_session, SessionEngineConfig};
 use uh_core::session_engine::provider_adapter::real_stream_fn;
@@ -37,6 +41,32 @@ pub(super) enum BedPersistence {
 /// fails the battery instead of hanging it.
 const RESPONSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// A provider stream that blocks its run until the test releases it and
+/// never yields to the daemon's abort: `abort()` is only a request, so the
+/// run stays registered for as long as the block lasts. `entered` fires once
+/// the run is inside the provider (the run slot is registered by then).
+///
+/// It blocks the calling worker, so use it from a multi-thread runtime
+/// (`block_in_place` panics on the current-thread one).
+pub(super) fn blocked_stream_fn(
+    entered: tokio::sync::oneshot::Sender<()>,
+    release: std::sync::mpsc::Receiver<()>,
+) -> StreamFn {
+    let release = std::sync::Mutex::new(release);
+    let entered = std::sync::Mutex::new(Some(entered));
+    std::sync::Arc::new(move |_model, _context, _options| {
+        if let Some(entered) = entered.lock().unwrap().take() {
+            let _ = entered.send(());
+        }
+        tokio::task::block_in_place(|| {
+            let _ = release.lock().unwrap().recv();
+        });
+        Box::pin(async {
+            Err::<Box<dyn ModelStream>, _>(anyhow::anyhow!("the provider ignored the abort"))
+        })
+    })
+}
+
 /// One armed ACP prompt turn over an in-process faux engine. The faux
 /// provider registry is process-global, so every test holds the shared
 /// lock like the daemon engine tests.
@@ -63,6 +93,26 @@ impl AcpBed {
         keep_recent_tokens: u64,
         persistence: BedPersistence,
     ) -> AcpBed {
+        Self::with_stream_fn(
+            script,
+            reserve_tokens,
+            keep_recent_tokens,
+            persistence,
+            None,
+        )
+        .await
+    }
+
+    /// The same bed over an injected provider stream: a battery that must
+    /// hold a run open past a daemon bound passes one that blocks instead of
+    /// the faux provider's real stream.
+    pub(super) async fn with_stream_fn(
+        script: serde_json::Value,
+        reserve_tokens: u64,
+        keep_recent_tokens: u64,
+        persistence: BedPersistence,
+        stream_fn: Option<StreamFn>,
+    ) -> AcpBed {
         let dir = tempfile::TempDir::new().unwrap();
         let agent_dir = dir.path().join("agent");
         std::fs::create_dir_all(&agent_dir).unwrap();
@@ -84,7 +134,7 @@ impl AcpBed {
         let registration = uh_ai::faux::script::register_faux_provider_from_script(&parsed);
         let model = registration.get_model();
         let agent_model: uh_agent::types::Model = uh_agent::types::Model::from(model.clone());
-        let stream_fn = real_stream_fn(None, model.clone());
+        let stream_fn = stream_fn.unwrap_or_else(|| real_stream_fn(None, model.clone()));
         let session_manager = match persistence {
             BedPersistence::None => None,
             BedPersistence::Materialized => {
@@ -145,6 +195,7 @@ impl AcpBed {
                 config_refresh: None,
             }),
             session_close_in_flight: false,
+            ..Default::default()
         }));
         let mode = AcpModeState {
             engine: engine.clone(),
@@ -159,8 +210,10 @@ impl AcpBed {
             service_tier: std::sync::Arc::new(Mutex::new(uh_types::ai::ServiceTier::Default)),
             mcp: engine.mcp_manager.clone(),
             mcp_owner_id: std::sync::Arc::new("acp-test-owner".to_string()),
-            mcp_server_names: std::sync::Arc::new(Mutex::new(Vec::new())),
-            session_lease: std::sync::Arc::new(Mutex::new(super::AcpSessionLease::default())),
+            mcp_server_names: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            session_lease: std::sync::Arc::new(std::sync::Mutex::new(
+                super::AcpSessionLease::default(),
+            )),
             model_catalog: std::sync::Arc::new(tokio::sync::Mutex::new(
                 super::config_options::ModelCatalogCache::new(),
             )),
@@ -177,6 +230,26 @@ impl AcpBed {
             engine,
             _dir: dir,
         }
+    }
+
+    /// The composition state, for tests that drive the handlers directly.
+    pub(super) fn mode(&self) -> &AcpModeState {
+        &self.mode
+    }
+
+    /// The hosted-session slot the handlers mutate.
+    pub(super) fn state(&self) -> &std::sync::Arc<Mutex<ConnectionState>> {
+        &self.state
+    }
+
+    /// The connection's write queue, for handlers that answer directly.
+    pub(super) fn tx(&self) -> &super::producer::FrameSink {
+        &self.tx
+    }
+
+    /// The id of the session the bed installed.
+    pub(super) fn session_id(&self) -> &str {
+        &self.session_id
     }
 
     /// Admit one prompt through the real ACP prompt handler and read
@@ -233,7 +306,7 @@ impl AcpBed {
 
     /// Send the `session/cancel` notification for the hosted session.
     pub(super) async fn notify_cancel(&self) {
-        super::handle_notification(
+        super::handler::handle_notification(
             "session/cancel".to_string(),
             json!({ "sessionId": self.session_id }),
             self.state.clone(),
@@ -248,14 +321,35 @@ impl AcpBed {
     pub(super) async fn next_response(&mut self) -> serde_json::Value {
         let id = self.pending_id.clone().expect("a fired prompt");
         loop {
-            let frame = match tokio::time::timeout(RESPONSE_TIMEOUT, self.frames.recv()).await {
-                Err(_) => panic!(
-                    "no ACP response for request {id} within {RESPONSE_TIMEOUT:?}"
-                ),
-                Ok(None) => panic!("ACP frame channel closed before the response"),
-                Ok(Some(frame)) => frame,
-            };
+            let frame = tokio::time::timeout(RESPONSE_TIMEOUT, self.frames.recv())
+                .await
+                .unwrap_or_else(|_| {
+                    panic!("no ACP response for request {id} within {RESPONSE_TIMEOUT:?}")
+                })
+                .unwrap_or_else(|| panic!("ACP frame channel closed before the response"));
             if frame.get("id") == Some(&id)
+                && (frame.get("result").is_some() || frame.get("error").is_some())
+            {
+                return frame;
+            }
+        }
+    }
+
+    /// Read the next frame, failing the battery after `RESPONSE_TIMEOUT`
+    /// instead of hanging it (the channel stays open, so `recv()` alone
+    /// would await indefinitely).
+    pub(super) async fn next_frame(&mut self) -> serde_json::Value {
+        tokio::time::timeout(RESPONSE_TIMEOUT, self.frames.recv())
+            .await
+            .unwrap_or_else(|_| panic!("no ACP frame within {RESPONSE_TIMEOUT:?}"))
+            .unwrap_or_else(|| panic!("ACP frame channel closed"))
+    }
+
+    /// Read frames until the response (result or error) carrying `id`.
+    pub(super) async fn response(&mut self, id: &serde_json::Value) -> serde_json::Value {
+        loop {
+            let frame = self.next_frame().await;
+            if frame.get("id") == Some(id)
                 && (frame.get("result").is_some() || frame.get("error").is_some())
             {
                 return frame;
@@ -336,5 +430,4 @@ impl AcpBed {
             .await
             .get_entries()
     }
-
 }

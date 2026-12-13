@@ -406,7 +406,7 @@ async fn build_session_manager_with_lease(
         // writes it (the fresh-session rule): another process resuming
         // the new file can never become a second writer while this
         // engine appends — the source was only read, never leased.
-        return Ok(lease_fresh_manager(manager));
+        return Ok(lease_fresh_manager(manager).await);
     }
     // main.ts `explicitCwdOverride`: with --cwd, the flag's directory wins
     // over the stored session cwd on resume.
@@ -416,7 +416,7 @@ async fn build_session_manager_with_lease(
             .map_err(|error| render_selector_error(&error))?;
         return match resolved {
             ResolvedSession::Path(path) | ResolvedSession::Local(path) => {
-                let lease = lease_session_file(&path, LeaseFailure::Required)?;
+                let lease = lease_session_file(&path, LeaseFailure::Required).await?;
                 // A failed open's early return drops the lease (released),
                 // never leaving an orphaned hold behind.
                 let manager =
@@ -439,22 +439,22 @@ async fn build_session_manager_with_lease(
         let most_recent = find_most_recent_session_for_cwd(&session_dir, &cwd);
         return match most_recent {
             Some(path) => {
-                let lease = lease_session_file(&path, LeaseFailure::Required)?;
+                let lease = lease_session_file(&path, LeaseFailure::Required).await?;
                 let manager =
                     open_session_file(&path, &session_dir, &cwd, explicit_cwd_override).await?;
                 Ok((manager, lease))
             }
-            None => Ok(fresh_session_with_lease(&cwd, &session_dir)),
+            None => Ok(fresh_session_with_lease(&cwd, &session_dir).await),
         };
     }
-    Ok(fresh_session_with_lease(&cwd, &session_dir))
+    Ok(fresh_session_with_lease(&cwd, &session_dir).await)
 }
 
 /// Build a FRESH persisted manager and lease its eagerly selected file
 /// before the engine can write it (the replacement `New` path's rule —
 /// TS leases the freshly created session too, `acquireReplacementLease`):
 /// another process can never claim the first lease while this one writes.
-fn fresh_session_with_lease(
+async fn fresh_session_with_lease(
     cwd: &std::path::Path,
     session_dir: &std::path::Path,
 ) -> (
@@ -462,7 +462,7 @@ fn fresh_session_with_lease(
     Option<uh_daemon::lease::SessionLease>,
 ) {
     let manager = uh_core::session::manager::SessionManager::persisted(cwd, session_dir);
-    lease_fresh_manager(manager)
+    lease_fresh_manager(manager).await
 }
 
 /// How an acquisition failure is handled.
@@ -486,12 +486,32 @@ enum LeaseFailure {
 /// Acquire, not observe: a probe leaves a window where a daemon worker (or
 /// another CLI) acquires the lease after the check and before this open, so
 /// two writers end up on one file.
-fn lease_session_file(
+async fn lease_session_file(
     session_path: &std::path::Path,
     on_failure: LeaseFailure,
 ) -> Result<Option<uh_daemon::lease::SessionLease>, String> {
     let agent_dir = crate::config::get_agent_dir();
-    match uh_daemon::lease::acquire_runtime_session_lease(session_path, &agent_dir) {
+    let path = session_path.to_path_buf();
+    // The acquire sweeps the lease table, takes the guard and may wait out a
+    // slow holder (file I/O and sleeps): keep it off the async worker.
+    let acquired = match tokio::task::spawn_blocking(move || {
+        uh_daemon::lease::acquire_runtime_session_lease(&path, &agent_dir)
+    })
+    .await
+    {
+        Ok(acquired) => acquired,
+        Err(error) => {
+            let message = format!("session lease task failed: {error}");
+            if matches!(on_failure, LeaseFailure::BestEffort) {
+                crate::stderr_line(&format!(
+                    "unharnessed: could not lease the fresh session file: {message}"
+                ));
+                return Ok(None);
+            }
+            return Err(message);
+        }
+    };
+    match acquired {
         Ok(lease) => Ok(Some(lease)),
         Err(error) => match on_failure {
             LeaseFailure::BestEffort => {
@@ -526,17 +546,19 @@ fn lease_session_file(
 /// runtime acquire the resume path and the daemon's replacement `New` arm
 /// share — `acquire_session_lease` answers `Ok(None)` whenever the env gate
 /// is unset, so it would leave production fresh sessions unleased.
-fn lease_fresh_manager(
+async fn lease_fresh_manager(
     manager: uh_core::session::manager::SessionManager,
 ) -> (
     uh_core::session::manager::SessionManager,
     Option<uh_daemon::lease::SessionLease>,
 ) {
-    let lease = manager.get_session_file().and_then(|path| {
-        lease_session_file(path, LeaseFailure::BestEffort)
+    let lease = match manager.get_session_file() {
+        Some(path) => lease_session_file(path, LeaseFailure::BestEffort)
+            .await
             .ok()
-            .flatten()
-    });
+            .flatten(),
+        None => None,
+    };
     (manager, lease)
 }
 

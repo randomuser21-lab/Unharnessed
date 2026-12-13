@@ -1,8 +1,14 @@
 use super::{
     history, json, typed_query, Agent, Came, Chat, KeyCode, KeyEvent, KeyModifiers, Launch,
-    Leaving, Session, Stage, EXIT_WAIT,
+    Leaving, Session, Stage, Told, Value, CLOSE_WAIT, EXIT_WAIT,
 };
 use crate::history::History;
+use std::time::Instant;
+
+/// `session/close` (`crates/uh-daemon/src/acp/handler.rs`): the conversation
+/// is left on purpose, so the agent flushes its kernel snapshot and fences the
+/// session before anything else happens to it.
+const CLOSE: &str = "session/close";
 
 impl Session {
     /// An agent starts with `args`: the session's, from now on.
@@ -30,21 +36,70 @@ impl Session {
         }
     }
 
-    /// The session's agent is let go of: its input closes, it saves its
-    /// kernel and exits, on a thread of its own; until then it holds its
-    /// conversation.
+    /// The session's agent is let go of: it is asked to close the conversation
+    /// first, then its input closes, it saves its kernel and exits, on a thread
+    /// of its own; until then it holds its conversation.
     pub(super) fn let_go(&mut self) {
-        let Some(agent) = self.agent.take() else {
-            return;
+        let waited = if std::mem::replace(&mut self.closing, true) {
+            Vec::new()
+        } else {
+            self.close()
         };
-        let held = (self.chat.saved.as_ref()).map(|(id, _)| id.clone());
-        let (run, tell) = (self.run, self.tell.clone());
-        let thread = std::thread::spawn(move || {
-            let saved = agent.stop(EXIT_WAIT).is_some();
-            let _ = tell.send(Came::Left(run));
-            saved
-        });
-        self.leaving.push(Leaving { run, held, thread });
+        self.closing = false;
+        if let Some(agent) = self.agent.take() {
+            let held = (self.chat.saved.as_ref()).map(|(id, _)| id.clone());
+            let (run, tell) = (self.run, self.tell.clone());
+            let thread = std::thread::spawn(move || {
+                let saved = agent.stop(EXIT_WAIT).is_some();
+                let _ = tell.send(Came::Left(run));
+                saved
+            });
+            self.leaving.push(Leaving { run, held, thread });
+        }
+        // What came while the answer was waited for is taken now, once this
+        // agent is no longer the session's: a frame was the leaving
+        // conversation's and a key was for the menu that is gone (both are
+        // dropped), what else belongs to the session and would be lost
+        // otherwise — an agent let go of that exited, the folder listed, the
+        // clipboard read.
+        for came in waited {
+            if !matches!(came, Came::Screen(_) | Came::Agent(_, Told::Frame(_))) {
+                let _ = self.take(came);
+            }
+        }
+    }
+
+    /// The open conversation is closed on purpose — another one opens, or the
+    /// screen is left: the agent is asked to close it, and its answer is waited
+    /// for, bounded. Until now the client closed the agent's input at once and
+    /// killed it after `EXIT_WAIT`, which is how a kernel snapshot was lost; an
+    /// agent that does not answer in `CLOSE_WAIT` is left as it always was, so
+    /// this wait can never park the screen or the exit. Answers what came while
+    /// the answer was waited for, for `let_go` to take once the agent is no
+    /// longer the session's.
+    fn close(&mut self) -> Vec<Came> {
+        let mut waited = Vec::new();
+        let Some(session) = self.open().map(ToOwned::to_owned) else {
+            return waited;
+        };
+        if self.agent.is_none() {
+            return waited;
+        }
+        let id = self.ask(CLOSE, &json!({ "sessionId": session }));
+        let deadline = Instant::now() + CLOSE_WAIT;
+        while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+            match self.comes.recv_timeout(left) {
+                // The answer ends the wait.
+                Ok(Came::Agent(_, Told::Frame(frame)))
+                    if frame.get("id").and_then(Value::as_i64) == Some(id) =>
+                {
+                    return waited;
+                }
+                Ok(came) => waited.push(came),
+                Err(_) => break,
+            }
+        }
+        waited
     }
 
     /// An agent let go of has exited: the conversation that waited for it starts.
@@ -57,13 +112,25 @@ impl Session {
         let held =
             |id: &String| (self.leaving.iter()).any(|leaving| leaving.held.as_ref() == Some(id));
         if !saved {
-            // Killed before it saved its kernel: the conversation that waited
-            // for it must not open on a kernel that was never written.
+            // Killed before it saved its kernel: a conversation that waited
+            // for it must not open on a kernel that was never written. The
+            // session waited for that agent and has none left, so it goes on
+            // with a new chat (what waits in the message box comes back to
+            // it) rather than wait for a conversation that will never come.
+            let waited = self
+                .next
+                .as_ref()
+                .is_some_and(|(id, _)| leaving.held.as_ref() == Some(id));
             let now = self.now();
-            self.chat.told(
-                now,
-                "The conversation that was waiting was not opened: the agent did not save its kernel.",
-            );
+            if waited {
+                self.turn_to(None);
+                self.chat.told(
+                    now,
+                    "The conversation that was waiting was not opened: the agent did not save its kernel. This is a new chat.",
+                );
+            } else {
+                self.chat.told(now, "The agent did not save its kernel.");
+            }
             return;
         }
         if self.next.as_ref().is_some_and(|(id, _)| !held(id)) {
@@ -133,6 +200,11 @@ impl Session {
     pub(super) fn toggle_todo(&mut self) {
         let ui = &mut self.desk.ui;
         ui.todo = !ui.todo;
+        // Opened: it shows the plan as it stands now, whatever was read
+        // when it was last open.
+        if ui.todo {
+            self.chat.plan.opened();
+        }
         (ui.pick, ui.slash, ui.menu) = (None, None, None);
     }
 
@@ -151,7 +223,10 @@ impl Session {
     /// The folder's saved conversations are asked for, now or once the session is open.
     pub(super) fn relist(&mut self) {
         if self.open().is_some() {
-            self.ask("session/list", &json!({ "cwd": self.start.cwd }));
+            let id = self.ask("session/list", &json!({ "cwd": self.start.cwd }));
+            // What it asks: the folder's saved ones, for the history screen —
+            // recorded with its id, not inferred from its `cwd` later.
+            self.chat.listing(id);
         } else {
             self.owed = true;
         }
@@ -201,8 +276,6 @@ impl Session {
         let ended = history.query.caret() == history.query.text().len();
         match key.code {
             KeyCode::Char('q') if ctrl => return false,
-            // What opened the screen closes it.
-            KeyCode::Char('r') if ctrl => self.desk.ui.history = None,
             KeyCode::Esc | KeyCode::Char('c') if key.code == KeyCode::Esc || ctrl => {
                 if history.asking.take().is_some() {
                 } else if !history.query.is_empty() {

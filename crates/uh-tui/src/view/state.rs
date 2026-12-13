@@ -140,18 +140,15 @@ pub(crate) struct Ui {
     pub hover: Option<Fold>,
     /// The saved conversations' screen, while it does.
     pub history: Option<History>,
+    /// The agent's skills panel is open over the conversation (`/skills`).
+    pub skills: bool,
     /// The menu open over the message box: the models, or the reasoning effort.
     pub pick: Option<Pick>,
-    /// The read-only plan panel is open over the conversation (`/todo`, Ctrl+Y).
+    /// The read-only plan panel is open over the conversation (`/todo`).
     pub todo: bool,
     /// When the effort's track last moved, and the level it moved from
     /// (`None`: it opened, and fills from nothing).
     pub slid: Option<(f64, Option<usize>)>,
-    /// The screen is a live session's: an `@` in the message box opens the
-    /// folder's files, the session's options can be set (the bar's model
-    /// and effort open their menus), and its conversation left for another
-    /// (the wordmark's row leads to a new one and to the saved ones).
-    pub live: bool,
     /// What the pointer is on, of what a click acts on.
     pub over: Option<Spot>,
     /// The screen's own clock, in seconds: what the user moves follows it.
@@ -185,10 +182,10 @@ impl Default for Ui {
             top: None,
             hover: None,
             history: None,
+            skills: false,
             pick: None,
             todo: false,
             slid: None,
-            live: false,
             over: None,
             wall: 0.0,
             clock: 0,

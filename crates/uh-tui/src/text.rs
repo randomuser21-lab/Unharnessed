@@ -185,13 +185,22 @@ pub(crate) fn one_line(text: &str) -> String {
 #[must_use]
 pub(crate) fn clean(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
+    clean_into(&mut out, text);
+    out
+}
+
+/// The same, onto the end of `out`: a text is cleaned whole every time, as a
+/// streaming answer is once a frame, so nothing carries from one cleaning to
+/// the next. What `out` holds before it is taken as the line the text starts
+/// on: a carriage return rewrites it, a tab lands on the columns after it.
+pub(crate) fn clean_into(out: &mut String, text: &str) {
     let mut chars = text.chars().peekable();
+    // Where the line being written starts in `out`, and the characters it
+    // holds: a carriage return rewrites the one, a tab counts from the other.
+    let mut line = out.len();
+    let mut column = 0;
     // A carriage return seen, not followed by a line feed so far.
     let mut returned = false;
-    // The line being written: where it starts in `out`, and how many
-    // characters it holds so far.
-    let mut line = 0;
-    let mut column = 0;
     while let Some(ch) = chars.next() {
         if ch == '\r' {
             returned = true;
@@ -216,7 +225,11 @@ pub(crate) fn clean(text: &str) -> String {
                     column += 1;
                 }
             }
-            '\u{1b}' => skip_escape(&mut chars),
+            // What follows an ESC is read to its end; a text that ends inside
+            // one drops the sequence with it.
+            '\u{1b}' => {
+                skip_escape(&mut chars);
+            }
             // The C0 and C1 controls, and what reorders or hides text.
             '\u{0}'..='\u{1f}'
             | '\u{7f}'..='\u{9f}'
@@ -229,38 +242,44 @@ pub(crate) fn clean(text: &str) -> String {
             }
         }
     }
-    out
 }
 
 /// What follows an ESC, to its end: a CSI sequence, a string (OSC, DCS and
-/// the like, closed by BEL or ESC \), or a two- or three-character escape.
-fn skip_escape(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
-    match chars.next() {
-        Some('[') => {
+/// the like, closed by BEL or ESC \\), or a two- or three-character escape.
+/// `None` when the text ran out first: what it read goes with it.
+fn skip_escape(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option<()> {
+    match chars.next()? {
+        '[' => {
             for ch in chars.by_ref() {
                 if ('\u{40}'..='\u{7e}').contains(&ch) {
-                    break;
+                    return Some(());
                 }
             }
+            None
         }
-        Some(']' | 'P' | 'X' | '^' | '_') => {
+        ']' | 'P' | 'X' | '^' | '_' => {
             while let Some(ch) = chars.next() {
                 if ch == '\u{7}' {
-                    break;
+                    return Some(());
                 }
                 if ch == '\u{1b}' {
-                    if chars.peek() == Some(&'\\') {
-                        chars.next();
+                    // Either it ends the string, or it starts `ESC \\`.
+                    match chars.peek() {
+                        Some('\\') => {
+                            chars.next();
+                            return Some(());
+                        }
+                        Some(_) => return Some(()),
+                        None => return None,
                     }
-                    break;
                 }
             }
+            None
         }
         // A character set's designation: one more character.
-        Some('(' | ')' | '*' | '+' | '#' | '%' | ' ') => {
-            chars.next();
-        }
-        _ => {}
+        '(' | ')' | '*' | '+' | '#' | '%' | ' ' => chars.next().map(|_| ()),
+        // A two-character escape, whole.
+        _ => Some(()),
     }
 }
 
@@ -269,34 +288,7 @@ fn skip_escape(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
 /// out; those that start a line stay (an indent).
 #[must_use]
 pub(crate) fn wrap(glyphs: Vec<Glyph>, width: usize) -> Vec<Vec<Glyph>> {
-    if width == 0 {
-        return Vec::new();
-    }
-    let mut rows = Rows {
-        width,
-        done: Vec::new(),
-        row: Vec::new(),
-        used: 0,
-        spaces: Vec::new(),
-        word: Vec::new(),
-        first: true,
-    };
-    for glyph in glyphs {
-        if glyph.is_break() {
-            rows.place();
-            rows.end_row();
-            rows.spaces.clear();
-            rows.first = true;
-        } else if glyph.is_space() {
-            rows.place();
-            rows.spaces.push(glyph);
-        } else {
-            rows.word.push(glyph);
-        }
-    }
-    rows.place();
-    rows.end_row();
-    rows.done
+    broken(glyphs, width, false)
 }
 
 /// The rows [`wrap`] builds.
@@ -359,31 +351,48 @@ impl Rows {
 /// line break: code keeps its columns.
 #[must_use]
 pub(crate) fn wrap_hard(glyphs: Vec<Glyph>, width: usize) -> Vec<Vec<Glyph>> {
+    broken(glyphs, width, true)
+}
+
+/// The rows of both: broken at a word's end, or, `hard`, wherever a row is
+/// full.
+fn broken(glyphs: Vec<Glyph>, width: usize, hard: bool) -> Vec<Vec<Glyph>> {
     if width == 0 {
         return Vec::new();
     }
-    let mut rows = Vec::new();
-    let mut row = Vec::new();
-    let mut used = 0;
+    let mut rows = Rows {
+        width,
+        done: Vec::new(),
+        row: Vec::new(),
+        used: 0,
+        spaces: Vec::new(),
+        word: Vec::new(),
+        first: true,
+    };
     for glyph in glyphs {
-        if glyph.is_break() {
-            rows.push(std::mem::take(&mut row));
-            used = 0;
-            continue;
+        if hard {
+            if glyph.is_break() {
+                rows.end_row();
+            } else {
+                rows.push(glyph);
+            }
+        } else if glyph.is_break() {
+            rows.place();
+            rows.end_row();
+            rows.spaces.clear();
+            rows.first = true;
+        } else if glyph.is_space() {
+            rows.place();
+            rows.spaces.push(glyph);
+        } else {
+            rows.word.push(glyph);
         }
-        let cells = usize::from(glyph.width);
-        if cells > width {
-            continue;
-        }
-        if used + cells > width {
-            rows.push(std::mem::take(&mut row));
-            used = 0;
-        }
-        used += cells;
-        row.push(glyph);
     }
-    rows.push(row);
-    rows
+    if !hard {
+        rows.place();
+    }
+    rows.end_row();
+    rows.done
 }
 
 /// `glyphs` on one row of at most `width` cells: cut, with an ellipsis, when
@@ -446,6 +455,15 @@ mod tests {
             ("x\n\ty", "x\n    y"),
             ("a\u{7}b\u{0}c\u{9b}d\u{7f}e", "abcde"),
             ("a\u{202e}b\u{feff}c", "abc"),
+            // A sequence, a return, a designation and a tab in one text.
+            (
+                "\u{1b}[38;5;196mx\u{1b}]8;;file:///a\u{1b}\\y\u{7}z\r\u{1b}(0w\t漢v",
+                "w   漢v",
+            ),
+            (
+                "one\r\ntwo\rthree\tfour\n\u{1b}[1;1Hfive",
+                "one\nthree   four\nfive",
+            ),
         ] {
             assert_eq!(clean(dirty), clean_text, "{dirty:?}");
         }

@@ -15,7 +15,6 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use serde::Serialize;
 use serde_json::{json, Value};
 
 use crate::provider_auth::ProviderCatalog;
@@ -38,25 +37,7 @@ pub(super) struct Providers {
     catalog_changes: Arc<tokio::sync::Notify>,
 }
 
-/// One provider row as the client shows it.
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct ProviderEntry {
-    id: String,
-    name: String,
-    /// A usable credential for this provider exists in the configuration.
-    connected: bool,
-    /// A local server's address and models, from models.toml.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    local: Option<LocalEntry>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct LocalEntry {
-    base_url: String,
-    models: Vec<String>,
-}
+use uh_types::acp::types::{LocalEntry, ProviderEntry};
 
 impl Providers {
     pub(super) fn new(catalog: Arc<ProviderCatalog>, agent_dir: PathBuf) -> Self {

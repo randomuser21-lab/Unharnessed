@@ -1,14 +1,20 @@
 use super::{
-    io, message, Came, Click, Cow, Duration, Event, Instant, KeyEventKind, MouseEvent,
-    MouseEventKind, PathBuf, Phase, Pick, Receiver, RecvTimeoutError, Session, SystemTime, Told,
+    io, message, Came, Click, Cow, Duration, Event, Instant, Job, KeyEventKind, MouseEvent,
+    MouseEventKind, PathBuf, Phase, Pick, RecvTimeoutError, Session, SystemTime, Told,
     TryRecvError, BATCH, FRAME, FRAME_LEAST, IDLE, SAID, SETTLE,
 };
 
 impl Session {
     /// Something came; answers whether the session goes on.
     pub(super) fn take(&mut self, came: Came) -> bool {
-        // Every arrival draws at once: a key must show as it is typed.
-        self.fresh = true;
+        // What the user did is drawn at once: a key must show as it is typed.
+        // A frame of an agent's answer is not: it changes what is on the
+        // screen, but the pace (`FRAME`) is what decides when that is laid
+        // out, so an answer arriving sixty chunks a second cannot make the
+        // loop draw sixty times a second. `stirred` below keeps the pace on it.
+        if !matches!(came, Came::Agent(_, Told::Frame(_))) {
+            self.fresh = true;
+        }
         // Only a Screen key or a paste into the message box is input alone;
         // the rest changes what the screen holds, so it keeps the pace of
         // what moves after it. A mouse does too: `moving` covers a click
@@ -33,6 +39,7 @@ impl Session {
             Came::Left(run) => self.left(run),
             Came::Files(files) => self.listed(files),
             Came::Clip(read, asked, at) => self.clipped(read, asked, at),
+            Came::Images(read) => self.attach(read),
             Came::Gone => return false,
         }
         if content {
@@ -44,7 +51,11 @@ impl Session {
     /// The mouse: over the models' menu the wheel moves its rows; a click
     /// beside an open menu closes it. Answers whether the session goes on.
     pub(super) fn mouse(&mut self, mouse: MouseEvent) -> bool {
-        if let Some(Pick::Models(models)) = &mut self.desk.ui.pick {
+        let models = match &mut self.desk.ui.pick {
+            Some(Pick::Models(models)) => Some(models),
+            _ => None,
+        };
+        if let Some(models) = models {
             let by = match mouse.kind {
                 MouseEventKind::ScrollUp => -3,
                 MouseEventKind::ScrollDown => 3,
@@ -61,7 +72,6 @@ impl Session {
             Some(Click::Spot(spot)) => return self.spot(spot),
             Some(Click::Away) => self.desk.ui.pick = None,
             Some(Click::Edit(turn)) => self.edit(turn),
-            Some(Click::Copy(text)) => crate::clipboard::write(&text),
             Some(Click::Fold(_)) | None => {}
         }
         true
@@ -85,13 +95,19 @@ impl Session {
             models.searched();
         } else {
             ui.pick = None;
-            // Files dropped on the terminal come as their paths: the images among them join the message.
+            // Files dropped on the terminal come as their paths: the images
+            // among them join the message, read off the loop.
             let home = std::env::var_os("HOME").map(PathBuf::from);
             match message::images(text, home.as_deref()) {
                 Some(paths) => {
                     let shrinks = self.shrinks();
-                    let read = paths.iter().map(|path| message::read(path, shrinks));
-                    self.attach(read.collect());
+                    if !self.read_images(Job::Paths(paths, shrinks)) {
+                        let now = self.now();
+                        self.chat.told(
+                            now,
+                            "Too many images are waiting to be read: this one was not attached.",
+                        );
+                    }
                 }
                 // Cmd+V on an image alone: the terminal pastes the text it found, none.
                 None if text.is_empty() => self.clip(None),
@@ -102,11 +118,10 @@ impl Session {
     }
 
     /// The session on the screen, until the user leaves.
-    pub(super) fn play(
-        &mut self,
-        terminal: &mut ratatui::DefaultTerminal,
-        comes: &Receiver<Came>,
-    ) -> io::Result<()> {
+    pub(super) fn play(&mut self, terminal: &mut ratatui::DefaultTerminal) -> io::Result<()> {
+        // When the last frame was drawn, in `now`'s seconds: negative until one
+        // is, so that the first frame of the session is drawn at once.
+        let mut drawn_at = -1.0;
         loop {
             self.tick();
             let now = self.now();
@@ -115,15 +130,27 @@ impl Session {
             // the wait until it turns: two `now` calls per idle loop is one
             // syscall too many.
             let wall = SystemTime::now();
-            let clock = (wall.duration_since(SystemTime::UNIX_EPOCH))
-                .map_or(0, |since| since.as_secs().cast_signed());
+            // The clock is drawn on the saved conversations screen alone
+            // (`history.rs` dates its rows with it): while it is closed, a
+            // second that turned changes nothing on the screen, so the loop
+            // neither reads it nor lays a frame out for it.
+            let clock = self.desk.ui.history.is_some().then(|| {
+                (wall.duration_since(SystemTime::UNIX_EPOCH))
+                    .map_or(0, |since| since.as_secs().cast_signed())
+            });
             // A second that turned since the last draw is the only thing
             // that can change the screen while nothing is lively.
-            let turned = self.drawn_clock != Some(clock);
-            self.drawn_clock = Some(clock);
-            self.desk.ui.clock = clock;
-            // The saved conversations are being read: their screen says so, turning.
-            let reading = self.desk.ui.history.is_some() && self.chat.history.is_none();
+            let turned = clock.is_some_and(|clock| self.drawn_clock != Some(clock));
+            self.drawn_clock = clock;
+            if let Some(clock) = clock {
+                self.desk.ui.clock = clock;
+            }
+            // The saved conversations are being read: their screen says so,
+            // turning. Only until the agent answered: a read that failed is
+            // over too, and the screen says why it did.
+            let reading = self.desk.ui.history.is_some()
+                && self.chat.history.is_none()
+                && self.chat.history_error.is_none();
             // A command left running breathes on the panel, and so does an
             // keep moving with no agent working, but a slow
             // breath needs only the old idle pace, not a full frame rate.
@@ -139,24 +166,52 @@ impl Session {
                 || reading
                 || self.chat.busy()
                 || now - self.stirred < SETTLE;
+            // What is moving is drawn at its pace and no oftener: an arrival
+            // that only adds text to an answer must not pull the next frame
+            // forward, or the loop draws at the agent's event rate instead of
+            // the pace it names. What the user did is drawn at once either way.
+            let pace = if breathing {
+                Duration::from_millis(IDLE)
+            } else if animated {
+                Duration::from_millis(FRAME)
+            } else {
+                Duration::ZERO
+            };
+            let due = !pace.is_zero() && now - drawn_at >= pace.as_secs_f64();
             // No rebuild when nothing moved: the diff in `draw` already kept
             // unchanged frames off the terminal, now it also keeps the whole
             // screen from being laid out four times for one visible change.
-            if self.fresh || turned || animated {
-                self.desk.draw(terminal, &self.chat, now)?;
+            if self.fresh || turned || due {
+                // From when this frame *began*: a frame that costs 40 ms must
+                // not put the next one 140 ms after it. What a frame costs is
+                // the pace's business only when it costs more than the pace.
+                drawn_at = now;
+                self.desk.draw(terminal, &mut self.chat, now)?;
             }
             // The frame a key or a paste asked for is drawn; only what
             // changes the screen keeps the pace after it.
             self.fresh = false;
             let drawn = Instant::now();
-            let wait = if breathing {
-                Duration::from_millis(IDLE)
-            } else if animated {
-                Duration::from_millis(FRAME)
+            let wait = if pace.is_zero() {
+                // Nothing is moving: only a second can change the screen, and
+                // only the saved conversations screen draws one. Else the next
+                // thing that changes it is an event, so the loop waits long.
+                if self.desk.ui.history.is_some() {
+                    Self::next_tick(wall)
+                } else {
+                    Duration::from_secs(3600)
+                }
+            } else if due {
+                // The frame was drawn just now; the next is a pace away.
+                pace
             } else {
-                Self::next_tick(wall)
+                // Not due yet: wake when it is, or sooner if something comes.
+                // Waiting the whole pace here would put the next frame a whole
+                // pace past the deadline it already missed.
+                let left = pace.as_secs_f64() - (now - drawn_at);
+                Duration::from_secs_f64(left.max(0.001))
             };
-            match comes.recv_timeout(wait) {
+            match self.comes.recv_timeout(wait) {
                 Ok(came) => {
                     if !self.take(came) {
                         return Ok(());
@@ -173,14 +228,14 @@ impl Session {
             // drains without a syscall per frame.
             let deadline = drawn + Duration::from_millis(FRAME_LEAST);
             for _ in 0..BATCH {
-                let came = match comes.try_recv() {
+                let came = match self.comes.try_recv() {
                     Ok(came) => came,
                     Err(TryRecvError::Empty) => {
                         let left = deadline.saturating_duration_since(Instant::now());
                         if left.is_zero() {
                             break;
                         }
-                        match comes.recv_timeout(left) {
+                        match self.comes.recv_timeout(left) {
                             Ok(came) => came,
                             Err(_) => break,
                         }

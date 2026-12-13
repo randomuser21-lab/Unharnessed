@@ -8,13 +8,17 @@
 //! for
 //! now: one prompt at a time, the messages sent into its turn, the turns
 //! the agent starts on its own, a saved conversation coming back, where
-//! the conversation was compacted. A new agent is a new conversation: it
-//! starts again from nothing when one says who the client is (`initialize`).
+//! the conversation was compacted. A new agent is a new conversation, and so
+//! is a session that opens: it starts again from nothing when one begins
+//! (`anew`, or `Session::begin` for a fresh agent) — never because a frame was
+//! sent.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use serde_json::Value;
+
+use uh_types::acp::meta::{UnharnessedTuiMeta, UNHARNESSED_TUI_NAMESPACE};
 
 use crate::history::{self, Saved};
 use crate::json::why;
@@ -25,28 +29,28 @@ use crate::models::{self, Model};
 use crate::motion::{Wave, THOUGHT_COOL, WAVE_FADE};
 use crate::providers::Providers;
 use crate::settings::Settings;
+use crate::skills::Skills;
 use crate::slash::{self, Command};
-use crate::text::clean;
+use crate::text::{clean, clean_into};
 
 /// A message into the running turn (`crates/uh-daemon/src/acp/steer.rs`).
 pub(crate) const STEER: &str = "_unharnessed/session/steer";
 /// What stops a command the agent left running (`crates/uh-daemon/src/acp/kernel.rs`).
 pub(crate) const KILL: &str = "_unharnessed/kernel/kill";
-/// Where a prompt says, for this screen, that the user did not write it
-/// (a button sent it): it shows no message.
-pub(crate) const QUIET: &str = "/params/_meta/unharnessedTui/quiet";
 /// Takes the conversation back to before a prompt, to send it again
 /// changed (`crates/uh-daemon/src/acp/rewind.rs`).
 pub(crate) const REWIND: &str = "_unharnessed/session/rewind";
-/// Where a prompt names its images, for this screen: the agent takes their
-/// bytes only.
-const NAMES: &str = "/_meta/unharnessedTui/images";
-
-/// What a prompt with images carries beside its blocks (`_meta`): their names.
+/// What a prompt with images carries beside its blocks (`_meta`): their names,
+/// in the client's own namespace.
 #[must_use]
 pub(crate) fn named(images: &[Attached]) -> Value {
-    let names: Vec<&str> = images.iter().map(|image| image.name.as_str()).collect();
-    serde_json::json!({ "unharnessedTui": { "images": names } })
+    let names: Vec<String> = images.iter().map(|image| image.name.clone()).collect();
+    serde_json::json!({
+        UNHARNESSED_TUI_NAMESPACE: UnharnessedTuiMeta {
+            images: Some(names),
+            side: None,
+        }
+    })
 }
 
 /// How long before it came a saved conversation is dated: it happened
@@ -59,12 +63,12 @@ const WAVE_KEEP: f64 = WAVE_FADE + THOUGHT_COOL;
 /// A text as it streams in.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Stream {
-    /// As it came.
-    raw: String,
+    /// What came, as it came: cleaned again whole each frame.
+    rest: String,
     /// Clean, as shown.
     pub text: String,
     pub wave: Wave,
-    /// The raw text has not been cleaned since the last chunk.
+    /// The rest has not been cleaned since the last chunk.
     stale: bool,
     /// When the last chunk came, until the frame settles it.
     pending: Option<f64>,
@@ -72,19 +76,21 @@ pub(crate) struct Stream {
 
 impl Stream {
     fn push(&mut self, now: f64, chunk: &str) {
-        self.raw.push_str(chunk);
+        self.rest.push_str(chunk);
         self.stale = true;
         self.pending = Some(now);
     }
 
-    /// The chunks that came since the last frame, cleaned once: `clean` walks
-    /// the whole text, so it runs a frame at a time and not a chunk at a time.
+    /// The text that came, cleaned once a frame and not once a chunk: what is
+    /// drawn is what [`clean`] gives of the whole of it, however its chunks
+    /// were cut.
     fn settle(&mut self) {
         if !self.stale {
             return;
         }
         self.stale = false;
-        self.text = clean(&self.raw);
+        self.text.clear();
+        clean_into(&mut self.text, &self.rest);
         if let Some(now) = self.pending.take() {
             self.wave
                 .arrive(now, u32::try_from(self.text.len()).unwrap_or(u32::MAX));
@@ -106,6 +112,20 @@ pub(crate) enum Tone {
     Error,
 }
 
+/// What a tool call ran, as the wire says it: the daemon titles a Python
+/// cell `Python cell` and every other tool by its own name, and gives the
+/// call its ACP `kind`. What a run of cells reads on its one line comes
+/// from here, never from the title on screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Ran {
+    /// A Python cell: `ipython`, whose code is what it ran.
+    Python,
+    /// A command in the shell: `bash`, whose ACP kind is `execute`.
+    Command,
+    /// Another tool: a file read or written, an MCP server's own.
+    Other,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) enum Kind {
     /// The model's reasoning: when it started, and when it was over.
@@ -119,6 +139,8 @@ pub(crate) enum Kind {
         id: String,
         /// `Python cell`, or the tool's name.
         title: String,
+        /// What it ran, from the wire.
+        ran: Ran,
         status: ToolStatus,
         /// The cell's code, or the tool's input as JSON.
         input: String,
@@ -207,6 +229,24 @@ pub(crate) struct Turn {
 }
 
 impl Turn {
+    /// A turn at `now`, in `state`: every field a turn has before the site that
+    /// builds it says what only it knows.
+    pub(crate) fn new(now: f64, state: TurnState) -> Self {
+        Turn {
+            prompt: None,
+            images: Vec::new(),
+            rewind: None,
+            wake: None,
+            state,
+            items: Vec::new(),
+            at: now,
+            began: now,
+            ended: None,
+            side: false,
+            replayed: false,
+        }
+    }
+
     #[must_use]
     pub(crate) fn running(&self) -> bool {
         self.state == TurnState::Running
@@ -220,6 +260,14 @@ pub(crate) struct Usage {
     pub tokens: Option<u64>,
     /// The model's context window; 0 when unknown.
     pub window: u64,
+    /// The context's tokens past which a compaction runs on its own; absent
+    /// when automatic compaction is off. Nothing else on the screen says it.
+    pub compact_at: Option<u64>,
+    /// What the conversation has cost so far, in dollars, at the catalog's
+    /// prices (the replies and the compaction summaries).
+    pub cost: f64,
+    /// Dollars the provider's cache reads saved.
+    pub cache_saved: f64,
     /// The session's mean time-to-first-token, in ms; absent until a
     /// completed request measured it.
     pub avg_ttft_ms: Option<f64>,
@@ -232,6 +280,12 @@ pub(crate) struct Usage {
 enum Asked {
     Session,
     Prompt(usize),
+    /// The launch's `session/list`: which conversation the agent holds. Its
+    /// answer is the stage machine's (`Stage::Finding`), not the screen's.
+    Held,
+    /// A side question (`/btw`) being sent: the marker `sent` replaces with
+    /// `Prompt` once its turn starts.
+    Side,
     Steer,
     Tail(String),
     Preview(String),
@@ -282,11 +336,17 @@ pub(crate) struct Chat {
     /// it could not, or could not delete one.
     pub history: Option<Vec<Saved>>,
     pub history_error: Option<String>,
+    /// The agent that held this conversation is gone: nothing more can be
+    /// sent until a new chat starts one. Set with the notice that says it
+    /// stopped, cleared when a conversation begins (`anew`).
+    pub gone: bool,
     pub kernel: Kernel,
     /// The providers the agent can use, and the sign-in under way.
     pub providers: Providers,
-    /// The agent's settings, its MCP servers and its skills.
+    /// The agent's settings.
     pub settings: Settings,
+    /// The skills the agent resolves, and the toggles the screen makes.
+    pub skills: Skills,
     /// The turn the next going back cuts the conversation at, and how the
     /// last one went: the turn it cut at, or why it was refused.
     cut: Option<usize>,
@@ -297,6 +357,8 @@ pub(crate) struct Chat {
     /// it: its id and its file, either of which a saved-conversation
     /// launch takes.
     pub saved: Option<(String, String)>,
+    /// The plan panel's state, read on a signal rather than on a frame.
+    pub plan: crate::todo::Panel,
     /// A saved conversation is coming back: the agent replays its turns.
     loading: bool,
     /// The kernel came back with the saved variables: the next list of them is no news.
@@ -321,12 +383,18 @@ pub(crate) struct Chat {
     thinking: Option<(usize, usize)>,
     /// The compaction under way: its turn and its place there.
     compacting: Option<(usize, usize)>,
+    /// The last nudge the agent published, and the last forced compaction
+    /// turn: both are published as they stand, so only a change in them is
+    /// news in the conversation.
+    nudged: Option<(u64, String)>,
+    forced: Option<(Option<u64>, bool)>,
 }
 
 mod answer;
 mod flow;
 mod tools;
 mod update;
+mod wire;
 
 impl Chat {
     /// The active side question (`/btw`): the last turn, while it is one.
@@ -337,28 +405,71 @@ impl Chat {
             .map(|_| self.turns.len() - 1)
     }
 
+    /// A conversation begins: the screen keeps no turn of another one, and the
+    /// session the agent gave for it is not this one's. What was asked of the
+    /// agent itself — its settings, its providers, its commands, the folder's
+    /// saved conversations, the requests still waiting for an answer — is not a
+    /// conversation and stays, so this can run on an agent the screen has
+    /// already talked to. Idempotent: a screen with no conversation is already
+    /// so.
+    pub(crate) fn anew(&mut self) {
+        self.truncate_after(0);
+        self.usage = None;
+        self.model = None;
+        self.effort = None;
+        self.efforts.clear();
+        self.models.clear();
+        self.chosen = None;
+        self.maker = None;
+        self.session = None;
+        self.saved = None;
+        self.loading = false;
+        self.restored = false;
+        self.cut = None;
+        self.rewound = None;
+        self.steering.clear();
+        self.back.clear();
+        self.gone = false;
+        self.nudged = None;
+        self.forced = None;
+        self.plan = crate::todo::Panel::default();
+        // The panel shows what this session's kernel holds: another one's
+        // commands and variables are not this conversation's, and a new one
+        // says nothing until it runs something.
+        self.kernel = Kernel::default();
+    }
+
     /// Drop the trailing side turn(s); the main conversation is untouched.
     /// Answers whether one was there. A side turn is always the last row (a
-    /// normal message dismisses it first), so this truncates the tail and
-    /// forgets the ids that pointed past it.
+    /// normal message dismisses it first), so this truncates the tail.
     pub(crate) fn dismiss_side(&mut self) -> bool {
         let count = self.turns.iter().rev().take_while(|turn| turn.side).count();
         if count == 0 {
             return false;
         }
-        let first = self.turns.len() - count;
-        self.turns.truncate(first);
-        self.ids.retain(|_, turn| *turn < first);
-        if self.sent_turn.is_some_and(|turn| turn >= first) {
+        self.truncate_after(self.turns.len() - count);
+        true
+    }
+
+    /// The conversation is cut at `turn`: that turn and what came after it are
+    /// no longer in it, and no index of the screen points past the cut.
+    pub(super) fn truncate_after(&mut self, turn: usize) {
+        self.turns.truncate(turn);
+        self.ids.retain(|_, kept| *kept < turn);
+        let gone = |kept: &usize| *kept >= turn;
+        if self.sent_turn.as_ref().is_some_and(gone) {
             self.sent_turn = None;
         }
-        if self.live.is_some_and(|turn| turn >= first) {
+        if self.live.as_ref().is_some_and(gone) {
             self.live = None;
         }
+        if self.thinking.is_some_and(|(kept, _)| kept >= turn) {
+            self.thinking = None;
+        }
+        if self.compacting.is_some_and(|(kept, _)| kept >= turn) {
+            self.compacting = None;
+        }
         self.streaming = None;
-        self.thinking = None;
-        self.compacting = None;
-        true
     }
 }
 
@@ -371,6 +482,10 @@ fn compacts(turn: &Turn) -> bool {
 /// What a prompt's blocks say, as the user wrote it: its text, without
 /// the links that go with it, and its images, each by the name the
 /// prompt gives it beside its blocks.
+///
+/// The blocks are the user's own JSON (`parse_prompt_blocks` in the contract
+/// splits them for the agent's side, and drops the per-image names this screen
+/// shows), so they are read as they came.
 fn message(params: Option<&Value>) -> Message {
     let blocks = || {
         (params.and_then(|params| params.get("prompt")))
@@ -382,8 +497,14 @@ fn message(params: Option<&Value>) -> Message {
         .filter(|block| block.get("type").and_then(Value::as_str) == Some("text"))
         .filter_map(|block| block.get("text").and_then(Value::as_str))
         .collect();
-    let names = params.and_then(|params| params.pointer(NAMES));
-    let name = |at: usize| names?.get(at)?.as_str();
+    let names = params.map_or_else(Vec::new, |params| {
+        (params.get("_meta"))
+            .and_then(|meta| meta.get(UNHARNESSED_TUI_NAMESPACE))
+            .and_then(|tui| serde_json::from_value::<UnharnessedTuiMeta>(tui.clone()).ok())
+            .and_then(|tui| tui.images)
+            .unwrap_or_default()
+    });
+    let name = |at: usize| names.get(at).map(String::as_str);
     let images = blocks()
         .filter(|block| block.get("type").and_then(Value::as_str) == Some("image"))
         .enumerate()
@@ -415,17 +536,34 @@ mod tests {
     fn turn(prompt: &str) -> Turn {
         Turn {
             prompt: Some(prompt.to_string()),
-            images: Vec::new(),
-            rewind: None,
-            wake: None,
-            state: TurnState::Running,
-            items: Vec::new(),
-            at: 0.0,
-            began: 0.0,
-            ended: None,
-            side: false,
-            replayed: false,
+            ..Turn::new(0.0, TurnState::Running)
         }
+    }
+
+    // A record nothing can answer is kept for the life of the agent, and the
+    // map grows with every turn that ends before its steer is answered. Both
+    // cases are invisible on screen, so they are checked here: a steer past
+    // its turn goes, a listing that can still answer stays, and a dead agent
+    // -- which answers nothing -- leaves no record at all.
+    #[test]
+    fn a_request_nothing_can_answer_leaves_no_record() {
+        let mut chat = Chat::default();
+        chat.turns.push(turn("one"));
+        chat.asked.insert(1, Asked::Steer);
+        chat.asked.insert(2, Asked::History);
+        chat.end(0.0, 0, TurnState::Done);
+        assert!(
+            !chat.asked.contains_key(&1),
+            "a steer whose turn ended has no answer left"
+        );
+        assert!(
+            chat.asked.contains_key(&2),
+            "a listing can answer after a turn ends"
+        );
+
+        chat.asked.insert(3, Asked::Steer);
+        chat.stopped(1.0, "the agent went", &[]);
+        assert!(chat.asked.is_empty(), "a dead agent answers nothing");
     }
 
     // How a prompt could be read wrong: its blocks taken for one text, an
@@ -485,5 +623,71 @@ mod tests {
             "Invalid params"
         );
         assert_eq!(why(&json!({}), "gone"), "gone");
+    }
+
+    // How an answer could be routed wrong: the two requests that ask
+    // `session/list` told apart by a field of the request instead of by the
+    // record the caller made with its id, so the launch's lookup of the
+    // conversation the agent holds becomes the history screen's the moment it
+    // is sent with a folder, and two answers in flight swap. Both requests
+    // carry a `cwd` here on purpose: a field of the request must say nothing.
+    #[test]
+    fn an_answer_goes_to_the_request_that_made_it() {
+        // Either request as it is sent: the launch's names no folder today,
+        // and carries one here on purpose.
+        let request = |id: i64| {
+            json!({ "jsonrpc": "2.0", "id": id, "method": "session/list",
+                    "params": { "cwd": "/one" } })
+        };
+        let answer = |id: i64, session: &str| {
+            json!({ "jsonrpc": "2.0", "id": id, "result": { "sessions": [
+                { "sessionId": session,
+                  "_meta": { "unharnessed": { "path": "/one/kept.jsonl" } } },
+            ] } })
+        };
+        let shown = |chat: &Chat| {
+            (chat.history.as_ref())
+                .and_then(|saved| saved.first())
+                .map(|saved| saved.id.clone())
+        };
+        // Asked in that order, answered in this one and in the other.
+        for (first, second) in [(1, 2), (2, 1)] {
+            let mut chat = Chat::default();
+            chat.sent(0.0, &request(1));
+            chat.holding(1);
+            chat.sent(0.0, &request(2));
+            chat.listing(2);
+            for id in [first, second] {
+                let before = shown(&chat);
+                chat.received(0.0, &answer(id, if id == 1 { "held" } else { "saved" }));
+                let after = shown(&chat);
+                assert_ne!(
+                    after.as_deref(),
+                    Some("held"),
+                    "the launch's answer is not the history screen's"
+                );
+                if id == 1 {
+                    assert_eq!(
+                        after, before,
+                        "the launch's answer leaves the screen as it was"
+                    );
+                } else {
+                    assert_eq!(
+                        after.as_deref(),
+                        Some("saved"),
+                        "the history screen's answer is its own, wherever it comes"
+                    );
+                }
+            }
+        }
+        // A `session/list` whose answer nobody recorded is nobody's: the
+        // screen keeps what it has rather than take the first answer that fits.
+        let mut chat = Chat::default();
+        chat.sent(0.0, &request(3));
+        chat.received(0.0, &answer(3, "saved"));
+        assert!(
+            chat.history.is_none(),
+            "an unrecorded answer changes nothing"
+        );
     }
 }

@@ -1,3 +1,5 @@
+use crate::slash::{self, Own};
+
 use super::{json, merge_images, Edit, Edited, Editing, Message, Session, Stage};
 
 impl Session {
@@ -7,34 +9,44 @@ impl Session {
     /// the screen's own does that instead. Answers whether the session
     /// goes on.
     pub(super) fn submit(&mut self, now: bool) -> bool {
+        let raw = self.desk.ui.draft.text().trim().to_string();
+        let own = slash::runs(&raw);
+        // A side question carries one and needs the agent: it is asked below,
+        // and with no agent it keeps the message below.
+        let runs = own.filter(|own| *own != Own::Btw);
+        // Without an agent there is no one to send anything to, a side
+        // question included: it stays written, and the message box says why,
+        // and what does work.
+        if self.stage == Stage::Over && runs.is_none() {
+            let ui = &mut self.desk.ui;
+            ui.said = Some((
+                ui.wall,
+                "The agent is gone: nothing can be sent. /new starts a new chat.".to_string(),
+            ));
+            return true;
+        }
         // `/btw <question>` (alias `/side`): a side question the agent answers
         // without adding it to the session.
-        let raw = self.desk.ui.draft.text().trim().to_string();
         if let Some(question) = side_question(&raw) {
             return self.ask_side(&question);
         }
         // A normal message replaces any side question on screen.
         self.chat.dismiss_side();
-        let own = matches!(
-            self.desk.ui.draft.text().trim(),
-            "/quit" | "/exit" | "/new" | "/resume" | "/history" | "/model" | "/effort" | "/todo"
-        );
-        // Without an agent there is no one to send a message to: it stays written.
-        if self.stage == Stage::Over && !own {
-            return true;
-        }
         let text = self.desk.ui.draft.take();
         let text = text.trim();
-        match text {
-            "/quit" | "/exit" => return false,
-            "/new" => self.new_chat(),
-            "/resume" | "/history" => self.history(),
-            "/model" => self.models(),
-            "/effort" => self.effort(),
-            "/todo" => self.toggle_todo(),
-            _ => {}
+        match own {
+            Some(Own::Quit) => return false,
+            Some(Own::New) => self.new_chat(),
+            Some(Own::History) => self.history(),
+            Some(Own::Model) => self.models(),
+            Some(Own::Effort) => self.effort(),
+            Some(Own::Todo) => self.toggle_todo(),
+            Some(Own::Panel) => self.desk.toggle_panel(),
+            Some(Own::Skills) => self.skills(),
+            // A side question is asked above, before the box is emptied.
+            Some(Own::Btw) | None => {}
         }
-        if own {
+        if runs.is_some() {
             return true;
         }
         let ui = &mut self.desk.ui;
@@ -219,10 +231,14 @@ mod tests {
 
     use serde_json::json;
 
-    use super::super::{Came, Chat, Desk, Launch, Reading, Session, Stage, Start, Ui};
+    use super::super::{Came, Chat, Desk, Launch, Reading, Session, Stage, Start, Tell, Ui};
     use super::*;
 
     fn session() -> Session {
+        // One channel: the session writes to `tell` and reads from `comes`, so
+        // the two ends must be the same queue -- two would make every test here
+        // pass without exercising the path it claims to.
+        let (frames, comes) = mpsc::sync_channel::<Came>(4);
         let mut chat = Chat::default();
         chat.session = Some("s1".to_string());
         Session {
@@ -252,7 +268,10 @@ mod tests {
             drawn_clock: None,
             said: Vec::new(),
             failed: None,
-            tell: mpsc::sync_channel::<Came>(4).0,
+            tell: Tell::new(
+                frames,
+                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            ),
             reading: Reading::default(),
             run: 1,
             leaving: Vec::new(),
@@ -261,6 +280,8 @@ mod tests {
             commands: std::sync::Arc::default(),
             edit: None,
             pending_side: None,
+            comes,
+            closing: false,
         }
     }
 

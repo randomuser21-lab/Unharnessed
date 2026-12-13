@@ -1,76 +1,108 @@
+use uh_types::acp::meta::{turn_origin, UnharnessedSessionMeta, UnharnessedTurnStartMeta};
+use uh_types::acp::types::{AcpSessionUpdate, AcpToolKind};
+
+use super::wire;
 use super::{
-    clean, slash, Arc, Chat, Item, Kind, Stream, ToolStatus, Turn, TurnState, Usage, Value,
+    clean, slash, Arc, Chat, Item, Kind, Ran, Stream, ToolStatus, Turn, TurnState, Usage, Value,
 };
+
+impl Ran {
+    /// What a call ran, from the wire's own fields: the daemon titles
+    /// `ipython` a `Python cell` (its code is what ran), and gives every call
+    /// its ACP `kind`, which is `execute` for a command (`bash`) and
+    /// something else for a file read or written, or an MCP tool.
+    fn of(title: &str, kind: AcpToolKind) -> Ran {
+        if title == "Python cell" {
+            Ran::Python
+        } else if kind == AcpToolKind::Execute {
+            Ran::Command
+        } else {
+            Ran::Other
+        }
+    }
+}
 
 impl Chat {
     pub(super) fn update(&mut self, now: f64, update: &Value) {
         let now = self.dated(now);
-        let meta = update.pointer("/_meta/unharnessed").unwrap_or(&Value::Null);
-        let kind = update
-            .get("sessionUpdate")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        if kind == "available_commands_update" {
+        // One frame, one read: the body becomes the contract's own variant, and
+        // its `_meta` the contract's own payload.
+        let raw = wire::raw_meta(update);
+        let meta =
+            serde_json::from_value::<UnharnessedSessionMeta>(raw.clone()).unwrap_or_default();
+        let body = serde_json::from_value::<AcpSessionUpdate>(update.clone()).ok();
+        // What the agent itself answers with, before any turn is looked up: the
+        // two updates that are not part of a turn. The commands list is handed
+        // to its own reader as the body came (a command's `_meta` is the slash
+        // module's to read, and an entry it cannot use is one it skips).
+        if wire::field(update, "sessionUpdate") == Some(wire::AVAILABLE_COMMANDS_UPDATE) {
             self.commands = Arc::new(slash::listed(update));
             return;
         }
-        if kind == "config_option_update" {
-            if let Some(options) = update.get("configOptions") {
-                self.options(options);
-            }
+        if let Some(AcpSessionUpdate::ConfigOptionUpdate { config_options }) = &body {
+            self.options(config_options);
             return;
         }
-        if let Some(usage) = meta.get("usage") {
-            if usage.get("compacting") == Some(&Value::Bool(true)) {
+        if let Some(usage) = &meta.usage {
+            if usage.compacting {
                 self.mark(now);
             }
             self.usage = Some(Usage {
-                tokens: usage.get("tokens").and_then(Value::as_u64),
-                window: usage.get("window").and_then(Value::as_u64).unwrap_or(0),
-                avg_ttft_ms: usage.get("avgTtftMs").and_then(Value::as_f64),
-                avg_tokens_per_sec: usage.get("avgTokensPerSec").and_then(Value::as_f64),
+                tokens: usage.tokens,
+                window: usage.window,
+                compact_at: usage.compact_at,
+                cost: usage.cost,
+                cache_saved: usage.cache_saved,
+                avg_ttft_ms: usage.avg_ttft_ms,
+                avg_tokens_per_sec: usage.avg_tokens_per_sec,
             });
             return;
         }
         let agent_turn = meta
-            .get("promptTurnId")
-            .and_then(Value::as_i64)
-            .unwrap_or(0);
-        if let Some(start) = meta.get("turnStart") {
+            .prompt_turn_id
+            .map_or(0, |id| i64::try_from(id).unwrap_or(0));
+        if let Some(start) = &meta.turn_start {
             self.begin(now, agent_turn, start);
             return;
         }
         let Some(turn) = self.ids.get(&agent_turn).copied().or(self.live) else {
             return;
         };
-        match kind {
-            "user_message_chunk" => self.replayed(turn, update),
-            "agent_thought_chunk" | "agent_message_chunk" => {
-                let text = update
-                    .pointer("/content/text")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                let message = update
-                    .get("messageId")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                self.stream(now, turn, kind == "agent_thought_chunk", message, text);
-            }
-            "tool_call" => {
-                let text = |key: &str| update.get(key).and_then(Value::as_str);
-                let input = match update.get("rawInput") {
-                    Some(input) => match input.get("code").and_then(Value::as_str) {
-                        Some(code) => clean(code),
-                        None => clean(&serde_json::to_string_pretty(input).unwrap_or_default()),
-                    },
-                    None => String::new(),
+        // A body this client has no variant for (a `sessionUpdate` a future
+        // agent adds) is no news for the screen: its `_meta` was read above.
+        let Some(body) = body else {
+            return;
+        };
+        match body {
+            AcpSessionUpdate::UserMessageChunk { content, .. } => self.replayed(turn, &content),
+            AcpSessionUpdate::AgentThoughtChunk {
+                message_id,
+                content,
+            } => self.stream(now, turn, true, &message_id, &content.text),
+            AcpSessionUpdate::AgentMessageChunk {
+                message_id,
+                content,
+            } => self.stream(now, turn, false, &message_id, &content.text),
+            AcpSessionUpdate::ToolCall {
+                tool_call_id,
+                title,
+                kind,
+                raw_input,
+                ..
+            } => {
+                let input = match wire::field(&raw_input, "code") {
+                    Some(code) => clean(code),
+                    None => clean(&serde_json::to_string_pretty(&raw_input).unwrap_or_default()),
                 };
+                let title = clean(&title);
+                let ran = Ran::of(&title, kind);
                 self.push(
                     now,
                     turn,
                     Kind::Tool {
-                        id: text("toolCallId").unwrap_or_default().to_string(),
-                        title: clean(text("title").unwrap_or("Tool")),
+                        id: tool_call_id,
+                        title,
+                        ran,
                         status: ToolStatus::Running,
                         input,
                         output: None,
@@ -79,56 +111,59 @@ impl Chat {
                     },
                 );
             }
-            "tool_call_update" => self.tool_done(turn, update, meta),
-            "session_info_update" => self.info(now, turn, meta),
-            _ => {}
+            AcpSessionUpdate::ToolCallUpdate {
+                tool_call_id,
+                status,
+                content,
+                ..
+            } => self.tool_done(turn, &tool_call_id, status, content.as_deref(), &meta),
+            AcpSessionUpdate::SessionInfoUpdate { .. } => self.info(now, turn, &meta, raw),
+            // The two answered before a turn was looked up.
+            AcpSessionUpdate::AvailableCommandsUpdate { .. }
+            | AcpSessionUpdate::ConfigOptionUpdate { .. } => {}
         }
     }
 
     /// What started a turn comes first in it: our prompt, or a wake.
-    pub(super) fn begin(&mut self, now: f64, agent_turn: i64, start: &Value) {
-        let origin = start.get("origin").and_then(Value::as_str);
-        let rewind = (start.get("rewindTo").and_then(Value::as_str)).map(str::to_string);
+    pub(super) fn begin(&mut self, now: f64, agent_turn: i64, start: &UnharnessedTurnStartMeta) {
+        let origin = start.origin.as_str();
+        let rewind = start.rewind_to.clone();
         // A turn of the conversation the agent replays: its prompt follows.
         let ours = if self.loading { None } else { self.sent_turn };
-        if origin == Some("steer") && !self.loading {
+        if origin == uh_types::acp::meta::turn_origin::STEER && !self.loading {
             return self.joined(now, agent_turn, rewind);
         }
-        if let (Some("prompt"), Some(sent)) = (origin, ours) {
-            self.ids.insert(agent_turn, sent);
-            self.live = Some(sent);
-            // It may have waited for a turn the agent started.
-            self.turns[sent].began = now;
-            self.turns[sent].rewind = rewind;
-            return;
+        if origin == turn_origin::PROMPT {
+            if let Some(sent) = ours {
+                self.ids.insert(agent_turn, sent);
+                self.live = Some(sent);
+                // It may have waited for a turn the agent started.
+                self.turns[sent].began = now;
+                self.turns[sent].rewind = rewind;
+                return;
+            }
         }
         // A side question (`/btw`): its turn is the one we just sent; the
         // agent's updates stream into it, shown as a transient follow-up.
-        if let (Some("side"), Some(sent)) = (origin, ours) {
-            self.ids.insert(agent_turn, sent);
-            self.live = Some(sent);
-            self.turns[sent].began = now;
-            return;
+        if origin == turn_origin::SIDE {
+            if let Some(sent) = ours {
+                self.ids.insert(agent_turn, sent);
+                self.live = Some(sent);
+                self.turns[sent].began = now;
+                return;
+            }
         }
-        let wake = match start.get("wake").and_then(Value::as_str) {
-            Some("bash") => Some("a background command ended"),
-            Some("ipython") => Some("a background Python job finished"),
-            Some("quota") => Some("the usage limit reset"),
+        let wake = match start.wake.as_deref() {
+            Some(wire::WAKE_BASH) => Some("a background command ended"),
+            Some(wire::WAKE_IPYTHON) => Some("a background Python job finished"),
+            Some(wire::WAKE_QUOTA) => Some("the usage limit reset"),
             _ => None,
         };
-        self.turns.push(Turn {
-            prompt: None,
-            images: Vec::new(),
-            rewind,
-            wake: wake.map(str::to_string),
-            state: TurnState::Running,
-            items: Vec::new(),
-            at: now,
-            began: now,
-            ended: None,
-            side: false,
-            replayed: self.loading,
-        });
+        let mut turn = Turn::new(now, TurnState::Running);
+        turn.rewind = rewind;
+        turn.wake = wake.map(str::to_string);
+        turn.replayed = self.loading;
+        self.turns.push(turn);
         let turn = self.turns.len() - 1;
         self.ids.insert(agent_turn, turn);
         // A replayed turn says itself where it ends.
@@ -156,19 +191,11 @@ impl Chat {
             self.turns[before].state = TurnState::Done;
             self.turns[before].ended = Some(now);
         }
-        self.turns.push(Turn {
-            prompt,
-            images,
-            rewind,
-            wake: None,
-            state: TurnState::Running,
-            items: Vec::new(),
-            at: now,
-            began: now,
-            ended: None,
-            side: false,
-            replayed: false,
-        });
+        let mut turn = Turn::new(now, TurnState::Running);
+        turn.prompt = prompt;
+        turn.images = images;
+        turn.rewind = rewind;
+        self.turns.push(turn);
         let turn = self.turns.len() - 1;
         // The request's answer ends the turn that took it on.
         if self.sent_turn.is_some() && self.sent_turn == before {

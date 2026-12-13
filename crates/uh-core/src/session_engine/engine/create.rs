@@ -13,58 +13,15 @@ use crate::session::manager::SessionManager;
 
 use super::{AgentSession, SessionEngine, SessionEngineConfig};
 
-/// Resolve the MCP gating the prompt needs: the enabled persistent generic
-/// servers (prompt `mcp` guidance).
-async fn mcp_gating(
-    settings: &crate::settings::SettingsManager,
-    agent_dir: std::path::PathBuf,
-) -> anyhow::Result<(Vec<String>, crate::mcp::McpManager)> {
-    let user_servers = settings
-        .settings()
-        .mcp_servers
-        .clone()
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|(server, config)| match serde_json::from_value(config) {
-            Ok(parsed) => Some((server, parsed)),
-            Err(error) => {
-                tracing::warn!("ignoring invalid MCP server config \"{server}\": {error}");
-                None
-            }
-        })
-        .collect::<std::collections::HashMap<String, crate::mcp::McpServerConfig>>();
-    // The MCP manager snapshots auth with a blocking lock; run it off the
-    // async runtime (session construction is async). The manager stays
-    // alive on the session: it is the source for the `mcp.*` host
-    // requests the kernel sends while serving generic MCP servers.
-    // The task's handle lives in a `JoinSet` (R20): it is joined below and
-    // the set is shut down before returning, so a panic in the blocking
-    // closure surfaces as this function's error instead of being dropped
-    // with an unawaited handle. The result is needed to build the prompt,
-    // so the join cannot wait for engine shutdown — the handle is tracked
-    // here, where the task is spawned.
-    let mut gating_tasks = tokio::task::JoinSet::new();
-    gating_tasks
-        .spawn_blocking(move || crate::mcp::McpManager::prompt_gating(user_servers, &agent_dir));
-    let joined = gating_tasks.join_next().await;
-    gating_tasks.shutdown().await;
-    let (generic_servers, manager) = joined
-        .ok_or_else(|| anyhow::anyhow!("MCP gating task failed: no result"))?
-        .map_err(|error| {
-            if error.is_panic() {
-                let payload = error.into_panic();
-                let message = payload
-                    .downcast_ref::<&str>()
-                    .copied()
-                    .map(str::to_owned)
-                    .or_else(|| payload.downcast_ref::<String>().cloned())
-                    .unwrap_or_else(|| String::from("unknown panic payload"));
-                anyhow::anyhow!("MCP gating task panicked: {message}")
-            } else {
-                anyhow::anyhow!("MCP gating task failed: {error}")
-            }
-        })?;
-    Ok((generic_servers, manager))
+/// Build the session's MCP manager from the settings snapshot: the manager
+/// admits the declared servers once, and its gating supplies the prompt's
+/// `mcp` guidance.
+fn mcp_gating(settings: &crate::settings::SettingsManager) -> crate::mcp::McpManager {
+    let user_servers =
+        crate::mcp::McpServerConfig::parse_server_entries(settings.settings().mcp_servers.as_ref())
+            .into_iter()
+            .collect::<std::collections::HashMap<String, crate::mcp::McpServerConfig>>();
+    crate::mcp::McpManager::new(user_servers)
 }
 
 /// Assemble a session: load resources, build the system prompt, and start the
@@ -72,9 +29,12 @@ async fn mcp_gating(
 ///
 /// # Errors
 ///
-/// Returns an error when the MCP gating task fails, when the session
-/// resources cannot be resolved or loaded, or when the runtime bootstrap
-/// fails.
+/// Returns an error when the session resources cannot be resolved or
+/// loaded, or when the runtime bootstrap fails.
+///
+/// # Panics
+///
+/// Panics if an injected MCP manager's mutex is poisoned.
 pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<SessionEngine> {
     let cwd = config.cwd.clone();
     // Session persistence first: the conversation-log path and the resume
@@ -125,14 +85,18 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
     // `enableSkillCommands`: whether `/skill:<name>` expands (read once,
     // like the skills it expands against).
     let skill_commands = settings.get_enable_skill_commands();
-    let (mcp_generic_servers, built_manager) =
-        mcp_gating(&settings, config.agent_dir.clone()).await?;
-    let mcp_manager = config
-        .mcp_manager
-        .take()
-        .unwrap_or_else(|| std::sync::Arc::new(std::sync::Mutex::new(built_manager)));
+    // The prompt's MCP guidance comes from the SAME manager the session
+    // keeps for `mcp.*` host requests: an injected manager is served
+    // without a second settings read and a second snapshot.
+    let mcp_manager = match config.mcp_manager.take() {
+        Some(manager) => manager,
+        None => std::sync::Arc::new(std::sync::Mutex::new(mcp_gating(&settings))),
+    };
+    let generic_mcp_servers = mcp_manager
+        .lock()
+        .unwrap()
+        .get_enabled_persistent_generic_servers();
     let extra_builtin_skill_overrides = config.extra_builtin_skill_overrides.clone();
-    let generic_mcp_servers = mcp_generic_servers;
     let resources = load_resources(ResourceLoaderOptions {
         cwd: cwd.clone(),
         agent_dir: config.agent_dir.clone(),
@@ -174,7 +138,7 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
         crate::session_engine::runtime_wiring::kernel_python_skills(&resources.skills);
     let session_id = wiring.session.lock().await.get_session_id().to_string();
     let mut handlers = wiring.handlers.clone();
-    // The `mcp.*` host requests (config/refresh/begin_login) the kernel's
+    // The `mcp.*` host requests (config, list_connections) the kernel's
     // generic MCP registry sends while listing or calling generic servers.
     // The registration takes the shared manager: the
     // inventory handler (list_connections) serves live views per request.

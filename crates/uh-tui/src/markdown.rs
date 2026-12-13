@@ -3,16 +3,12 @@
 //! columns aligned. Every glyph remembers the byte of the
 //! text it renders, so the streaming wave can time it.
 
-use std::collections::{HashMap, VecDeque};
-use std::hash::{Hash, Hasher};
-
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 
-use crate::cell::python;
+use crate::cell::{python_line, Open};
 use crate::line::Line;
 use crate::text::{glyphs, width, wrap, wrap_hard, Glyph, Ink};
 use crate::theme::{code, code_head, INK};
-use crate::view::LEAVES;
 
 /// A text still streaming, with the emphasis its last line left open closed
 /// (`**bold` reads bold at once instead of showing its asterisks), and
@@ -33,48 +29,42 @@ pub(crate) fn healed(text: &str) -> std::borrow::Cow<'_, str> {
         Some(rest) if !rest.ends_with('*') => rest,
         _ => line,
     };
-    // Where bold opened and did not close, outside inline code.
+    // Where bold opened and did not close, outside inline code: a run before a
+    // word opens, a run after one closes.
     let mut open = None;
     let mut code = false;
-    let mut chars = line.char_indices().peekable();
     let mut before = ' ';
+    let mut chars = line.char_indices().peekable();
     while let Some((at, ch)) = chars.next() {
         if ch == '`' {
             code = !code;
         } else if ch == '*' && !code && chars.peek().is_some_and(|next| next.1 == '*') {
             chars.next();
-            // Before a word, it opens; at the line's end, its word is still to come.
             let opens = chars.peek().is_none_or(|next| !next.1.is_whitespace());
-            match open {
-                None if opens => open = Some(at),
-                Some(_) if !before.is_whitespace() => open = None,
-                _ => {}
+            if opens && open.is_none() {
+                open = Some(at);
+            } else if !before.is_whitespace() {
+                open = None;
             }
         }
         before = ch;
     }
-    let kept = start + line.len();
-    let Some(open) = open else {
-        return if kept == text.len() {
-            text.into()
-        } else {
-            text[..kept].to_string().into()
-        };
-    };
+    // A run with nothing after it yet is not closed, it is taken away.
     let said = line.trim_end();
-    let mut out = text[..start].to_string();
-    if said.len() <= open + 2 {
-        // Nothing after the asterisks yet.
-        out.push_str(&line[..open]);
-    } else {
-        out.push_str(said);
-        out.push_str("**");
-        out.push_str(&line[said.len()..]);
+    let (at, close) = match open {
+        Some(open) if said.len() > open + 2 => (start + said.len(), true),
+        Some(open) => (start + open, false),
+        None => (start + line.len(), false),
+    };
+    match (close, at == text.len()) {
+        (true, _) => format!("{}**{}", &text[..at], &line[said.len()..]).into(),
+        (false, true) => text.into(),
+        (false, false) => text[..at].to_string().into(),
     }
-    out.into()
 }
 
 /// What a block sits in.
+#[derive(Clone)]
 enum Container {
     Quote,
     /// A list's item: its marker, until the item's first row took it.
@@ -84,14 +74,35 @@ enum Container {
     },
 }
 
-/// A fenced block being read.
+/// A fenced block being read. Its rows go to the page as its lines are whole,
+/// so that a block still being written costs what came and not what it is.
+#[derive(Clone)]
 struct Fence {
     language: String,
-    text: String,
+    /// The block's first byte in the text, known with its first line: its
+    /// glyphs are timed from there.
     src: u32,
+    /// Whether its language band and the surface its code sits on are on the
+    /// page.
+    opened: bool,
+    /// The line of code being read, its newline not in yet, and the whole line
+    /// before it, whose rows wait for the one after: the last line of a block
+    /// is read whole.
+    text: String,
+    prev: Option<(u32, String)>,
+    /// The bytes of the block before `text`.
+    off: usize,
+    /// The column its code starts at and ends before, and the cells it gets;
+    /// no cells when the page cannot hold it, and then none of it is drawn.
+    from: usize,
+    to: usize,
+    room: usize,
+    /// The string its lines left open, when it is Python.
+    quote: Open,
 }
 
 /// A table being read: its rows of cells, the head's first.
+#[derive(Clone)]
 struct Table {
     aligns: Vec<Alignment>,
     rows: Vec<Vec<Vec<Glyph>>>,
@@ -175,6 +186,7 @@ fn table_rows(table: &Table, room: usize) -> Option<Vec<Vec<Glyph>>> {
     Some(out)
 }
 
+#[derive(Clone)]
 struct Page {
     width: usize,
     base: Ink,
@@ -192,223 +204,39 @@ struct Page {
     table: Option<Table>,
 }
 
-/// How many pages are kept, and how many bytes of text they may hold between
-/// them: enough for the answer of a turn as it streams, and no more, so a long
-/// conversation cannot grow this without end.
-const KEPT_PAGES: usize = 32;
-const KEPT_BYTES: usize = 1 << 20;
-
-/// What a kept page is looked up by: its text, its width, and the ink it is
-/// drawn in. The ink holds floats, so it is keyed by their bits.
-type Key = (String, usize, InkKey);
-
-/// A page is the same text at the same width in the same ink; `Ink` carries
-/// floats, which are not `Hash`, so it is hashed by their bits while still
-/// compared by value.
-#[derive(Clone, Copy)]
-struct InkKey(Ink);
-
-impl PartialEq for InkKey {
-    fn eq(&self, other: &InkKey) -> bool {
-        self.0 == other.0
-    }
-}
-
-impl Eq for InkKey {}
-
-impl Hash for InkKey {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.0.rgb.0.hash(state);
-        self.0.rgb.1.hash(state);
-        self.0.rgb.2.hash(state);
-        self.0.alpha.to_bits().hash(state);
-        self.0.bold.hash(state);
-        self.0.italic.hash(state);
-        self.0.underline.hash(state);
-        match self.0.bg {
-            Some((rgb, alpha)) => {
-                true.hash(state);
-                rgb.0.hash(state);
-                rgb.1.hash(state);
-                rgb.2.hash(state);
-                alpha.to_bits().hash(state);
-            }
-            None => false.hash(state),
-        }
-    }
-}
-
-struct KeptPage {
-    lines: Vec<Line>,
-    /// Each row's alpha before the leaves dimmed it.
-    plain: Vec<f32>,
-}
-
-/// The pages rendered lately. A turn's answer is laid out again at every frame
-/// while it streams, and between two frames it is the same text at the same
-/// width: those pages are kept, and the ones the newest pushes out are the
-/// oldest.
-#[derive(Default)]
-pub(crate) struct Pages {
-    /// The pages kept, by what they are looked up by.
-    kept: HashMap<Key, KeptPage>,
-    /// The keys in the order they were kept, oldest first. A page looked up
-    /// again leaves its key behind here; such a key, met when the oldest are
-    /// pushed out, is one no page is kept for any more.
-    order: VecDeque<Key>,
-    bytes: usize,
-    /// What the last page kept was drawn with, beside its own ink: the rows
-    /// under the message being changed are dimmed, and a page kept for them is
-    /// kept with that on.
-    leaves: usize,
-}
-
-impl Pages {
-    /// The pages kept are to be drawn with their last `leaves` rows dimmed, as
-    /// the turn they belong to draws them.
-    pub(crate) fn leave(&mut self, leaves: usize) {
-        if self.leaves == leaves {
-            return;
-        }
-        self.leaves = leaves;
-        for page in self.kept.values_mut() {
-            for (line, plain) in page.lines.iter_mut().zip(&page.plain) {
-                line.alpha = *plain;
-            }
-            dim(&mut page.lines, leaves);
-        }
-    }
-
-    /// The page kept for `key`, let go of so the one that comes back is held
-    /// alone; `None` when none is.
-    fn take(&mut self, key: &Key) -> Option<KeptPage> {
-        self.kept.remove(key)
-    }
-
-    /// A page kept for `key`, the oldest pushed out to make it room.
-    fn keep(&mut self, key: Key, page: KeptPage) {
-        while self.kept.len() >= KEPT_PAGES || self.bytes + key.0.len() > KEPT_BYTES {
-            let Some(old) = self.order.pop_front() else {
-                break;
-            };
-            // A key met here may be one a page looked up again left behind, with
-            // no page kept for it: then there is nothing to push out.
-            if self.kept.remove(&old).is_some() {
-                self.bytes -= old.0.len();
-            }
-        }
-        self.bytes += key.0.len();
-        self.kept.insert(key.clone(), page);
-        self.order.push_back(key);
-        // Drop the keys of pages no longer kept, so the order cannot grow without end.
-        if self.order.len() > 4 * KEPT_PAGES {
-            self.order.retain(|key| self.kept.contains_key(key));
-        }
-    }
-
-    /// How many pages are kept, and how many bytes of text they hold.
-    #[cfg(test)]
-    pub(super) fn held(&self) -> (usize, usize) {
-        (self.kept.len(), self.bytes)
-    }
-
-    /// Whether every page kept is shorter than `len` bytes of text.
-    #[cfg(test)]
-    pub(super) fn all_shorter_than(&self, len: usize) -> bool {
-        self.kept.keys().all(|(text, ..)| text.len() < len)
-    }
-}
-
 /// `text` as rows of at most `width` cells, in `base` ink.
 #[must_use]
 pub(crate) fn render(text: &str, width: usize, base: Ink) -> Vec<Line> {
-    render_kept(text, width, base, None, true)
+    laid_out(text, width, base)
 }
 
-/// `render`, with the pages of `pages` looked in first and the new one kept
-/// there, when `keep` says it is worth keeping: a text still streaming is laid
-/// out again at the next frame and never looked up, so keeping it would only
-/// copy the whole page for nothing. A page is the same text at the same width
-/// in the same ink, so what comes back is what `render` would have given, to
-/// the glyph.
-#[must_use]
-pub(crate) fn kept(
-    pages: &mut Pages,
-    text: &str,
-    width: usize,
-    base: Ink,
-    keep: bool,
-) -> Vec<Line> {
-    render_kept(text, width, base, Some(pages), keep)
+/// The Markdown this screen reads.
+fn options() -> Options {
+    Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS
 }
 
-fn render_kept(
-    text: &str,
-    width: usize,
-    base: Ink,
-    mut pages: Option<&mut Pages>,
-    keep: bool,
-) -> Vec<Line> {
-    let leaves = pages.as_deref().map_or(0, |pages| pages.leaves);
-    // A text still streaming is never looked up: the doc of `kept` says so.
-    let key = || (text.to_string(), width, InkKey(base));
-    let taken = keep
-        .then(|| pages.as_deref_mut().and_then(|pages| pages.take(&key())))
-        .flatten();
-    // The page is let go of, so the one that comes back is held alone: the wave
-    // and the rest draw on it.
-    if let Some(page) = taken {
-        return page.lines;
-    }
-    let mut lines = laid_out(text, width, base);
-    let plain: Vec<f32> = lines.iter().map(|line| line.alpha).collect();
-    dim(&mut lines, leaves);
-    let Some(pages) = pages else {
-        return lines;
-    };
-    if !keep || text.len() > KEPT_BYTES {
-        return lines;
-    }
-    pages.leaves = leaves;
-    pages.keep(
-        key(),
-        KeptPage {
-            lines: lines.clone(),
-            plain,
-        },
-    );
-    lines
-}
-
-/// The last `leaves` rows of `lines` dimmed; none when there are none.
-fn dim(lines: &mut [Line], leaves: usize) {
-    if leaves == 0 {
-        return;
-    }
-    let from = leaves.min(lines.len());
-    for line in lines.iter_mut().skip(from) {
-        line.alpha *= LEAVES;
+impl Page {
+    fn new(width: usize, base: Ink) -> Page {
+        Page {
+            width,
+            base,
+            out: Vec::new(),
+            inline: Vec::new(),
+            bold: 0,
+            italic: 0,
+            link: 0,
+            heading: false,
+            containers: Vec::new(),
+            lists: Vec::new(),
+            fence: None,
+            table: None,
+        }
     }
 }
 
 fn laid_out(text: &str, width: usize, base: Ink) -> Vec<Line> {
-    let mut page = Page {
-        width,
-        base,
-        out: Vec::new(),
-        inline: Vec::new(),
-        bold: 0,
-        italic: 0,
-        link: 0,
-        heading: false,
-        containers: Vec::new(),
-        lists: Vec::new(),
-        fence: None,
-        table: None,
-    };
-    let options =
-        Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
-    for (event, range) in Parser::new_ext(text, options).into_offset_iter() {
+    let mut page = Page::new(width, base);
+    for (event, range) in Parser::new_ext(text, options()).into_offset_iter() {
         page.event(event, u32::try_from(range.start).unwrap_or(u32::MAX));
     }
     page.flush();
@@ -478,14 +306,9 @@ impl Page {
     }
 
     fn event(&mut self, event: Event<'_>, src: u32) {
-        if let Some(fence) = &mut self.fence {
+        if self.fence.is_some() {
             match event {
-                Event::Text(text) => {
-                    if fence.text.is_empty() {
-                        fence.src = src;
-                    }
-                    fence.text.push_str(&text);
-                }
+                Event::Text(text) => self.code(&text, src),
                 Event::End(TagEnd::CodeBlock) => self.fenced(),
                 _ => {}
             }
@@ -498,7 +321,7 @@ impl Page {
                 let ink = self.ink();
                 self.inline.extend(glyphs(&text, ink, src));
             }
-            Event::Code(text) | Event::InlineMath(text) | Event::DisplayMath(text) => {
+            Event::Code(text) => {
                 let ink = Ink::text().on(INK, 0.1);
                 self.inline
                     .extend(glyphs(&text, ink, src.saturating_add(1)));
@@ -518,7 +341,8 @@ impl Page {
                 let mark = if done { "☑ " } else { "☐ " };
                 self.inline.extend(glyphs(mark, Ink::faint(), src));
             }
-            Event::FootnoteReference(_) => {}
+            // Math and footnotes are not read: their options are never set.
+            _ => {}
         }
     }
 
@@ -558,10 +382,21 @@ impl Page {
                     CodeBlockKind::Indented => String::new(),
                 };
                 self.gap();
+                // Where its code sits: after the bars of what holds it, and
+                // two cells in from the surface it sits on.
+                let from = width(&self.prefix(false));
+                let to = self.width;
                 self.fence = Some(Fence {
                     language,
-                    text: String::new(),
                     src,
+                    opened: false,
+                    text: String::new(),
+                    prev: None,
+                    off: 0,
+                    from,
+                    to,
+                    room: to.saturating_sub(from + 4),
+                    quote: Open::default(),
                 });
             }
             Tag::List(first) => {
@@ -670,18 +505,19 @@ impl Page {
         }
     }
 
-    /// The fenced block read: its language on a band, when the model gave
-    /// one, then its code on a face of its own, the page's width.
-    fn fenced(&mut self) {
-        let Some(fence) = self.fence.take() else {
+    /// The language band of the fence being read and the surface its code sits
+    /// on, the page's width: they come with its first line, which is where the
+    /// block's bytes are known.
+    fn fence_open(&mut self, src: u32) {
+        let Some(fence) = self.fence.as_mut() else {
             return;
         };
-        let from = width(&self.prefix(false));
-        let to = self.width;
-        let room = to.saturating_sub(from + 4);
-        if room == 0 {
+        if fence.opened {
             return;
         }
+        fence.opened = true;
+        fence.src = src;
+        let (from, to) = (fence.from, fence.to);
         // Its language on a band; then, as under every title, a row before the code.
         if !fence.language.is_empty() {
             let label = glyphs(&fence.language, Ink::faint(), fence.src);
@@ -689,16 +525,83 @@ impl Page {
                 .push(Line::at(from + 2, label).on(code_head(), from, to));
         }
         self.out.push(Line::surface(code(), from, to));
-        let text = fence.text.strip_suffix('\n').unwrap_or(&fence.text);
-        let coloured = if matches!(fence.language.as_str(), "python" | "py") {
-            python(text, fence.src)
-        } else {
-            glyphs(text, Ink::text(), fence.src)
+    }
+
+    /// A line of the fence being read: its rows go to the page as it is whole,
+    /// so that a block still being written costs the lines that came.
+    fn code(&mut self, text: &str, src: u32) {
+        if self.fence.as_ref().is_none_or(|fence| fence.room == 0) {
+            return;
+        }
+        self.fence_open(src);
+        let Some(fence) = self.fence.as_mut() else {
+            return;
         };
-        for row in wrap_hard(coloured, room) {
-            self.out.push(Line::at(from + 2, row).on(code(), from, to));
+        fence.text.push_str(text);
+        // Everything before the line still being written is whole, and the one
+        // before that is read whole with it: the last line of the block is
+        // laid out with the fence's closing row.
+        let Some(last) = fence.text.rfind('\n') else {
+            return;
+        };
+        let rest = fence.text.split_off(last + 1);
+        let whole = std::mem::replace(&mut fence.text, rest);
+        for line in whole.split_inclusive('\n') {
+            let body = line.strip_suffix('\n').unwrap_or(line);
+            let at = fence
+                .src
+                .saturating_add(u32::try_from(fence.off).unwrap_or(u32::MAX));
+            fence.off += line.len();
+            if let Some((was, prev)) = fence.prev.replace((at, body.to_string())) {
+                code_rows(fence, &mut self.out, was, &prev);
+            }
+        }
+    }
+
+    /// The fenced block read: its last line, then the surface under its code.
+    fn fenced(&mut self) {
+        let Some(fence) = self.fence.take() else {
+            return;
+        };
+        if fence.room == 0 {
+            return;
+        }
+        let (from, to, src) = (fence.from, fence.to, fence.src);
+        self.fence = Some(fence);
+        // A block of nothing is read with no line at all: its band and its
+        // surface come with its end, and a row of no code under them.
+        self.fence_open(src);
+        let Some(fence) = self.fence.as_mut() else {
+            return;
+        };
+        let had = fence.prev.is_some();
+        if let Some((at, prev)) = fence.prev.take() {
+            code_rows(fence, &mut self.out, at, &prev);
+        }
+        // The line its newline never came for: nothing of it when the block
+        // ended on one and had lines before.
+        let last = std::mem::take(&mut fence.text);
+        let at = fence
+            .src
+            .saturating_add(u32::try_from(fence.off).unwrap_or(u32::MAX));
+        if !last.is_empty() || !had {
+            code_rows(fence, &mut self.out, at, &last);
         }
         self.out.push(Line::surface(code(), from, to));
+    }
+}
+
+/// One whole line of a fence's code goes to the page: its glyphs, coloured the
+/// way this terminal colours code, on the surface the block sits on, as many
+/// rows as the page is narrow. `at` is its first byte in the text.
+fn code_rows(fence: &mut Fence, out: &mut Vec<Line>, at: u32, line: &str) {
+    let coloured = if matches!(fence.language.as_str(), "python" | "py") {
+        python_line(line, at, &mut fence.quote)
+    } else {
+        glyphs(line, Ink::text(), at)
+    };
+    for row in wrap_hard(coloured, fence.room) {
+        out.push(Line::at(fence.from + 2, row).on(code(), fence.from, fence.to));
     }
 }
 
@@ -733,83 +636,6 @@ mod tests {
         ] {
             assert_eq!(healed(streamed), shown, "{streamed:?}");
         }
-    }
-
-    // Listed before the code, how a kept page can be the wrong one: the same
-    // text twice at one width, the same text at another width, the same text in
-    // another ink, a page kept for rows that are dimmed and looked up for rows
-    // that are not, and more pages and bytes than are kept.
-    #[test]
-    fn a_kept_page_is_the_rendered_one() {
-        let mut pages = super::Pages::default();
-        for text in [
-            TABLE,
-            "# A heading\n\nwith **bold** and `code`\n",
-            "- one\n- two\n",
-        ] {
-            for wide in [60, 30, 12] {
-                for base in [Ink::text(), Ink::muted()] {
-                    let fresh = render(text, wide, base);
-                    let kept = super::kept(&mut pages, text, wide, base, true);
-                    assert_eq!(
-                        format!("{fresh:?}"),
-                        format!("{kept:?}"),
-                        "{text:?} at {wide}"
-                    );
-                    let again = super::kept(&mut pages, text, wide, base, true);
-                    assert_eq!(format!("{fresh:?}"), format!("{again:?}"), "again");
-                }
-            }
-        }
-        // The pages are bounded, and the newest are the ones kept.
-        for at in 0..200 {
-            let text = format!("answer number {at}, with a few words in it");
-            let fresh = render(&text, 40, Ink::text());
-            let kept = super::kept(&mut pages, &text, 40, Ink::text(), true);
-            assert_eq!(format!("{fresh:?}"), format!("{kept:?}"), "{at}");
-        }
-        let (held, bytes) = pages.held();
-        assert!(
-            held <= 32 && bytes <= 1 << 20,
-            "{held} pages, {bytes} bytes"
-        );
-        // A text longer than the whole budget is rendered, and not kept.
-        let long = "word ".repeat(300_000);
-        let fresh = render(&long, 40, Ink::text());
-        let kept = super::kept(&mut pages, &long, 40, Ink::text(), true);
-        assert_eq!(format!("{fresh:?}"), format!("{kept:?}"));
-        assert!(pages.all_shorter_than(long.len()));
-        // What the leaves do: the last rows of a page kept are dimmed, and a
-        // page looked up for rows that are not dimmed is not.
-        let plain = render(TABLE, 60, Ink::text());
-        let kept = super::kept(&mut pages, TABLE, 60, Ink::text(), true);
-        assert_eq!(format!("{plain:?}"), format!("{kept:?}"));
-        // A page of three rows: the last is dimmed, the two before it are not.
-        let three = "one\ntwo\nthree\n";
-        let plain = render(three, 40, Ink::text());
-        let kept = super::kept(&mut pages, three, 40, Ink::text(), true);
-        assert_eq!(format!("{plain:?}"), format!("{kept:?}"));
-        pages.leave(1);
-        let dimmed = super::kept(&mut pages, three, 40, Ink::text(), true);
-        assert_eq!(dimmed.len(), plain.len());
-        for (at, line) in plain.iter().enumerate() {
-            // The rows after the first `leaves` are dimmed, whatever their own ink.
-            let want = if at < 1 {
-                line.alpha
-            } else {
-                line.alpha * super::LEAVES
-            };
-            assert!(
-                (dimmed[at].alpha - want).abs() < 1e-6,
-                "row {at}: {:?} against {:?}",
-                dimmed[at].alpha,
-                want
-            );
-        }
-        pages.leave(0);
-        let back = super::kept(&mut pages, three, 40, Ink::text(), true);
-        let unkept = render(three, 40, Ink::text());
-        assert_eq!(format!("{unkept:?}"), format!("{back:?}"));
     }
 
     // Listed before the code, how a table can fail: a row runs past the

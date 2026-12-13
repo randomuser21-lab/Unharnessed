@@ -49,11 +49,15 @@ const TITLE_CHARS: usize = 80;
 
 /// The saved sessions in `session_dir`, the newest first; only those
 /// started in `cwd` when it is given. `current` is this process's session.
-pub(super) fn list(session_dir: &Path, cwd: Option<&Path>, current: &str) -> Vec<Value> {
+pub(super) fn list(
+    session_dir: &Path,
+    cwd: Option<&Path>,
+    current: &str,
+) -> Vec<uh_types::acp::types::SessionListEntry> {
     let Ok(files) = std::fs::read_dir(session_dir) else {
         return Vec::new();
     };
-    let mut saved: Vec<(SystemTime, Value)> = files
+    let mut saved: Vec<(SystemTime, uh_types::acp::types::SessionListEntry)> = files
         .flatten()
         .map(|file| file.path())
         .filter(|path| {
@@ -65,23 +69,23 @@ pub(super) fn list(session_dir: &Path, cwd: Option<&Path>, current: &str) -> Vec
             if cwd.is_some_and(|cwd| !super::same_cwd(Path::new(&session.cwd), cwd)) {
                 return None;
             }
-            let mut meta = json!({ "path": path.display().to_string() });
-            if session.id == current {
-                meta["current"] = json!(true);
-            }
             let millis = session
                 .modified
                 .duration_since(SystemTime::UNIX_EPOCH)
                 .map_or(0, |since| since.as_millis() as i64);
-            let mut row = json!({
-                "sessionId": session.id,
-                "cwd": session.cwd,
-                "updatedAt": format_iso(millis),
-                "_meta": { "unharnessed": meta },
-            });
-            if let Some(title) = session.title {
-                row["title"] = json!(title);
-            }
+            let session_is_current = session.id == current;
+            let row = uh_types::acp::types::SessionListEntry {
+                session_id: session.id,
+                title: session.title,
+                cwd: Some(session.cwd),
+                updated_at: Some(format_iso(millis)),
+                meta: Some(uh_types::acp::types::SessionListEntryMeta {
+                    unharnessed: uh_types::acp::types::SessionListEntryMetaInner {
+                        path: path.display().to_string(),
+                        current: session_is_current,
+                    },
+                }),
+            };
             Some((session.modified, row))
         })
         .collect();

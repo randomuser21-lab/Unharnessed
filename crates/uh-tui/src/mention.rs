@@ -10,8 +10,6 @@ use std::path::{Component, Path, PathBuf, MAIN_SEPARATOR_STR};
 
 use url::Url;
 
-use crate::r#match::subsequence;
-
 /// The files the `@` menu offers at most.
 pub(crate) const SHOWN: usize = 50;
 
@@ -125,7 +123,7 @@ pub(crate) fn word_at(text: &str, caret: usize) -> Option<Word> {
 
 /// The folder's files as the `@` menu has them, and its subfolders: a
 /// mention may also name a folder (ending with `/`).
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default)]
 pub(crate) struct Paths {
     files: Vec<String>,
     /// `files` lower-cased, parallel to `files`: computed once, not per keystroke.
@@ -159,6 +157,13 @@ impl Paths {
         }
     }
 
+    /// Whether this listing offers what `other` does — the folder listed again,
+    /// which is the same folder while its names are.
+    #[must_use]
+    pub(crate) fn same_as(&self, other: &Paths) -> bool {
+        self.files == other.files
+    }
+
     #[must_use]
     pub(crate) fn is_empty(&self) -> bool {
         self.files.is_empty()
@@ -181,32 +186,56 @@ impl Paths {
                 .map(|&at| self.files[at].clone())
                 .collect();
         }
-        let mut ranked: Vec<(u8, usize)> = (self.lower.iter().enumerate())
-            .filter_map(|(at, path)| Some((rank(path, &query)?, at)))
-            .collect();
-        ranked.sort_by(|(a, one), (b, other)| {
-            (a.cmp(b))
-                .then(self.files[*one].len().cmp(&self.files[*other].len()))
-                .then(self.files[*one].cmp(&self.files[*other]))
-        });
-        (ranked.into_iter().take(SHOWN))
-            .map(|(_, at)| self.files[at].clone())
-            .collect()
+        // 0: the name starts with the query; 1: the name holds it; 2: the path
+        // holds it; 3: its letters are there in order.
+        let mut hits: Vec<(u8, usize)> = Vec::new();
+        let mut rest: Vec<usize> = Vec::new();
+        for (file, path) in self.lower.iter().enumerate() {
+            let name = name_of(path);
+            let grade = if name.starts_with(&query) {
+                0
+            } else if name.contains(&query) {
+                1
+            } else if path.contains(&query) {
+                2
+            } else {
+                rest.push(file);
+                continue;
+            };
+            hits.push((grade, file));
+        }
+        // A menu full of files that hold the query has no room for one whose
+        // letters are only in order, which sorts after all of them.
+        if hits.len() < SHOWN {
+            for &file in &rest {
+                // Its letters are there in order.
+                let mut wanted = query.chars();
+                let mut next = wanted.next();
+                for ch in self.lower[file].chars() {
+                    if Some(ch) == next {
+                        next = wanted.next();
+                    }
+                }
+                if next.is_none() {
+                    hits.push((3, file));
+                }
+            }
+        }
+        let files = &self.files;
+        let order = |a: &(u8, usize), b: &(u8, usize)| {
+            (a.0.cmp(&b.0))
+                .then(files[a.1].len().cmp(&files[b.1].len()))
+                .then(files[a.1].cmp(&files[b.1]))
+        };
+        // A folder where everything matches sorts nothing but its first fifty.
+        let shown = hits.len().min(SHOWN);
+        if shown < hits.len() {
+            hits.select_nth_unstable_by(shown - 1, order);
+        }
+        let best = &mut hits[..shown];
+        best.sort_by(order);
+        best.iter().map(|&(_, file)| files[file].clone()).collect()
     }
-}
-
-fn rank(path: &str, query: &str) -> Option<u8> {
-    let name = name_of(path);
-    if name.starts_with(query) {
-        return Some(0);
-    }
-    if name.contains(query) {
-        return Some(1);
-    }
-    if path.contains(query) {
-        return Some(2);
-    }
-    subsequence(path, query).then_some(3)
 }
 
 /// A path's last part: a folder keeps its `/`.

@@ -5,6 +5,8 @@
 use std::collections::HashMap;
 
 use serde_json::Value;
+use uh_types::acp::config_options::{ModelPair, SessionConfigSelectOption};
+use uh_types::acp::meta::UnharnessedModelMeta;
 
 use crate::providers::Provider;
 use crate::text::clean;
@@ -31,6 +33,10 @@ pub(crate) struct Model {
 /// it by its session) stays as `known` had it.
 #[must_use]
 pub(crate) fn listed(option: &Value, known: &[Model]) -> Vec<Model> {
+    // The option's own fields are the chat lot's to read; what is read here is
+    // its `options`, flattened. The grouping (`{ "group", "options" }`) has no
+    // shape in the contract -- a `select` carries none today -- so the nesting
+    // stays raw JSON and a group ACP adds later arrives without a change here.
     let entries = option.get("options").and_then(Value::as_array);
     let flat = entries.into_iter().flatten().flat_map(|entry| {
         match entry.get("options").and_then(Value::as_array) {
@@ -38,43 +44,82 @@ pub(crate) fn listed(option: &Value, known: &[Model]) -> Vec<Model> {
             None => vec![entry],
         }
     });
-    flat.filter_map(|choice| {
-        let value = choice.get("value")?.as_str()?;
-        let meta = choice.pointer("/_meta/unharnessed/model");
-        if let (None, Some(known)) = (meta, known.iter().find(|model| model.value == value)) {
-            return Some(known.clone());
-        }
-        let said = |key: &str| meta?.get(key)?.as_str().map(clean);
-        // Without details, the value is the `["provider", "id"]` pair.
-        let pair: Vec<String> = serde_json::from_str(value).unwrap_or_default();
-        let name = choice.get("name").and_then(Value::as_str).map(clean);
-        let cost = |key: &str| meta?.pointer(&format!("/cost/{key}"))?.as_f64();
-        Some(Model {
-            value: value.to_string(),
-            id: (said("id").or_else(|| pair.get(1).map(|id| clean(id))))
-                .unwrap_or_else(|| clean(value)),
-            name: (said("name").or(name)).unwrap_or_else(|| clean(value)),
-            provider: (said("provider").or_else(|| pair.first().map(|id| clean(id))))
-                .unwrap_or_default(),
-            window: (meta.and_then(|meta| meta.get("contextWindow")))
-                .map_or(0, |window| window.as_u64().unwrap_or(0)),
-            cost: cost("input").zip(cost("output")),
-            input: (meta.and_then(|meta| meta.get("input")))
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect(),
+    (flat)
+        .filter_map(|choice| {
+            // One choice at a time: a choice the contract cannot read is left
+            // out, as a choice without a value always was, and never costs the
+            // list.
+            let choice: SessionConfigSelectOption = serde_json::from_value(choice.clone()).ok()?;
+            // The details ride in the value's `_meta`; their absence is what
+            // makes a value the one already in use, so presence, not
+            // readability, decides whether `known` is consulted.
+            let details =
+                (choice.meta.as_ref()).and_then(|meta| meta.pointer("/unharnessed/model"));
+            if let (None, Some(known)) = (
+                details,
+                known.iter().find(|model| model.value == choice.value),
+            ) {
+                return Some(known.clone());
+            }
+            let details: Option<UnharnessedModelMeta> =
+                (details.cloned()).and_then(|model| serde_json::from_value(model).ok());
+            let said = |of: Option<&str>| of.map(clean);
+            let value = choice.value;
+            // Without details, the value is the `["provider", "id"]` pair.
+            let pair = ModelPair::from_wire(&value);
+            let name = said(Some(choice.name.as_str()));
+            let cost = (details.as_ref())
+                .and_then(|details| details.cost.as_ref())
+                .and_then(|price| Some((price.input?.as_f64(), price.output?.as_f64())));
+            Some(Model {
+                value: value.clone(),
+                id: said((details.as_ref()).and_then(|details| details.id.as_deref()))
+                    .or_else(|| pair.as_ref().map(|pair| clean(&pair.model)))
+                    .unwrap_or_else(|| clean(&value)),
+                name: said((details.as_ref()).and_then(|details| details.name.as_deref()))
+                    .or(name)
+                    .unwrap_or_else(|| clean(&value)),
+                provider: said((details.as_ref()).and_then(|details| details.provider.as_deref()))
+                    .or_else(|| pair.as_ref().map(|pair| clean(&pair.provider)))
+                    .unwrap_or_default(),
+                window: (details.as_ref())
+                    .and_then(|details| details.context_window)
+                    .unwrap_or(0),
+                cost,
+                input: (details.as_ref())
+                    .and_then(|details| details.input.as_deref())
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|input| match input {
+                        uh_types::ai::ModelInput::Image => "image".to_string(),
+                        uh_types::ai::ModelInput::Text => "text".to_string(),
+                        uh_types::ai::ModelInput::Other => "other".to_string(),
+                    })
+                    .collect(),
+            })
         })
-    })
-    .collect()
+        .collect()
 }
 
 /// The row of provider `id` that is in use.
 fn row<'a>(providers: &'a [Provider], id: &str) -> Option<&'a Provider> {
     let of = || providers.iter().filter(|row| row.key.id == id);
     of().find(|row| row.connected).or_else(|| of().next())
+}
+
+/// What is said of a model whose provider has no credential configured, on
+/// its row of the models' menu and on the bar under the message box: the
+/// ink says it too, but a word says why.
+pub(crate) const NO_KEY: &str = " · no key";
+
+/// Whether provider `id` has a credential configured, as the agent's list
+/// says: `None` while the list has not come, or when it holds no row for
+/// `id`. A provider nothing is known of is not called broken: a shared
+/// `models.json` may gain its key later, and a local server's row is
+/// legitimate before it is reachable.
+#[must_use]
+pub(crate) fn connected(providers: Option<&[Provider]>, id: &str) -> Option<bool> {
+    row(providers?, id).map(|row| row.connected)
 }
 
 /// A provider's name, as its row gives it; its id while there is none.

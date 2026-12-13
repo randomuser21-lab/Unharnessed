@@ -58,8 +58,8 @@ over an agent process of its own.
   (`available_commands_update`): `/compact`, the prompt
   templates, the skills under the name the agent has for them
   (`/skill:<name>`; its built-in ones are its own business), then the
-  screen's own (`/new`, `/history`, `/model`, `/effort`, `/settings`,
-  `/quit`). A row each: the name, what it takes, what it does. What is
+  screen's own (`/new`, `/history`, `/model`, `/effort`, `/todo`, `/panel`,
+  `/settings`, `/skills`, `/btw`, `/quit`). A row each: the name, what it takes, what it does. What is
   typed keeps the ones whose name has it, those that start with it first;
   a skill is found by its short name too, `/history` and `/quit` by
   `/resume` and `/exit`. The arrows choose one; Tab writes its name and a
@@ -142,7 +142,7 @@ over an agent process of its own.
   (`unharnessed --mode acp`, with the launch's own options, in a process
   group of its own) and is its ACP client: `initialize`, then
   `session/new`, or `session/load` when the launch was on a saved
-  conversation (`--continue`, the internal `--unharnessed-resume <session>`, `--fork`), which comes
+  conversation (`--continue`, `--resume <session>`, `--fork`), which comes
   back with its kernel's variables. Enter sends the message
   (`session/prompt`); written while the agent works, a message waits its
   turn, shown held back. `Ctrl+Enter` (where the terminal tells it from
@@ -155,53 +155,44 @@ over an agent process of its own.
   agent (`session/cancel`) and brings the messages that waited back to the
   message box, the ones the turn had not taken first. `Ctrl+C` empties the message box, else stops the agent,
   else leaves; `Ctrl+D` on an empty box, `Ctrl+Q` and `/quit` leave;
-  `Ctrl+O` opens or closes the conversation's folds, `Ctrl+K` closes or
-  opens the panel; `Ctrl+P` opens the models, `Ctrl+T` the reasoning effort,
-  `Ctrl+R` the saved conversations, `Ctrl+N` a new one; `Ctrl+V` (or `Cmd+V`) attaches the clipboard's image. An open variable's value and an open server's last lines are
+  `Ctrl+O` opens or closes the conversation's folds, `Ctrl+T` the reasoning
+  effort; the panel (`/panel`), the models, the saved conversations and a
+  new conversation go through their own rows, the `/` menu's commands and a
+  click; `Ctrl+V` (or `Cmd+V`) attaches the clipboard's image. An open variable's value and an open server's last lines are
   asked of the kernel, again when they change. A message given at the
   launch is sent first, the launch's other messages after it. Leaving
   closes the agent's input: it saves its kernel and exits (the wait is
   told when it lasts), and the terminal says how to come back
-  (`unharnessed --continue`). An agent that dies is told in the
+  (`unharnessed --resume <id>`). An agent that dies is told in the
   conversation, with what it last wrote on its error output; the launch's
   own, ending before any session opened, leaves its reason on the
   terminal, exit code 1. The saved conversations, or a new one, then start
   another agent.
-- **The providers** (`providers.rs`): only their list, read over the
+- **The providers** (`providers.rs`): their list, read over the
   agent's `_unharnessed/providers/list` for the model pickers (each
   provider's name, whether a credential is configured for it, and a local
-  server's models). There is no providers' screen and no `/login`: the API
-  key lives in the user's `models.toml`, edited by hand, and a
-  `_unharnessed/providers/reload` re-reads the catalog when it changed in
-  another agent.
-- **The settings** (`settings.rs`), over the agent's `_unharnessed/settings/*`, `mcp/*`
-  and `skills/*` methods: "Settings" on the wordmark's row, `Ctrl+S` or
-  `/settings` opens their screen in the conversation's place, a tab each.
-  *General*: compaction, retries, switching providers, usage limits,
-  images; a switch flips at Enter, Space or a click, a number is typed in
-  its unit in its row (seconds and hours are stored as the file's
-  milliseconds; emptied, the default is back and the key leaves the file),
-  a model is picked from a list under its row (the image model among those
-  that read images); a group's other settings dim while its switch is off.
-  *MCP*: the user's servers (the `mcpServers` setting, each with how it
-  stands, where it is and its switch; a form to add or change one, reached
-  by a URL with its sign-in or by a command with the variables it gets,
-  what the form does not show of an entry kept; removed once asked again),
-  the catalog's services signed in to, and the Marketplace, searched,
-  whose services are added by a token (written as dots, left out of a
-  token entry). *Skills*: the skills the agent finds, the user's with a
-  switch, a form that makes one (its file is told), the folders added to
-  the ones it reads. *Instructions*: the groups of the
-  `modelInstructions` setting, each a list of models to check and a text;
-  the models of providers that are not connected stay in the file unseen.
-  A change is written at once and shows before the agent answers; refused,
-  why shows under its row. What the agent reads when it starts is told
-  from what its first answer said: "Restart agent" then starts another
-  agent on the conversation, the settings staying on the screen. The
-  arrows choose a row, Enter acts on it, Tab goes through the tabs (in a
-  form: through its fields and buttons), Esc steps back.
+  server's models). The list is read again with
+  `_unharnessed/providers/reload` each time the models menu opens, so a
+  `models.toml` edited by hand is picked up without leaving the
+  conversation. There is no providers' screen and no `/login`: the API
+  key lives in the user's `models.toml`, edited by hand.
+- **The settings** (`settings.rs`), over the agent's `_unharnessed/settings/*`
+  and `skills/*` methods. `/settings` opens the screen in the conversation's
+  place: one row per key the agent reports, whether the file sets it or the
+  agent's default does, the eight that only apply at the next start marked as
+  such, and the whole file's errors above the rows when it could not be read.
+  The twelve writable ones are a switch, a bounded number typed in its row, the
+  preset's three words, or a model picked from the models' menu; a write goes
+  to the agent, which is what refuses it, and the refusal shows under its row
+  while the row keeps what it had. `/skills` lists the skills the agent finds,
+  each with its source (the agent's own, the user's, a folder, the project) and
+  its state: a skill turned off but still running says `on → off` rather than
+  one of the two, since skills load when the agent starts. What keeps a skill
+  from loading is listed above them, with its file. Enter turns a skill on or
+  off through `_unharnessed/skills/set`, and the answer is what the rows show.
+  A screen is left with Esc; nothing but its command opens one.
 - **The model and the effort** (`pick.rs`, `models.rs`), over the session's `model` and `thought_level` options
-  (`session/set_config_option`). A click on the bar's model, `Ctrl+P` or
+  (`session/set_config_option`). A click on the bar's model or
   `/model` opens the models over the message box: each with its
   provider's name, its context window and what a million tokens cost,
   the provider in use first, the model
@@ -215,7 +206,7 @@ over an agent process of its own.
   the agent answers then: the effort follows the model, and a change it
   refuses is put back and told in the conversation.
 - **The saved conversations** (`history.rs`): "History"
-  on the wordmark's row, `Ctrl+R`, `/resume` or `/history` opens their
+  on the wordmark's row, `/resume` or `/history` opens their
   screen in the conversation's place.
   The folder's conversations (`session/list`), the newest first, each
   with the start of its first message and how long ago it was written to;
@@ -223,9 +214,11 @@ over an agent process of its own.
   what is typed always does. The arrows choose a row, Enter or a click
   opens it; Delete, or a click on the row's "Delete", asks once more on
   the row, then deletes it with its kernel's saved state
-  (`_unharnessed/sessions/delete`). "New chat", `Ctrl+N` or `/new` starts
+  (`_unharnessed/sessions/delete`). "New chat" or `/new` starts
   a new conversation (not from one nothing was asked in). There is one
-  conversation at a time: leaving one lets go of its agent, which stops
+  conversation at a time: leaving one closes its conversation on purpose
+  (`session/close`, its answer waited for up to three seconds) and then
+  lets go of its agent, which stops
   its turn, saves its kernel and exits on its own while another starts
   (with the launch's options, without what chose the launch's
   conversation); what waited to be sent comes back to the message box.
@@ -237,7 +230,12 @@ over an agent process of its own.
   `_unharnessed/kernel/tail`, `kill` and `preview`), a
   part of what the conversation handles, its compactions with it (the
   usage's `compacting`, then `_meta.unharnessed.compaction`: one that did
-  not run leaves). A conversation that comes back shows settled: nothing of it
+  not run leaves; a nudge armed for the next request and a compaction
+  turn that started on its own say so once, over `context_nudge` and
+  `context_compaction_request`). The usage carries what the conversation
+  spent, what the cache saved and the threshold automatic compaction
+  waits for, beside the tokens, the window and the averages.
+  A conversation that comes back shows settled: nothing of it
   moves in but the kernel's line, and its turns carry no time (how long
   they took was not kept).
   A new agent is a new conversation (`initialize` starts it from nothing).
@@ -261,11 +259,10 @@ over an agent process of its own.
   capture), or set `UH_MOUSE=0` to hand the mouse back for good; what
   the keyboard does either way: `PageUp`/`PageDown` (and the arrows)
   scroll, `Ctrl+O` opens or closes the folds, `Shift+↑`/`Shift+↓`
-  brings back an earlier message to change, `Esc` stops, `Ctrl+K` the
-  panel.
+  brings back an earlier message to change, `Esc` stops.
 ## Non-goals, for now
 
- No fast mode switch. A restart stops the turn that runs, as leaving
+No fast mode switch. A restart stops the turn that runs, as leaving
 a conversation does. An image is never shrunk here: one past the agent's
 limit is refused while `images.autoResize` is on. Images show by their
 names, not as pictures, and a conversation that comes back has lost the
@@ -276,7 +273,8 @@ does not go on working in the background: its
 turn stops. The saved conversations are the session's folder's only, and
 none says that another process holds it before it is opened. An agent
 that stopped is not started again on its conversation: the saved
-conversations bring it back. The `/` menu shows a dozen rows at a time: the arrows bring the others in, the wheel does not. A
+conversations bring it back. The `/` menu shows a dozen
+rows at a time: the arrows bring the others in, the wheel does not. A
 skill's command comes back, with a saved conversation, as what the agent
 made of it (its `<skill>` block, also the conversation's title among the
 saved ones): the agent keeps no trace of what was typed. The messages sent
@@ -306,5 +304,5 @@ Everything else is crate-private.
 
 ## Depends on
 
-No other crate of the workspace: the agent is a process, started by its
-path.
+`uh-core`, for the types the client and the agent both speak; the agent
+itself is a process, started by its path.

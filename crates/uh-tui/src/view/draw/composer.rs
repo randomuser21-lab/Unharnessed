@@ -14,19 +14,25 @@ use crate::theme::{Rgb, ACCENT, INK, RAISED};
 
 use std::borrow::Cow;
 
-use crate::view::{CHANGE, DROP, EDIT, END, IMAGE, NOW, PLACEHOLDER, RESUME, STOP};
+use crate::view::{CHANGE, DROP, EDIT, END, GONE, IMAGE, NOW, PLACEHOLDER, RESUME, STOP};
 
 use super::{joined, short, Area, Edited, Ui, Waiting};
 
+/// The message box, a surface `rows` high: the messages that wait on top,
+/// while some do; the message being written (what the box asks for, while
+/// there is none) with its caret; and under it the box's bar. Answers where
+/// the mark that stops the agent is, while it works, and where a click
+/// lands on what the box leads to.
 pub(super) fn composer(
     canvas: &mut Canvas,
     chat: &Chat,
     laid: &Laid,
     area: (u16, u16, u16, u16),
     ui: &Ui,
-    noted: Option<&(String, bool)>,
+    top_rows: u16,
     tray: &Tray,
 ) -> (Option<(u16, u16)>, Vec<Area>) {
+    let noted = super::noted(chat, ui);
     let (x, y, w, rows) = area;
     let wide = usize::from(w);
     for row in 0..rows {
@@ -44,9 +50,12 @@ pub(super) fn composer(
         spot: spot.clone(),
     }));
     let tray_rows = cells(tray.rows.len());
-    // What stands over the message, a row each.
+    // What stands over the message, a row each; the message starts under them.
     let mut top = y + 1 + tray_rows;
-    let (y, rows) = (y + tray_rows, rows - tray_rows);
+    let (y, rows) = (
+        y + tray_rows + top_rows,
+        rows.saturating_sub(tray_rows + top_rows),
+    );
     if ui.editing.is_some() {
         let (row, end) = editing_row(room, ui);
         canvas.put(x + 2, top, x + w, &row, 1.0);
@@ -69,7 +78,7 @@ pub(super) fn composer(
         }));
         top += 1;
     }
-    if let Some((said, refused)) = noted.map(|(said, refused)| (said, *refused)) {
+    if let Some((said, refused)) = noted.as_ref().map(|(said, refused)| (said, *refused)) {
         let ink = if refused { Ink::danger() } else { Ink::muted() };
         canvas.put(x + 2, top, x + w, &fit(glyphs(said, ink, 0), room), 1.0);
     }
@@ -77,7 +86,9 @@ pub(super) fn composer(
     // While the models are searched, what is typed goes to their menu: the caret is there.
     let writes = !matches!(ui.pick, Some(Pick::Models(_)));
     if laid.rows.iter().all(Vec::is_empty) {
-        let mut ask = glyphs(PLACEHOLDER, Ink::faint(), 0);
+        // An agent that is gone asks for nothing: its placeholder says so.
+        let placeholder = if chat.gone { GONE } else { PLACEHOLDER };
+        let mut ask = glyphs(placeholder, Ink::faint(), 0);
         if let Some(first) = ask.first_mut().filter(|_| writes) {
             first.ink = caret;
         }
@@ -467,12 +478,15 @@ fn chain(parts: &[(usize, bool)]) -> usize {
 }
 
 /// What stands in the bar for the model: its name in a chip, a click on
-/// which opens the models' menu.
+/// which opens the models' menu. On its right, [the aside](aside): the two
+/// numbers the user cannot read anywhere else — what the conversation cost,
+/// and the threshold it is compacted at — with the context's tokens and the
+/// session's averages.
 fn bar(chat: &Chat, room: usize, ui: &Ui) -> (Vec<Glyph>, Vec<(usize, usize, Spot)>) {
     let space = |cells: usize| glyphs(&" ".repeat(cells), Ink::faint(), 0);
     let over = |spot: Spot| ui.over == Some(spot);
-    let models = ui.live && !chat.models.is_empty();
-    let efforts = ui.live && chat.efforts.len() > 1;
+    let models = !chat.models.is_empty();
+    let efforts = chat.efforts.len() > 1;
     let model = {
         let open = matches!(ui.pick, Some(Pick::Models(_)));
         let name = chat.model.as_deref().unwrap_or_default();
@@ -490,7 +504,66 @@ fn bar(chat: &Chat, room: usize, ui: &Ui) -> (Vec<Glyph>, Vec<(usize, usize, Spo
     } else {
         joined([model.clone(), space(3), effort])
     };
-    let both_w = width(&both);
+    let named = width(&model);
+    let stop = stop(chat);
+    let (left, right, cost) = match aside(chat, room, (width(&both), named)) {
+        Some((true, right, cost)) => (both, right, cost),
+        Some((false, right, cost)) => (model, right, cost),
+        // Narrower than the model and the stop mark: the model is cut.
+        None => (
+            fit(model, room.saturating_sub(width(&stop) + 2)),
+            stop,
+            None,
+        ),
+    };
+    // What the left part kept of the model and of the effort.
+    let kept = width(&left);
+    let mut links = Vec::new();
+    if models && named > 0 {
+        links.push((0, kept.min(named), Spot::Model));
+    }
+    if efforts && kept > named + 3 {
+        links.push((named + 3, kept, Spot::Effort));
+    }
+    let mut gap = room.saturating_sub(kept + width(&right));
+    let mut right = right;
+    // What the cache saved of the spend is its second reading, said right after
+    // it and out of the bar's slack: it takes room nothing else needed, so it
+    // costs no part of the row and drops nothing when the terminal is narrow.
+    if let Some((_, to)) = cost {
+        let saved = saved(chat.usage);
+        let more = width(&saved) + 2;
+        if !saved.is_empty() && gap >= more {
+            let mut said = glyphs("  ", Ink::faint(), 0);
+            said.extend(saved);
+            right.splice(to..to, said);
+            gap -= more;
+        }
+    }
+    (joined([left, space(gap), right]), links)
+}
+
+/// A part of the bar's right side, with whether it is the spend — the one part
+/// that has a second reading to say after it.
+type Part<'a> = (&'a [Glyph], bool);
+
+/// The bar's right side: whether it fits beside the whole left part (the
+/// model and the effort) or only beside the model's name, its glyphs, and
+/// where in them the spend stands.
+type Aside = (bool, Vec<Glyph>, Option<(usize, usize)>);
+
+/// The bar's right part, and whether it fits beside the whole left part (the
+/// model and the effort) or only beside the model's name: the stop mark first,
+/// then the numbers that say where the context is, what the conversation cost,
+/// the threshold a compaction runs at by itself, and the session's averages.
+/// The rows are tried fullest first and each gives up what the screen can do
+/// without before it gives up the numbers, so the bar never wraps or overflows:
+/// it only says less. Also answers where, in the right part, the spend stands:
+/// what the cache saved of it is said right there. `None` when not even the
+/// model's name and the stop mark fit.
+fn aside(chat: &Chat, room: usize, left: (usize, usize)) -> Option<Aside> {
+    let (both_w, named) = left;
+    let space = |cells: usize| glyphs(&" ".repeat(cells), Ink::faint(), 0);
     // Until a reply measures the context, there is nothing to say of it.
     let (mut numbers, mut word) = (Vec::new(), Vec::new());
     if let Some((usage, tokens)) = chat.usage.and_then(|usage| Some((usage, usage.tokens?))) {
@@ -502,78 +575,143 @@ fn bar(chat: &Chat, room: usize, ui: &Ui) -> (Vec<Glyph>, Vec<(usize, usize, Spo
             word = glyphs(" context", Ink::faint(), 0);
         }
     }
-    let speed = speed(chat.usage);
     let stop = stop(chat);
-    // The right part joins its parts with a two-cell blank between the ones
-    // that are not empty. Only the chosen candidate row is built.
-    let right = |parts: &[&[Glyph]]| -> Vec<Glyph> {
-        let mut out = Vec::new();
-        for part in parts.iter().copied().filter(|part| !part.is_empty()) {
-            if !out.is_empty() {
-                out.extend(space(2));
-            }
-            out.extend_from_slice(part);
-        }
-        out
-    };
-    let fits = |left: usize, right: usize| {
-        let right = if right == 0 { 0 } else { right + 2 };
-        left + right <= room
-    };
-    let named = width(&model);
-    let (stop_w, num_w, word_w, speed_w) =
-        (width(&stop), width(&numbers), width(&word), width(&speed));
-    let (stop_e, num_e, word_e, speed_e) = (
-        stop.is_empty(),
-        numbers.is_empty(),
-        word.is_empty(),
-        speed.is_empty(),
-    );
-    // The candidate rows, in order: the left part, and the parts the right one
-    // joins. The stop mark stands before the numbers, so they stay where they
-    // are when it comes and goes; the averages stand after them.
-    let candidates = [
+    let cost = spent(chat.usage);
+    let compact_at = threshold(chat.usage, true);
+    let compact_short = threshold(chat.usage, false);
+    let speed = speed(chat.usage);
+    let context = joined([numbers.clone(), word]);
+    // Each row: whether it keeps the effort beside the model's name, and its
+    // parts after the stop mark, each with whether it is the spend.
+    let rungs: [(bool, [Part; 4]); 8] = [
         (
-            both_w,
-            chain(&[
-                (stop_w, stop_e),
-                (num_w + word_w, num_e && word_e),
-                (speed_w, speed_e),
-            ]),
-            0u8,
+            true,
+            [
+                (&context, false),
+                (&cost, true),
+                (&compact_at, false),
+                (&speed, false),
+            ],
         ),
         (
-            both_w,
-            chain(&[(stop_w, stop_e), (num_w, num_e), (speed_w, speed_e)]),
-            1,
+            true,
+            [
+                (&numbers, false),
+                (&cost, true),
+                (&compact_at, false),
+                (&speed, false),
+            ],
         ),
-        (both_w, stop_w, 2),
-        (width(&model), stop_w, 3),
+        (
+            true,
+            [
+                (&numbers, false),
+                (&cost, true),
+                (&compact_short, false),
+                (&speed, false),
+            ],
+        ),
+        (
+            true,
+            [
+                (&numbers, false),
+                (&cost, true),
+                (&compact_short, false),
+                (&[], false),
+            ],
+        ),
+        (
+            true,
+            [(&numbers, false), (&cost, true), (&[], false), (&[], false)],
+        ),
+        (
+            true,
+            [(&numbers, false), (&[], false), (&[], false), (&[], false)],
+        ),
+        (
+            true,
+            [(&[], false), (&[], false), (&[], false), (&[], false)],
+        ),
+        (
+            false,
+            [(&[], false), (&[], false), (&[], false), (&[], false)],
+        ),
     ];
-    let (left, right) = match candidates
-        .into_iter()
-        .find(|(left, right, _)| fits(*left, *right))
-    {
-        Some((_, _, 0)) => {
-            let nw = joined([numbers, word]);
-            (both, right(&[&stop[..], &nw[..], &speed[..]]))
+    let stop_w = width(&stop);
+    let (whole, parts) = (rungs.iter()).find(|(whole, parts)| {
+        let left = if *whole { both_w } else { named };
+        let widths: Vec<(usize, bool)> = std::iter::once((stop_w, stop.is_empty()))
+            .chain(parts.iter().map(|(part, _)| (width(part), part.is_empty())))
+            .collect();
+        let right = chain(&widths);
+        left + if right == 0 { 0 } else { right + 2 } <= room
+    })?;
+    let mut row = Vec::new();
+    let mut cost_at = None;
+    for (part, is_cost) in std::iter::once((&stop[..], false)).chain(parts.iter().copied()) {
+        if part.is_empty() {
+            continue;
         }
-        Some((_, _, 1)) => (both, right(&[&stop[..], &numbers[..], &speed[..]])),
-        Some((_, _, 2)) => (both, right(&[&stop[..]])),
-        Some((_, _, _)) => (model, right(&[&stop[..]])),
-        None => (fit(model, room.saturating_sub(stop_w + 2)), stop),
+        if !row.is_empty() {
+            row.extend(space(2));
+        }
+        if is_cost {
+            cost_at = Some((width(&row), width(&row) + width(part)));
+        }
+        row.extend_from_slice(part);
+    }
+    Some((*whole, row, cost_at))
+}
+
+/// What the conversation cost, in dollars: `$1.23`.
+fn spent(usage: Option<Usage>) -> Vec<Glyph> {
+    let Some(usage) = usage.filter(|usage| usage.cost.is_finite() && usage.cost > 0.0) else {
+        return Vec::new();
     };
-    // What the left part kept of the model and of the effort.
-    let kept = width(&left);
-    let mut links = Vec::new();
-    if models && named > 0 {
-        links.push((0, kept.min(named), Spot::Model));
+    glyphs(&money(usage.cost), Ink::muted(), 0)
+}
+
+/// What the provider's cache saved of the conversation's spend: `\u{b7} saved
+/// $1.20`. The spend's second reading, and not a cell of its own: most sessions
+/// never reuse a prompt, and a permanent `saved $0.00` is noise in a bar that
+/// has to fit in one row.
+fn saved(usage: Option<Usage>) -> Vec<Glyph> {
+    let Some(usage) =
+        usage.filter(|usage| usage.cache_saved.is_finite() && usage.cache_saved > 0.0)
+    else {
+        return Vec::new();
+    };
+    joined([
+        glyphs("\u{b7} saved ", Ink::faint(), 0),
+        glyphs(&money(usage.cache_saved), Ink::muted(), 0),
+    ])
+}
+
+/// Dollars, in as many digits as it takes to say something: `$0.42`, and
+/// `$0.004` for a fraction of a cent that `$0.00` would hide.
+fn money(dollars: f64) -> String {
+    if dollars < 0.01 {
+        format!("${dollars:.3}")
+    } else {
+        format!("${dollars:.2}")
     }
-    if efforts && kept > named + 3 {
-        links.push((named + 3, kept, Spot::Effort));
-    }
-    let gap = room.saturating_sub(kept + width(&right));
-    (joined([left, space(gap), right]), links)
+}
+
+/// The context's size past which a compaction runs by itself: `compacts at
+/// 61.0k`, and `auto 61.0k` where the words do not fit. Empty when automatic
+/// compaction is off (the agent then sends no threshold).
+fn threshold(usage: Option<Usage>, long: bool) -> Vec<Glyph> {
+    let Some(at) = usage
+        .and_then(|usage| usage.compact_at)
+        .filter(|at| *at > 0)
+    else {
+        return Vec::new();
+    };
+    let words = if long { "compacts at " } else { "auto " };
+    joined([
+        glyphs(words, Ink::faint(), 0),
+        glyphs(&short(at), Ink::muted(), 0),
+    ])
 }
 
 /// The session averages at the bar's right: the mean TTFT and the mean

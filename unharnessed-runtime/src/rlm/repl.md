@@ -41,7 +41,6 @@ may format requests freely; the runtime parses any valid JSON.
 | `snapshot` | `{"type":"snapshot","id":str,"path":str,"manifest_path":str,"max_bytes"?:int,"max_variable_bytes"?:int,"prune_oversized"?:bool}` |
 | `restore` | `{"type":"restore","id":str,"path":str,"max_bytes"?:int,"max_variable_bytes"?:int,"replace"?:bool}` |
 | `list_names` | `{"type":"list_names","id":str}` |
-| `mcp_status` | `{"type":"mcp_status","id":str,"servers":[str,...],"timeout_ms"?:number}` — host-side view query: per-server tool listing (opens each server on demand). At most 8 servers are listed (the rest of the list is ignored), `timeout_ms` is clamped to 1 ms–60 s per server (default 10 s), and the whole request is bounded by a 120 s deadline; the `done` frame carries `connections: [{server, tools: [{name, description}] | null, error: str | null}]` |
 | `bash_activity` | `{"type":"bash_activity","id":str,"action":"list"|"tail"|"kill"|"kill_all","activityId"?:str,"lines"?:int}` — out-of-band even during a running cell; tail lines 1–200 (default 50), every response capped at 16 KiB; `id` and `activityId` are limited to 256 characters; opaque IDs resolve only against this kernel’s handles |
 | `task_activity` | `{"type":"task_activity","id":str,"action":"list"|"cancel"|"kill_all","target"?:str}` — out-of-band even during a running cell; `target` is required for `cancel`; `id` and `target` are limited to 256 characters |
 | `variables` | `{"type":"variables","id":str}` — out-of-band; the `done` frame carries `variables`, one row per user-defined name |

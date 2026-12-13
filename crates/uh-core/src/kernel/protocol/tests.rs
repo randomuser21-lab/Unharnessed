@@ -81,16 +81,57 @@ fn request_frame_matches_value_serialization() {
             replace: true,
         },
         Request::ListNames,
-        Request::McpStatus {
-            servers: vec!["a".into(), "b\"".into()],
-            timeout_ms: 42,
-        },
         Request::Shutdown,
     ];
     for request in requests {
         let mut frame = request.to_json();
         frame["id"] = json!("cell-1");
         assert_eq!(request.to_frame("cell-1").unwrap(), frame.to_string());
+    }
+}
+
+/// The wire bytes are the contract with the Python runtime: pin every
+/// variant's exact frame, independent of the `Value` reference path.
+#[test]
+fn request_frames_are_pinned_byte_for_byte() {
+    let cases = [
+        (
+            Request::Execute {
+                code: "x".to_string(),
+            },
+            r#"{"type":"execute","code":"x","id":"c1"}"#,
+        ),
+        (Request::Interrupt, r#"{"type":"interrupt","id":"c1"}"#),
+        (
+            Request::HostReply {
+                data: json!({"a": 1}),
+            },
+            r#"{"type":"host_reply","data":{"a":1},"id":"c1"}"#,
+        ),
+        (
+            Request::Snapshot {
+                path: "/p".into(),
+                manifest_path: "/m".into(),
+                max_bytes: 1,
+                max_variable_bytes: 2,
+                prune_oversized: true,
+            },
+            r#"{"type":"snapshot","path":"/p","manifest_path":"/m","max_bytes":1,"max_variable_bytes":2,"prune_oversized":true,"id":"c1"}"#,
+        ),
+        (
+            Request::Restore {
+                path: "/p".into(),
+                max_bytes: 3,
+                max_variable_bytes: 4,
+                replace: false,
+            },
+            r#"{"type":"restore","path":"/p","max_bytes":3,"max_variable_bytes":4,"replace":false,"id":"c1"}"#,
+        ),
+        (Request::ListNames, r#"{"type":"list_names","id":"c1"}"#),
+        (Request::Shutdown, r#"{"type":"shutdown","id":"c1"}"#),
+    ];
+    for (request, expected) in cases {
+        assert_eq!(request.to_frame("c1").unwrap(), expected, "{request:?}");
     }
 }
 

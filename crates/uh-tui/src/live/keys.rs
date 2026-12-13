@@ -1,5 +1,5 @@
 use super::{
-    clipboard, message, Attached, Came, Clip, Edited, Editing, Instant, KeyCode, KeyEvent,
+    clipboard, message, Attached, Came, Clip, Edited, Editing, Instant, Job, KeyCode, KeyEvent,
     KeyModifiers, Message, Session, CLIP_STALE, MOST,
 };
 
@@ -15,6 +15,9 @@ impl Session {
         }
         if self.desk.ui.pick.is_some() {
             return self.pick_key(key);
+        }
+        if self.desk.ui.skills && self.skills_key(key) {
+            return true;
         }
         let offered = self.desk.ui.menu.is_some();
         let goes_on = self.desk.menu_key(key) || self.box_key(key);
@@ -80,12 +83,7 @@ impl Session {
             KeyCode::Enter if plain => return self.submit(false),
             KeyCode::Enter if key.modifiers == KeyModifiers::CONTROL => return self.submit(true),
             KeyCode::Char('o') if ctrl => self.desk.ui.folds.toggle_all(),
-            KeyCode::Char('k') if ctrl => self.desk.toggle_panel(),
-            KeyCode::Char('n') if ctrl => self.new_chat(),
-            KeyCode::Char('r') if ctrl => self.history(),
-            KeyCode::Char('p') if ctrl => self.models(),
             KeyCode::Char('t') if ctrl => self.effort(),
-            KeyCode::Char('y') if ctrl => self.toggle_todo(),
             _ => {
                 self.desk.write(key);
             }
@@ -233,24 +231,36 @@ impl Session {
         self.reading.clipboard = false;
         self.reading.clip_at = None;
         let shrinks = self.shrinks();
-        let image = match (read, asked) {
+        // The file (or the bytes) are read and coded on the thread that does
+        // that, as a paste's are: a screenshot is not small.
+        let job = match (read, asked) {
             (Ok(Clip::File(path)), Some(text))
                 if path
                     .file_name()
                     .is_some_and(|name| name.to_string_lossy() == text) =>
             {
-                message::read(&path, shrinks)
+                Job::Paths(vec![path], shrinks)
             }
             (_, Some(text)) => {
                 self.desk.paste(&text);
                 return;
             }
-            (Ok(Clip::File(path)), None) => message::read(&path, shrinks),
+            (Ok(Clip::File(path)), None) => Job::Paths(vec![path], shrinks),
             (Ok(Clip::Image(bytes)), None) => {
-                message::attach(&message::unnamed(&self.desk.ui.images), &bytes, shrinks)
+                let name = message::unnamed(&self.desk.ui.images);
+                Job::Bytes(name, bytes, shrinks)
             }
-            (Err(why), None) => Err(why),
+            (Err(why), None) => {
+                self.attach(vec![Err(why)]);
+                return;
+            }
         };
-        self.attach(vec![image]);
+        if !self.read_images(job) {
+            let now = self.now();
+            self.chat.told(
+                now,
+                "Too many images are waiting to be read: this one was not attached.",
+            );
+        }
     }
 }

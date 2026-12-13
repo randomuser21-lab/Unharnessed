@@ -2688,9 +2688,11 @@ dependencies = [
  "ignore",
  "pulldown-cmark",
  "ratatui",
+ "serde",
  "serde_json",
  "tracing",
  "uh-core",
+ "uh-types",
  "unicode-segmentation",
  "unicode-width",
  "url",
@@ -2705,6 +2707,7 @@ dependencies = [
  "serde",
  "serde_json",
  "strsim",
+ "thiserror",
 ]
 
 [[package]]

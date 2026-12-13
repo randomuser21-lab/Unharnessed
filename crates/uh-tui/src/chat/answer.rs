@@ -1,3 +1,7 @@
+use uh_types::acp::config_options::{ConfigValue, SessionConfigOption};
+use uh_types::acp::types::AcpStopReason;
+
+use super::wire;
 use super::{
     clean, history, models, why, Asked, Chat, Item, Kind, Message, Preview, Set, Tone, Turn,
     TurnState, Value, LONG_AGO,
@@ -9,36 +13,33 @@ impl Chat {
             return;
         };
         let Some(asked) = self.asked.remove(&id) else {
-            match self.settings.answered(id, frame) {
-                Some(false) => self.line(
-                    now,
-                    vec![(
-                        Tone::Warning,
-                        "The agent's settings could not be read.".to_string(),
-                    )],
-                ),
-                Some(true) => {}
-                None => {
-                    self.providers.answered(id, frame);
-                }
-            }
+            self.others(now, id, frame);
             return;
         };
         let result = frame.get("result");
         match asked {
             Asked::Session => self.opened(now, frame),
+            // Neither fills a screen: the launch's lookup of the conversation
+            // the agent holds is the stage machine's (`Stage::Finding`), and a
+            // prompt that never went — it always does, `sent` replaces its
+            // marker with `Prompt` — started no turn to end.
+            Asked::Held | Asked::Side => {}
             Asked::Prompt(turn) => {
                 // The answer ends the last turn of the request.
                 let turn = self.sent_turn.unwrap_or(turn);
-                let state = match frame.get("error") {
-                    Some(_) => TurnState::Failed(why(frame, "The turn failed.")),
-                    None => match result
-                        .and_then(|result| result.get("stopReason"))
-                        .and_then(Value::as_str)
-                    {
-                        Some("cancelled") => TurnState::Cancelled,
+                let state = if frame.get("error").is_some() {
+                    TurnState::Failed(why(frame, "The turn failed."))
+                } else {
+                    let stop =
+                        result
+                            .and_then(|result| result.get("stopReason"))
+                            .and_then(|stop| {
+                                serde_json::from_value::<AcpStopReason>(stop.clone()).ok()
+                            });
+                    match stop {
+                        Some(AcpStopReason::Cancelled) => TurnState::Cancelled,
                         _ => TurnState::Done,
-                    },
+                    }
                 };
                 self.end(now, turn, state);
             }
@@ -107,40 +108,74 @@ impl Chat {
         }
     }
 
+    /// An answer to one of the requests that are not a conversation's: the
+    /// settings, the skills and the providers each take what is theirs
+    /// (`flow::other` sent them). A write is the screen's to show — its row
+    /// redrawn from the answer, its refusal kept for the key or the skill it
+    /// was made of — and only the settings' own could not be read leaves a
+    /// line in the conversation.
+    fn others(&mut self, now: f64, id: i64, frame: &Value) {
+        match self.settings.answered(id, frame) {
+            Some(false) => {
+                let why = (self.settings.unread.clone())
+                    .unwrap_or_else(|| "The agent's settings could not be read.".to_string());
+                self.line(now, vec![(Tone::Warning, why)]);
+            }
+            Some(true) => {}
+            None => {
+                let theirs = self.skills.answered(id, frame).is_some()
+                    || self.skills.wrote(id, frame).is_some();
+                // The agent's provider rows say which providers have a key:
+                // the bar says it again of the model in use.
+                if !theirs && self.providers.answered(id, frame) {
+                    self.remark();
+                }
+            }
+        }
+    }
+
     /// The session's pickers, as the agent gives them whole: the models
     /// and the one in use, the reasoning efforts and the one in use (a
     /// model that takes none has no such option).
-    pub(super) fn options(&mut self, options: &Value) {
-        let option = |id: &str| {
-            (options.as_array().into_iter().flatten())
-                .find(|option| option.get("id").and_then(Value::as_str) == Some(id))
-        };
-        if let Some(model) = option("model") {
-            if model.get("options").is_some() {
-                self.models = models::listed(model, &self.models);
+    pub(super) fn options(&mut self, options: &[SessionConfigOption]) {
+        let option = |id: &str| options.iter().find(|option| option.id == id);
+        if let Some(model) = option(wire::OPTION_MODEL) {
+            if !model.options.is_empty() {
+                // `models::listed` is the menu's own module and still reads its
+                // option as JSON; the typed option serializes back to the wire
+                // shape it came from.
+                let wire = serde_json::to_value(model).unwrap_or(Value::Null);
+                self.models = models::listed(&wire, &self.models);
             }
-            if let Some(current) = model.get("currentValue").and_then(Value::as_str) {
-                self.choose(current);
-            }
+            let ConfigValue::Select(current) = &model.current_value;
+            self.choose(current);
         }
-        let effort = option("thought_level");
-        let current = effort.and_then(|effort| effort.get("currentValue"));
-        self.effort = current.and_then(Value::as_str).map(clean);
-        self.efforts = (effort.and_then(|effort| effort.get("options")))
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(|level| level.get("value").and_then(Value::as_str))
-            .map(clean)
-            .collect();
+        let effort = option(wire::OPTION_THOUGHT_LEVEL);
+        self.effort = effort.map(|effort| {
+            let ConfigValue::Select(current) = &effort.current_value;
+            clean(current)
+        });
+        self.efforts = effort.map_or_else(Vec::new, |effort| {
+            effort
+                .options
+                .iter()
+                .map(|level| clean(&level.value))
+                .collect()
+        });
     }
 
     /// The agent's answer to an option set: what they all are now; or,
     /// refused, the screen shows again what is still in use (`before`),
     /// and why.
     pub(super) fn set_to(&mut self, now: f64, frame: &Value, before: Set) {
-        if let Some(options) = frame.pointer("/result/configOptions") {
-            return self.options(options);
+        if let Some(options) = frame
+            .get("result")
+            .and_then(|result| result.get("configOptions"))
+            .and_then(|options| {
+                serde_json::from_value::<Vec<SessionConfigOption>>(options.clone()).ok()
+            })
+        {
+            return self.options(&options);
         }
         let Set {
             chosen,
@@ -149,6 +184,7 @@ impl Chat {
             effort,
         } = before;
         (self.chosen, self.model, self.maker, self.effort) = (chosen, model, maker, effort);
+        self.remark();
         let why = why(frame, "the agent did not say why");
         let text = format!("The session was not changed: {why}");
         self.line(now, vec![(Tone::Error, text)]);
@@ -160,6 +196,30 @@ impl Chat {
         self.maker = model.map(|model| model.provider.clone());
         self.model = Some(model.map_or_else(|| clean(value), |model| model.name.clone()));
         self.chosen = Some(value.to_string());
+        self.remark();
+    }
+
+    /// The model in use, named as the bar under the message box gives it: its
+    /// own name, and — while the agent's list says its provider has no
+    /// credential configured — that too. The bar is where the model in use
+    /// stands, so it says what a send would be refused for before the send
+    /// is made, and says it again when a key is added or the list comes.
+    /// Nothing is said of a model whose provider the list does not hold, nor
+    /// while there is no list: unknown is not the same as broken.
+    fn remark(&mut self) {
+        let named = (self.chosen.as_deref())
+            .and_then(|chosen| self.models.iter().find(|model| model.value == chosen))
+            .map(|model| {
+                if models::connected(self.providers.list.as_deref(), &model.provider) == Some(false)
+                {
+                    format!("{}{}", model.name, models::NO_KEY)
+                } else {
+                    model.name.clone()
+                }
+            });
+        if let Some(named) = named {
+            self.model = Some(named);
+        }
     }
 
     /// The session's options as the screen shows them.
@@ -191,22 +251,12 @@ impl Chat {
     }
 
     pub(super) fn lines(&mut self, now: f64, kinds: Vec<Kind>) {
-        self.turns.push(Turn {
-            prompt: None,
-            images: Vec::new(),
-            rewind: None,
-            wake: None,
-            state: TurnState::Done,
-            items: kinds
-                .into_iter()
-                .map(|kind| Item { at: now, kind })
-                .collect(),
-            at: now,
-            began: now,
-            ended: Some(now),
-            side: false,
-            replayed: false,
-        });
+        let mut turn = Turn::new(now, TurnState::Done);
+        turn.items = (kinds.into_iter())
+            .map(|kind| Item { at: now, kind })
+            .collect();
+        turn.ended = Some(now);
+        self.turns.push(turn);
     }
 
     /// A word of the client's own in the conversation's place: what it
@@ -251,9 +301,15 @@ impl Chat {
     }
 
     /// The agent's process ended, `how` (and what it last wrote, `said`):
-    /// what ran did not finish, and nothing more comes.
+    /// what ran did not finish, and nothing more comes until a new chat
+    /// starts one.
     pub(crate) fn stopped(&mut self, now: f64, how: &str, said: &[String]) {
         self.loading = false;
+        self.gone = true;
+        // Nothing will answer a request the agent never answered: a dead agent
+        // leaves no reply behind, and the records would outlive the reason for
+        // them.
+        self.asked.clear();
         for turn in [self.sent_turn, self.live].into_iter().flatten() {
             self.end(
                 now,
@@ -263,7 +319,15 @@ impl Chat {
         }
         self.kernel.gone(now);
         self.providers.stopped();
-        let mut notices = vec![(Tone::Error, clean(how))];
+        // What ends the dead end: without an agent nothing can be sent, and
+        // the one action that works is a new chat's.
+        let how = clean(how);
+        let how = if how.ends_with(['.', '!', '?']) {
+            format!("{how} /new starts a new chat.")
+        } else {
+            format!("{how}. /new starts a new chat.")
+        };
+        let mut notices = vec![(Tone::Error, how)];
         if !said.is_empty() {
             notices.push((Tone::Info, clean(&said.join("\n"))));
         }
@@ -279,39 +343,23 @@ impl Chat {
     /// The conversation went back to before turn `turn`: that turn and
     /// what came after it are no longer in it.
     pub(super) fn forget(&mut self, turn: usize) {
-        self.turns.truncate(turn);
-        self.ids.retain(|_, kept| *kept < turn);
-        let gone = |kept: &usize| *kept >= turn;
-        if self.sent_turn.as_ref().is_some_and(gone) {
-            self.sent_turn = None;
-        }
-        if self.live.as_ref().is_some_and(gone) {
-            self.live = None;
-        }
-        if self.thinking.is_some_and(|(kept, _)| kept >= turn) {
-            self.thinking = None;
-        }
-        if self.compacting.is_some_and(|(kept, _)| kept >= turn) {
-            self.compacting = None;
-        }
-        self.streaming = None;
+        // Going back reloads the plan from the branch the conversation returns
+        // to (`TodoDriver::reload_from_branch`): what the panel holds is the
+        // abandoned branch's.
+        self.plan.changed();
+        self.truncate_after(turn);
     }
 
     /// `message` was to take the place of an earlier one, and the agent
     /// could not go back to it (`why`): it shows as a turn that failed.
     pub(crate) fn unsent(&mut self, now: f64, message: Message, why: &str) {
-        self.turns.push(Turn {
-            prompt: Some(message.text),
-            images: message.images,
-            rewind: None,
-            wake: None,
-            state: TurnState::Failed(format!("It could not go back to the message: {why}")),
-            items: Vec::new(),
-            at: now,
-            began: now,
-            ended: Some(now),
-            side: false,
-            replayed: false,
-        });
+        let mut turn = Turn::new(
+            now,
+            TurnState::Failed(format!("It could not go back to the message: {why}")),
+        );
+        turn.prompt = Some(message.text);
+        turn.images = message.images;
+        turn.ended = Some(now);
+        self.turns.push(turn);
     }
 }

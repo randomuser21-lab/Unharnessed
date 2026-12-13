@@ -9,7 +9,9 @@
 //! says when it holds an earlier message being changed; a message of the
 //! conversation shows its images by their names, and a click on it brings
 //! it back to be changed. The saved conversations (`history`) take
-//! the conversation's place while they are open. Everything drawn is a
+//! the conversation's place while they are open, with the models' menu
+//! over them for a key that holds one; the plan and the skills open as
+//! panels over the conversation (`todo`, `skills`). Everything drawn is a
 //! function of the conversation, what the user set on the screen, and the
 //! clocks.
 
@@ -50,6 +52,9 @@ const CODE_ROWS: usize = 24;
 const OUTPUT_ROWS: usize = 12;
 /// What the message box asks for while nothing is written in it.
 const PLACEHOLDER: &str = "Ask Unharnessed";
+/// What the screen says once the agent is gone, over the message box and in
+/// its placeholder: the one action that still works.
+pub(crate) const GONE: &str = "The agent is gone · /new starts a new chat";
 /// The mark that stops the agent: a click on it does.
 const STOP: char = '■';
 const END: &str = "×";

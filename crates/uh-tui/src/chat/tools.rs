@@ -1,10 +1,26 @@
-use super::{clean, compacts, Chat, Kind, Stream, Tone, ToolStatus, TurnState, Value, WAVE_KEEP};
+use uh_types::acp::meta::{
+    UnharnessedCompactionMeta, UnharnessedContextCompactionRequestMeta, UnharnessedContextFoldMeta,
+    UnharnessedContextNudgeMeta, UnharnessedEventPhase, UnharnessedOutcome, UnharnessedSessionMeta,
+};
+use uh_types::acp::types::{AcpToolStatus, ToolCallContent};
+
+use super::wire;
+use super::{
+    clean, compacts, Asked, Chat, Kind, Ran, Stream, Tone, ToolStatus, TurnState, Value, WAVE_KEEP,
+};
 
 impl Chat {
-    pub(super) fn tool_done(&mut self, turn: usize, update: &Value, meta: &Value) {
-        let call = update.get("toolCallId").and_then(Value::as_str);
+    pub(super) fn tool_done(
+        &mut self,
+        turn: usize,
+        tool_call_id: &str,
+        status: Option<AcpToolStatus>,
+        content: Option<&[ToolCallContent]>,
+        meta: &UnharnessedSessionMeta,
+    ) {
         let Some(Kind::Tool {
-            status,
+            status: call_status,
+            ran,
             output,
             error,
             images,
@@ -13,75 +29,81 @@ impl Chat {
             .items
             .iter_mut()
             .map(|item| &mut item.kind)
-            .find(|kind| matches!(kind, Kind::Tool { id, .. } if Some(id.as_str()) == call))
+            .find(|kind| matches!(kind, Kind::Tool { id, .. } if id == tool_call_id))
         else {
             return;
         };
-        match update.get("status").and_then(Value::as_str) {
-            Some("completed") => *status = ToolStatus::Done,
-            Some("failed") => *status = ToolStatus::Failed,
+        match status {
+            Some(AcpToolStatus::Completed) => *call_status = ToolStatus::Done,
+            Some(AcpToolStatus::Failed) => *call_status = ToolStatus::Failed,
             _ => {}
         }
-        if let Some(blocks) = update.get("content").and_then(Value::as_array) {
+        if let Some(blocks) = content {
             let text: Vec<&str> = blocks
                 .iter()
-                .map(|block| {
-                    block
-                        .pointer("/content/text")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                })
+                .map(|block| block.content.text.as_str())
                 .collect();
             *output = Some(clean(&text.join("\n")));
         }
-        if let Some(loaded) = (meta.pointer("/ipython/attachments")).and_then(Value::as_array) {
-            *images = loaded.len();
+        // The rich kernel output rides `_meta.ipython`: what the cell put into
+        // context, and the exception it raised.
+        if let Some(ipython) = &meta.ipython {
+            *images = ipython.attachments.len();
+            // A cell that raised ran to its end for the agent (its traceback is
+            // its result); here it failed.
+            if let Some(name) = &ipython.error_ename {
+                *error = Some(clean(name));
+                *call_status = ToolStatus::Failed;
+            }
         }
-        // A cell that raised ran to its end for the agent (its traceback is its result); here it failed.
-        if let Some(name) = meta.pointer("/ipython/errorEname").and_then(Value::as_str) {
-            *error = Some(clean(name));
-            *status = ToolStatus::Failed;
+        // The plan is written from a Python cell (`todo.*` host requests) and
+        // from nowhere else: a cell that ended may have written it.
+        if *ran == Ran::Python {
+            self.plan.changed();
         }
     }
 
     /// Reasoning opening and closing, a command's answer, a cut answer; the
     /// end of a turn the agent started.
-    pub(super) fn info(&mut self, now: f64, turn: usize, meta: &Value) {
-        if let Some(end) = meta.get("turnEnd") {
-            let state = match end.get("state").and_then(Value::as_str) {
-                Some("cancelled") => TurnState::Cancelled,
-                Some("failed") => {
-                    let error = end.get("error").and_then(Value::as_str);
-                    TurnState::Failed(clean(error.unwrap_or("The turn failed.")))
+    pub(super) fn info(
+        &mut self,
+        now: f64,
+        turn: usize,
+        meta: &UnharnessedSessionMeta,
+        raw: &Value,
+    ) {
+        if let Some(end) = &meta.turn_end {
+            let state = match end.state.as_str() {
+                wire::TURN_CANCELLED => TurnState::Cancelled,
+                wire::TURN_FAILED => {
+                    TurnState::Failed(clean(end.error.as_deref().unwrap_or("The turn failed.")))
                 }
                 _ => TurnState::Done,
             };
             self.end(now, turn, state);
             return;
         }
-        match meta.pointer("/thinking/state").and_then(Value::as_str) {
-            Some("start") => {
-                // It shows at once, before its words (if they ever come).
-                let message = meta
-                    .pointer("/thinking/messageId")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                self.push(
-                    now,
-                    turn,
-                    Kind::Thought {
-                        stream: Stream::default(),
-                        started: now,
-                        ended: None,
-                    },
-                );
-                self.streaming = Some((true, message.to_string()));
-                self.thinking = Some((turn, self.turns[turn].items.len() - 1));
+        if let Some(thinking) = &meta.thinking {
+            match thinking.state.as_str() {
+                wire::THINKING_START => {
+                    // It shows at once, before its words (if they ever come).
+                    self.push(
+                        now,
+                        turn,
+                        Kind::Thought {
+                            stream: Stream::default(),
+                            started: now,
+                            ended: None,
+                        },
+                    );
+                    self.streaming = Some((true, thinking.message_id.clone()));
+                    self.thinking = Some((turn, self.turns[turn].items.len() - 1));
+                }
+                wire::THINKING_END => self.settle(now),
+                _ => {}
             }
-            Some("end") => self.settle(now),
-            _ => {}
         }
-        if meta.get("outputLimit").and_then(Value::as_bool) == Some(true) {
+        if meta.output_limit == Some(true) {
             self.push(
                 now,
                 turn,
@@ -91,32 +113,42 @@ impl Chat {
                 },
             );
         }
-        if let Some(text) = meta.pointer("/command/text").and_then(Value::as_str) {
-            let tone = match meta.pointer("/command/severity").and_then(Value::as_str) {
-                Some("error") => Tone::Error,
-                Some("warning") => Tone::Warning,
+        if let Some(command) = &meta.command {
+            let tone = match command.severity.as_str() {
+                wire::SEVERITY_ERROR => Tone::Error,
+                wire::SEVERITY_WARNING => Tone::Warning,
                 _ => Tone::Info,
             };
-            self.notice(now, turn, tone, clean(text));
+            let text = clean(&command.text);
+            self.notice(now, turn, tone, text);
         }
-        if let Some(compaction) = meta.get("compaction").filter(|value| !value.is_null()) {
+        if let Some(compaction) = &meta.compaction {
             self.compacted(now, turn, compaction);
         }
         // The journal's own events ride the `_meta` namespace (the ACP wire
         // never grows a root-level kind for a non-standard field): a block
         // that was just journaled, and the active set that says which of the
         // blocks on screen were unfolded since.
-        if let Some(fold) = meta.get("context_fold").filter(|value| !value.is_null()) {
+        if let Some(fold) = wire::fold_value(raw) {
             self.folded(now, turn, fold);
         }
-        self.context_seen(meta);
+        // What the dynamic compaction decided on this turn's own context: a
+        // nudge armed for the next request, and the forced compaction turn it
+        // can escalate to. Both leave no trace otherwise, and the turn they
+        // cause lands with no word of why.
+        if let Some(nudge) = &meta.context_nudge {
+            self.nudged(now, turn, nudge);
+        }
+        if let Some(request) = &meta.context_compaction_request {
+            self.forced(now, turn, request);
+        }
+        self.context_seen(raw);
         // Our prompt ends with its answer; a turn the agent started, here.
-        if meta.get("phase").and_then(Value::as_str) == Some("responseBoundary")
+        if meta.phase == Some(UnharnessedEventPhase::ResponseBoundary)
             && Some(turn) != self.sent_turn
         {
-            let failed = meta.get("outcome").and_then(Value::as_str) == Some("error");
-            let state = if failed {
-                let error = meta.get("error").and_then(Value::as_str);
+            let state = if meta.outcome == Some(UnharnessedOutcome::Error) {
+                let error = meta.error.as_deref();
                 TurnState::Failed(clean(error.unwrap_or("The turn failed.")))
             } else {
                 TurnState::Done
@@ -147,11 +179,16 @@ impl Chat {
     /// A compaction ended: one that ran says how much it summarized, and
     /// into what; one that did not (skipped, failed, stopped) leaves. One
     /// of a conversation coming back comes over already.
-    pub(super) fn compacted(&mut self, now: f64, turn: usize, compaction: &Value) {
-        let Some(tokens) = compaction.get("tokensBefore").and_then(Value::as_u64) else {
+    pub(super) fn compacted(
+        &mut self,
+        now: f64,
+        turn: usize,
+        compaction: &UnharnessedCompactionMeta,
+    ) {
+        let Some(tokens) = compaction.tokens_before else {
             return self.unmark();
         };
-        let summary = (compaction.get("summary").and_then(Value::as_str))
+        let summary = (compaction.summary.as_deref())
             .map(clean)
             .filter(|summary| !summary.trim().is_empty());
         let marked = self.compacting.take().and_then(|(turn, at)| {
@@ -209,25 +246,43 @@ impl Chat {
     /// update that names no block is dropped: the screen must not invent a
     /// fold the journal does not have.
     pub(super) fn folded(&mut self, now: f64, turn: usize, update: &Value) {
-        let Some(block_id) = update.get("blockId").and_then(Value::as_str) else {
+        // The event, once into the contract's struct, which defaults the counts
+        // a partial one leaves out. A `refs` list written as a string is the
+        // one shape it does not have, and is read as it came.
+        let typed = serde_json::from_value::<UnharnessedContextFoldMeta>(update.clone()).ok();
+        let Some(block_id) = typed
+            .as_ref()
+            .map(|fold| fold.block_id.as_str())
+            .or_else(|| wire::field(update, "blockId"))
+        else {
             return;
         };
         let block_id = clean(block_id);
         if block_id.is_empty() {
             return;
         }
-        let tokens_before = update.get("tokensBefore").and_then(Value::as_u64);
-        let tokens_after = update.get("tokensAfter").and_then(Value::as_u64);
-        let gain = update.get("gain").and_then(Value::as_u64);
-        let summary = update
-            .get("summary")
-            .and_then(Value::as_str)
+        // The counts are read by presence, not by value: the contract defaults
+        // them, and a later event that names only what changed must not zero
+        // what the one before it gave.
+        let before = wire::count(update, "tokensBefore");
+        let tokens_after = wire::count(update, "tokensAfter");
+        let gain = wire::count(update, "gain");
+        let summary = typed
+            .as_ref()
+            .and_then(|fold| fold.summary.as_deref())
             .map(clean)
             .filter(|summary| !summary.trim().is_empty());
-        let expanded = update.get("expanded").and_then(Value::as_bool) == Some(true);
-        let refs = (update.get("refs"))
-            .or_else(|| update.get("coverageRefs"))
-            .map_or_else(String::new, fold_refs);
+        let expanded = typed
+            .as_ref()
+            .and_then(|fold| fold.expanded)
+            .unwrap_or_else(|| wire::flag(update, "expanded"));
+        let refs = match &typed {
+            Some(fold) if !fold.refs.is_empty() => ref_spans(&fold.refs),
+            Some(fold) if !fold.coverage_refs.is_empty() => ref_spans(&fold.coverage_refs),
+            _ => (update.get("refs"))
+                .or_else(|| update.get("coverageRefs"))
+                .map_or_else(String::new, fold_refs),
+        };
         // A resume replay may carry less than the live event did: keep what
         // the screen already knows rather than blanking it.
         if let Some(item) = (self.turns.iter_mut())
@@ -250,7 +305,7 @@ impl Chat {
             if !refs.is_empty() {
                 *known_refs = refs;
             }
-            if let Some(before) = tokens_before {
+            if let Some(before) = before {
                 *known_before = before;
             }
             if let Some(after) = tokens_after {
@@ -268,7 +323,7 @@ impl Chat {
             Kind::ContextFold {
                 block_id,
                 refs,
-                tokens_before: tokens_before.unwrap_or(0).max(gain.unwrap_or(0)),
+                tokens_before: before.unwrap_or(0).max(gain.unwrap_or(0)),
                 tokens_after: tokens_after.unwrap_or(0),
                 summary,
                 expanded,
@@ -283,18 +338,84 @@ impl Chat {
     /// an aggregate saving, never one block's refs, and the screen must not
     /// invent a coverage the journal did not name.
     pub(super) fn context_seen(&mut self, meta: &Value) {
-        let Some(blocks) = meta.pointer("/context/blocks").and_then(Value::as_array) else {
+        // The active set as it came: the contract's context payload carries
+        // every count beside the blocks, and an event that names only them is
+        // legitimate (`UnharnessedContextMeta` would reject it).
+        let Some(blocks) = meta
+            .get("context")
+            .and_then(|context| context.get("blocks"))
+        else {
             return;
         };
-        let active: Vec<&str> = blocks.iter().filter_map(Value::as_str).collect();
+        let Ok(active) = serde_json::from_value::<Vec<String>>(blocks.clone()) else {
+            return;
+        };
         for item in (self.turns.iter_mut()).flat_map(|turn| turn.items.iter_mut()) {
             if let Kind::ContextFold {
                 block_id, expanded, ..
             } = &mut item.kind
             {
-                *expanded = !active.contains(&block_id.as_str());
+                *expanded = !active.contains(block_id);
             }
         }
+    }
+
+    /// A nudge was armed for the next request (`_meta.unharnessed.context_nudge`):
+    /// the band it fired in (`45`, `75`, `95`: the threshold, never the fill)
+    /// and the exact text that request's tail will carry. Said when it is
+    /// armed, and not again for the same one: the agent publishes a nudge as
+    /// long as it stands.
+    pub(super) fn nudged(&mut self, now: f64, turn: usize, nudge: &UnharnessedContextNudgeMeta) {
+        let band = nudge.band;
+        let text = clean(&nudge.text);
+        if self.nudged.as_ref() == Some(&(band, text.clone())) {
+            return;
+        }
+        self.nudged = Some((band, text));
+        self.notice(
+            now,
+            turn,
+            Tone::Info,
+            format!(
+                "The context passed {band}%: the next request carries a nudge to fold what it no longer needs."
+            ),
+        );
+    }
+
+    /// The forced compaction turn was admitted (`_meta.unharnessed.context_compaction_request`):
+    /// the band it was issued in (absent below every band, for a `/compact`)
+    /// and whether the engine escalated to it or the user asked for it. Said
+    /// when it is admitted, and not again for the same one.
+    pub(super) fn forced(
+        &mut self,
+        now: f64,
+        turn: usize,
+        request: &UnharnessedContextCompactionRequestMeta,
+    ) {
+        let band = request.band;
+        let escalation = request.escalation;
+        if self.forced == Some((band, escalation)) {
+            return;
+        }
+        self.forced = Some((band, escalation));
+        let (tone, text) = match (escalation, band) {
+            // Nobody asked for this turn: the engine escalated the threshold
+            // into a compaction of its own.
+            (true, Some(band)) => (
+                Tone::Warning,
+                format!("The context passed {band}%: a compaction turn started on its own."),
+            ),
+            (true, None) => (
+                Tone::Warning,
+                "A compaction turn started on its own.".to_string(),
+            ),
+            // The user's own `/compact`: the prompt is on screen already.
+            (false, _) => (
+                Tone::Info,
+                "A compaction turn started for your /compact.".to_string(),
+            ),
+        };
+        self.notice(now, turn, tone, text);
     }
 
     /// Said once per turn.
@@ -317,6 +438,13 @@ impl Chat {
         {
             self.unmark();
         }
+        // A steer is answered only while the turn it joins runs: past its end
+        // no answer can come, so the record would be kept for the life of the
+        // agent and never consumed.
+        self.asked.retain(|_, asked| !matches!(asked, Asked::Steer));
+        // A turn settling closes what a cell of it may have left unread, and
+        // a rewind reloads the plan from the branch the conversation went back to.
+        self.plan.changed();
         let Some(ending) = self.turns.get_mut(turn) else {
             return;
         };
@@ -374,11 +502,21 @@ impl Chat {
 /// taken as it came. Any token that is not a ref is kept verbatim, so a wire
 /// change can never silently drop a covered row from the screen.
 fn fold_refs(value: &Value) -> String {
-    let tokens: Vec<&str> = match value {
-        Value::Array(values) => values.iter().filter_map(Value::as_str).collect(),
+    let tokens: Vec<String> = match value {
+        Value::Array(values) => values
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect(),
         Value::String(text) => return clean(text),
         _ => return String::new(),
     };
+    ref_spans(&tokens)
+}
+
+/// The spans those refs name, in order, duplicates collapsed.
+fn ref_spans(refs: &[String]) -> String {
+    let tokens: Vec<&str> = refs.iter().map(String::as_str).collect();
     let ordinals: Option<Vec<u64>> = tokens
         .iter()
         .map(|token| token.strip_prefix('m')?.parse().ok())
@@ -408,9 +546,13 @@ fn fold_refs(value: &Value) -> String {
 
 fn ref_span(start: u64, end: u64) -> String {
     if start == end {
-        format!("m{start:05}")
+        uh_types::session::entry_ref(start)
     } else {
-        format!("m{start:05}\u{2013}m{end:05}")
+        format!(
+            "{}\u{2013}{}",
+            uh_types::session::entry_ref(start),
+            uh_types::session::entry_ref(end)
+        )
     }
 }
 
@@ -435,16 +577,7 @@ mod tests {
         let mut chat = Chat::default();
         chat.turns.push(Turn {
             prompt: Some("go".to_string()),
-            images: Vec::new(),
-            rewind: None,
-            wake: None,
-            state: TurnState::Running,
-            items: Vec::new(),
-            at: 0.0,
-            began: 0.0,
-            ended: None,
-            side: false,
-            replayed: false,
+            ..Turn::new(0.0, TurnState::Running)
         });
         chat
     }

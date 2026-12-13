@@ -4,9 +4,8 @@
 //! one opens (its agent starts on its file), the one that is open has the
 //! check, and one can be deleted once the row asked again.
 
-use std::cell::Cell;
-
 use serde_json::Value;
+use uh_types::acp::types::SessionListEntry;
 
 use crate::canvas::Canvas;
 use crate::chat::Chat;
@@ -15,6 +14,7 @@ use crate::draft::Draft;
 use crate::line::Line;
 use crate::mention::without_links;
 use crate::motion::spinner;
+use crate::settings::Cursor;
 use crate::text::{clean, fit, glyphs, one_line, width, Glyph, Ink};
 use crate::theme::{DANGER, INK, RAISED};
 use crate::view::{Screen, Ui};
@@ -38,25 +38,35 @@ pub(crate) struct Saved {
     pub current: bool,
 }
 
+/// The rows of a `session/list` answer, one at a time: the answer's own key is
+/// the method's envelope (the contract types the rows, not the envelopes), and
+/// a row it cannot read is left out rather than costing the list.
+#[must_use]
+pub(crate) fn rows(result: &Value) -> Vec<SessionListEntry> {
+    let rows = result.get("sessions").and_then(Value::as_array);
+    (rows.into_iter().flatten())
+        .filter_map(|row| serde_json::from_value(row.clone()).ok())
+        .collect()
+}
+
 /// The conversations a `session/list` answered, in its order.
 #[must_use]
 pub(crate) fn listed(result: &Value) -> Vec<Saved> {
-    let rows = result.get("sessions").and_then(Value::as_array);
-    (rows.into_iter().flatten())
+    (rows(result).into_iter())
         .filter_map(|row| {
-            let said = |key: &str| row.get(key).and_then(Value::as_str);
             // As it was written, on one line: the links of its mentions are the agent's.
-            let title = said("title")
-                .map(|title| clean(&one_line(without_links(title))))
+            let title = row
+                .title
+                .map(|title| clean(&one_line(without_links(&title))))
                 .filter(|title| !title.is_empty());
+            // A row without its file is no conversation an agent could open.
+            let meta = row.meta?;
             Some(Saved {
-                id: said("sessionId")?.to_string(),
+                id: row.session_id,
                 title,
-                updated: said("updatedAt").and_then(seconds),
-                path: (row.pointer("/_meta/unharnessed/path"))
-                    .and_then(Value::as_str)?
-                    .to_string(),
-                current: row.pointer("/_meta/unharnessed/current") == Some(&Value::Bool(true)),
+                updated: row.updated_at.as_deref().and_then(seconds),
+                path: meta.unharnessed.path,
+                current: meta.unharnessed.current,
             })
         })
         .collect()
@@ -117,13 +127,10 @@ pub(crate) fn ago(seconds: i64) -> String {
 pub(crate) struct History {
     /// What the rows are filtered by.
     pub query: Draft,
-    /// The row the arrows chose, by its id.
-    pub chosen: Option<String>,
+    /// The row the arrows chose, and where the page is in the rows.
+    pub cursor: Cursor,
     /// The row that asks once more before it is deleted.
     pub asking: Option<String>,
-    /// The first row in view, and whether the chosen row is to be brought into it.
-    top: Cell<usize>,
-    reveal: Cell<bool>,
 }
 
 impl History {
@@ -146,7 +153,7 @@ impl History {
     /// The row Enter opens among `shown`, the rows already filtered this frame.
     #[must_use]
     fn on_shown<'a>(&self, shown: &[&'a Saved]) -> Option<&'a Saved> {
-        let chosen = |chat: &&&Saved| Some(&chat.id) == self.chosen.as_ref();
+        let chosen = |chat: &&&Saved| Some(&chat.id) == self.cursor.chosen.as_ref();
         (shown.iter().find(chosen))
             .or_else(|| shown.iter().find(|chat| !chat.current))
             .or(shown.first())
@@ -165,29 +172,29 @@ impl History {
             None if by > 0 => 0,
             None => shown.len().saturating_sub(1),
         };
-        self.chosen = shown.get(next).map(|chat| chat.id.clone());
+        self.cursor.chosen = shown.get(next).map(|chat| chat.id.clone());
         self.asking = None;
-        self.reveal.set(true);
+        self.cursor.reveal();
     }
 
     /// The filter changed: the rows did, none of them is chosen, and they
     /// show from the first.
     pub(crate) fn searched(&mut self) {
-        self.top.set(0);
-        self.chosen = None;
+        self.cursor.show(0);
+        self.cursor.chosen = None;
         self.asking = None;
     }
 
     /// The row `id` asks once more before it is deleted.
     pub(crate) fn ask(&mut self, id: &str) {
-        self.chosen = Some(id.to_string());
+        self.cursor.chosen = Some(id.to_string());
         self.asking = Some(id.to_string());
-        self.reveal.set(true);
+        self.cursor.reveal();
     }
 
     /// The screen's first row in view moves to `to`.
     pub(crate) fn show(&mut self, to: usize) {
-        self.top.set(to);
+        self.cursor.show(to);
     }
 }
 
@@ -284,7 +291,6 @@ pub(crate) fn draw(
         rows.extend(field(
             &history.query,
             "Search conversations",
-            false,
             true,
             0,
             inner,
@@ -325,9 +331,18 @@ pub(crate) fn draw(
             rows.push(Row::blank());
         }
         rows.extend(words(error, Ink::danger(), 0, inner));
+        // Nothing is read again on its own: what does is said, or the screen
+        // would hold no row and no way forward.
+        if saved.is_none() {
+            rows.extend(words(
+                "Esc closes this screen; /history opens it again and reads them.",
+                Ink::muted(),
+                0,
+                inner,
+            ));
+        }
     }
-    let place = (&history.top, &history.reveal);
-    connect::page(canvas, ui, "History", rows, seen, place)
+    connect::page(canvas, ui, "History", rows, seen, history.cursor.place())
 }
 
 #[cfg(test)]
@@ -433,12 +448,12 @@ mod tests {
         let mut history = History::default();
         assert_eq!(history.on(&list).map(|chat| chat.id.as_str()), Some("x"));
         history.step(1, &list);
-        assert_eq!(history.chosen.as_deref(), Some("y"));
+        assert_eq!(history.cursor.chosen.as_deref(), Some("y"));
         history.step(5, &list);
-        assert_eq!(history.chosen.as_deref(), Some("y"));
+        assert_eq!(history.cursor.chosen.as_deref(), Some("y"));
         history.step(-5, &list);
-        assert_eq!(history.chosen.as_deref(), Some("now"));
-        history.chosen = Some("y".to_string());
+        assert_eq!(history.cursor.chosen.as_deref(), Some("now"));
+        history.cursor.chosen = Some("y".to_string());
         history.query.insert("FIX");
         assert_eq!(history.on(&list).map(|chat| chat.id.as_str()), Some("x"));
         history.query.insert(" nothing");

@@ -8,10 +8,95 @@
 //! (`_unharnessed/kernel/preview`). A command stopped from the panel
 //! (`_unharnessed/kernel/kill`) shows stopped at once.
 
+use serde::Deserialize;
 use serde_json::Value;
 
 use crate::fold::{Fold, Folds};
+use crate::json::Object;
 use crate::text::clean;
+use sent::Changed;
+
+/// The `_unharnessed/kernel/changed` params, as the agent writes them
+/// (`crates/uh-daemon/src/acp/kernel.rs`). The three lists are sent one at a
+/// time: one the agent left out says nothing about that part of the panel.
+mod sent {
+    use serde::Deserialize;
+
+    use crate::json::{Given, Object};
+
+    #[derive(Debug, Default, Deserialize)]
+    pub(super) struct Changed {
+        #[serde(default)]
+        pub(super) commands: Given<Vec<Object<Activity>>>,
+        #[serde(default)]
+        pub(super) jobs: Given<Vec<Object<Job>>>,
+        #[serde(default)]
+        pub(super) variables: Given<Vec<Object<Variable>>>,
+    }
+
+    /// A command the agent left serving in the background (`bash_activity`).
+    #[derive(Debug, Default, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub(super) struct Activity {
+        #[serde(default)]
+        pub(super) id: Given<String>,
+        /// The command as the agent wrote it.
+        #[serde(default)]
+        pub(super) command: Given<String>,
+        #[serde(default)]
+        pub(super) status: Given<String>,
+        #[serde(default)]
+        pub(super) killed: Given<bool>,
+        #[serde(default)]
+        pub(super) ports: Given<Vec<Given<u64>>>,
+        #[serde(default)]
+        pub(super) exit_code: Given<i64>,
+        #[serde(default)]
+        pub(super) duration_ms: Given<f64>,
+    }
+
+    /// One job of the kernel's own queue.
+    #[derive(Debug, Default, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub(super) struct Job {
+        #[serde(default)]
+        pub(super) id: Given<String>,
+        #[serde(default)]
+        pub(super) status: Given<String>,
+        #[serde(default)]
+        pub(super) source_index: Given<u64>,
+        #[serde(default)]
+        pub(super) duration_ms: Given<u64>,
+    }
+
+    /// A variable of the agent's REPL.
+    #[derive(Debug, Default, Deserialize)]
+    pub(super) struct Variable {
+        #[serde(default)]
+        pub(super) name: Given<String>,
+        /// `type` on the wire: what the variable holds.
+        #[serde(default, rename = "type")]
+        pub(super) kind: Given<String>,
+        #[serde(default)]
+        pub(super) rev: Given<String>,
+        /// Its value, when short enough for the agent to send whole.
+        #[serde(default)]
+        pub(super) value: Given<String>,
+        /// A function's signature.
+        #[serde(default)]
+        pub(super) signature: Given<String>,
+        /// An array's shape, and what it holds.
+        #[serde(default)]
+        pub(super) shape: Given<Vec<Given<u64>>>,
+        #[serde(default)]
+        pub(super) dtype: Given<String>,
+        #[serde(default)]
+        pub(super) unit: Given<String>,
+        /// How many it holds, counted by the agent.
+        #[serde(default)]
+        pub(super) len: Given<u64>,
+    }
+}
 
 /// A command's lines the panel shows.
 pub(crate) const TAIL_LINES: usize = 7;
@@ -26,6 +111,9 @@ const TAIL_EVERY: f64 = 1.0;
 const PREVIEW_AGAIN: f64 = 0.6;
 /// What a stopped command's lines end on.
 const INTERRUPT: &str = "^C";
+/// The status a listed command carries while it still runs; any other is the
+/// agent saying it ended.
+const RUNNING: &str = "running";
 
 /// How a command stands on the list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -149,56 +237,62 @@ impl Kernel {
     }
 
     /// `_unharnessed/kernel/changed`: a list, again, each time it changes.
+    ///
+    /// The params arrive as a `Value` in the notification; they are read once,
+    /// here, and the panel works on `sent` from then on.
     pub(crate) fn changed(&mut self, now: f64, params: &Value) {
-        if let Some(commands) = params.get("commands").and_then(Value::as_array) {
-            self.set_commands(now, commands);
-        }
-        if let Some(jobs) = params.get("jobs").and_then(Value::as_array) {
-            self.set_jobs(jobs);
-        }
-        if let Some(variables) = params.get("variables").and_then(Value::as_array) {
-            self.set_variables(now, variables);
+        let sent = Object::<Changed>::deserialize(params)
+            .ok()
+            .and_then(|given| given.0);
+        if let Some(sent) = sent {
+            if let Some(commands) = sent.commands.0 {
+                self.set_commands(now, &commands);
+            }
+            if let Some(jobs) = sent.jobs.0 {
+                self.set_jobs(&jobs);
+            }
+            if let Some(variables) = sent.variables.0 {
+                self.set_variables(now, &variables);
+            }
         }
         if self.opened.is_none() && !self.is_empty() {
             self.opened = Some(now);
         }
     }
 
-    fn set_jobs(&mut self, list: &[Value]) {
+    fn set_jobs(&mut self, list: &[Object<sent::Job>]) {
         self.jobs = list
             .iter()
-            .map(|row| {
-                let text = |key: &str| row.get(key).and_then(Value::as_str).unwrap_or_default();
-                Job {
-                    id: text("id").to_string(),
-                    status: text("status").to_string(),
-                    source_index: row.get("sourceIndex").and_then(Value::as_u64).unwrap_or(0)
-                        as usize,
-                    duration_ms: row.get("durationMs").and_then(Value::as_u64).unwrap_or(0),
-                }
+            .filter_map(|row| {
+                let job = row.0.as_ref()?;
+                Some(Job {
+                    id: job.id.said().to_string(),
+                    status: job.status.said().to_string(),
+                    source_index: job.source_index.0.unwrap_or(0) as usize,
+                    duration_ms: job.duration_ms.0.unwrap_or(0),
+                })
             })
             .collect();
     }
 
-    fn set_commands(&mut self, now: f64, list: &[Value]) {
-        for command in list {
-            let text = |key: &str| command.get(key).and_then(Value::as_str).unwrap_or_default();
-            let id = text("id");
+    fn set_commands(&mut self, now: f64, list: &[Object<sent::Activity>]) {
+        for row in list {
+            // A row that is not an object names no command.
+            let Some(command) = row.0.as_ref() else {
+                continue;
+            };
+            let id = command.id.said();
             let started = if let Some(started) = self.seen.get(id) {
                 *started
             } else {
                 self.seen.insert(id.to_string(), now);
                 now
             };
-            let running = text("status") == "running";
-            let killed = command
-                .get("killed")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let ports: Vec<u64> = command
-                .get("ports")
-                .and_then(Value::as_array)
-                .map_or_default(|ports| ports.iter().filter_map(Value::as_u64).collect());
+            let running = command.status.said() == RUNNING;
+            let killed = command.killed.0 == Some(true);
+            let ports: Vec<u64> = (command.ports.0.iter().flatten())
+                .filter_map(|port| port.0)
+                .collect();
             // One stopped from the panel shows so before the agent says it ended.
             let stopping = (self.commands.iter())
                 .any(|row| row.id == id && row.phase == Phase::Killed && row.ended.is_none());
@@ -206,7 +300,7 @@ impl Kernel {
                 Phase::Killed
             } else if running {
                 Phase::Running
-            } else if command.get("exitCode").and_then(Value::as_i64) == Some(0) {
+            } else if command.exit_code.0 == Some(0) {
                 Phase::Ok
             } else {
                 Phase::Ended
@@ -219,7 +313,7 @@ impl Kernel {
                     self.commands.push(Command {
                         key: self.listed,
                         id: id.to_string(),
-                        line: clean(text("command")),
+                        line: clean(command.command.said()),
                         phase,
                         ports,
                         duration: None,
@@ -240,29 +334,26 @@ impl Kernel {
             }
             row.phase = phase;
             row.ports = ports;
-            row.duration = command
-                .get("durationMs")
-                .and_then(Value::as_f64)
-                .map(|ms| ms / 1000.0);
+            row.duration = command.duration_ms.0.map(|ms| ms / 1000.0);
         }
-        // The ones the agent dropped leave.
+        // The ones the agent dropped leave; a row that is not an object names
+        // no command, so it neither keeps nor drops one.
+        let listed = |id: &str| {
+            list.iter()
+                .filter_map(|sent| sent.0.as_ref())
+                .any(|sent| sent.id.0.as_deref() == Some(id))
+        };
         for row in &mut self.commands {
-            let listed = list
-                .iter()
-                .any(|command| command.get("id").and_then(Value::as_str) == Some(&row.id));
-            if !listed && row.ended.is_none() {
+            if row.ended.is_none() && !listed(&row.id) {
                 row.phase = Phase::Ended;
                 row.ended = Some(now);
             }
         }
         // A command the agent dropped is not the panel's to time any more.
-        self.seen.retain(|id, _| {
-            list.iter()
-                .any(|command| command.get("id").and_then(Value::as_str) == Some(id.as_str()))
-        });
+        self.seen.retain(|id, _| listed(id));
     }
 
-    fn set_variables(&mut self, now: f64, list: &[Value]) {
+    fn set_variables(&mut self, now: f64, list: &[Object<sent::Variable>]) {
         use std::collections::{HashMap, HashSet};
         // Each listed variable's row, by name, so the update stays linear in the
         // list's length rather than a scan of every row for each of them.
@@ -274,19 +365,17 @@ impl Kernel {
             .map(|(at, row)| (row.name.clone(), at))
             .collect();
         let mut listed: HashSet<String> = HashSet::with_capacity(list.len());
-        for variable in list {
-            let text = |key: &str| {
-                variable
-                    .get(key)
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
+        for row in list {
+            // A row that is not an object names no variable.
+            let Some(variable) = row.0.as_ref() else {
+                continue;
             };
-            let name = clean(text("name"));
+            let name = clean(variable.name.said());
             let meta = meta_of(variable);
             if let Some(&at) = index.get(&name) {
                 let row = &mut self.variables[at];
-                row.kind = clean(text("type"));
-                row.rev = text("rev").to_string();
+                row.kind = clean(variable.kind.said());
+                row.rev = variable.rev.said().to_string();
                 row.meta = meta;
             } else {
                 self.listed += 1;
@@ -294,8 +383,8 @@ impl Kernel {
                 self.variables.push(Variable {
                     key: self.listed,
                     name: name.clone(),
-                    kind: clean(text("type")),
-                    rev: text("rev").to_string(),
+                    kind: clean(variable.kind.said()),
+                    rev: variable.rev.said().to_string(),
                     meta,
                     preview: None,
                     shown: now,
@@ -456,27 +545,24 @@ impl Kernel {
 
 /// What a variable holds, in a few characters: its value when short, else
 /// its signature or size.
-fn meta_of(variable: &Value) -> String {
-    if let Some(value) = variable.get("value").and_then(Value::as_str) {
+fn meta_of(variable: &sent::Variable) -> String {
+    if let Some(value) = variable.value.0.as_deref() {
         return clean(value);
     }
-    if let Some(signature) = variable.get("signature").and_then(Value::as_str) {
+    if let Some(signature) = variable.signature.0.as_deref() {
         return clean(signature);
     }
-    if let Some(shape) = variable.get("shape").and_then(Value::as_array) {
-        let shape: Vec<String> = shape
-            .iter()
-            .filter_map(Value::as_u64)
+    if let Some(shape) = variable.shape.0.as_ref() {
+        let shape: Vec<String> = (shape.iter().filter_map(|side| side.0))
             .map(grouped)
             .collect();
         let shape = shape.join(" × ");
-        return match variable.get("dtype").and_then(Value::as_str) {
+        return match variable.dtype.0.as_deref() {
             Some(dtype) => format!("{shape} {}", clean(dtype)),
             None => shape,
         };
     }
-    let unit = variable.get("unit").and_then(Value::as_str);
-    if let (Some(len), Some(unit)) = (variable.get("len").and_then(Value::as_u64), unit) {
+    if let (Some(len), Some(unit)) = (variable.len.0, variable.unit.0.as_deref()) {
         let unit = if len == 1 {
             unit.trim_end_matches('s')
         } else {

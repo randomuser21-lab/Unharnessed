@@ -1,6 +1,8 @@
+use uh_types::acp::types::JsonRpcError;
+
 use super::{
-    chat, files, json, mention, providers, settings, slash, Arc, Attached, Came, Duration, Message,
-    Path, PathBuf, Paths, Session, Stage, Value, REWIND, STEER, TAIL_LINES, UNNAMED,
+    chat, files, history, json, mention, providers, settings, slash, Arc, Attached, Came, Duration,
+    Message, Path, PathBuf, Paths, Session, Stage, Value, REWIND, STEER, TAIL_LINES, UNNAMED,
 };
 
 impl Session {
@@ -9,14 +11,7 @@ impl Session {
         let answers = frame.get("id").and_then(Value::as_i64);
         match self.stage {
             Stage::Starting(id) if answers == Some(id) => {
-                if let Some(error) = frame.get("error") {
-                    let message = error.get("message").and_then(Value::as_str);
-                    let why = format!(
-                        "The agent refused to start: {}",
-                        message.unwrap_or("it did not say why")
-                    );
-                    self.chat.stopped(now, &why, &[]);
-                    self.stage = Stage::Over;
+                if self.refused(now, frame, "The agent refused to start") {
                     return;
                 }
                 self.ask(providers::LIST, &json!({}));
@@ -25,41 +20,30 @@ impl Session {
                 if self.start.resumes {
                     // Whatever folder it was started in: a file given by its path may be from another.
                     let id = self.ask("session/list", &json!({}));
+                    // What it asks: which conversation the agent holds — not
+                    // the folder's saved ones, whatever the request carries.
+                    self.chat.holding(id);
                     self.stage = Stage::Finding(id);
                 } else {
                     self.open_session(None);
                 }
             }
             Stage::Finding(id) if answers == Some(id) => {
-                // The conversation the agent holds, once something was asked in it.
-                let held = frame
-                    .pointer("/result/sessions")
-                    .and_then(Value::as_array)
+                // The conversation the agent holds, once something was asked in it:
+                // the same rows the conversations' screen reads.
+                let held = (frame.get("result").map_or_default(history::rows))
                     .into_iter()
-                    .flatten()
-                    .find(|session| {
-                        session.pointer("/_meta/unharnessed/current") == Some(&json!(true))
-                    })
-                    .and_then(|session| session.get("sessionId"))
-                    .and_then(Value::as_str)
-                    .map(str::to_string);
+                    .find(|row| (row.meta.as_ref()).is_some_and(|meta| meta.unharnessed.current))
+                    .map(|row| row.session_id);
                 self.open_session(held.as_deref());
             }
             _ => {
                 // A `session/new` or `session/load` the agent refused leaves no session
                 // to write to: the conversation is over, as an agent that would not start.
                 if let Stage::Opening(id) = self.stage {
-                    if answers == Some(id) {
-                        if let Some(error) = frame.get("error") {
-                            let message = error.get("message").and_then(Value::as_str);
-                            let why = format!(
-                                "The session could not open: {}",
-                                message.unwrap_or("it did not say why")
-                            );
-                            self.chat.stopped(now, &why, &[]);
-                            self.stage = Stage::Over;
-                            return;
-                        }
+                    if answers == Some(id) && self.refused(now, frame, "The session could not open")
+                    {
+                        return;
                     }
                 }
                 self.chat.received(now, frame);
@@ -88,6 +72,25 @@ impl Session {
         }
     }
 
+    /// The agent refused the request the stage names: the conversation is over,
+    /// and says so in the agent's own words. Answers whether it was a refusal.
+    fn refused(&mut self, now: f64, frame: &Value, what: &str) -> bool {
+        let Some(error) = frame.get("error") else {
+            return false;
+        };
+        // The error member is the contract's; a frame whose error it cannot read
+        // is a refusal that did not say why.
+        let message =
+            (serde_json::from_value::<JsonRpcError>(error.clone()).ok()).map(|error| error.message);
+        let why = format!(
+            "{what}: {}",
+            message.as_deref().unwrap_or("it did not say why")
+        );
+        self.chat.stopped(now, &why, &[]);
+        self.stage = Stage::Over;
+        true
+    }
+
     /// The agent went back to before an earlier message, or refused to:
     /// the message that takes its place goes, or shows with why it did not.
     pub(super) fn rewound(&mut self, now: f64) {
@@ -113,6 +116,12 @@ impl Session {
         self.ask(settings::GET, &json!({}));
     }
 
+    /// The skills the agent resolves are asked for: the skills screen shows
+    /// them, and every toggle answers with them again.
+    pub(super) fn read_skills(&mut self) {
+        self.ask(crate::skills::LIST, &json!({}));
+    }
+
     /// The `/` menu offers what the agent now lists, and the screen's own:
     /// a new agent lists its commands again.
     pub(super) fn offer(&mut self) {
@@ -125,24 +134,27 @@ impl Session {
     }
 
     /// The session's folder is listed again, for the `@` menu and the
-    /// mentions it marks: from a thread, a large folder takes a moment.
+    /// mentions it marks: from a thread, a large folder takes a moment — the
+    /// walk, and the ranking read off it both.
     pub(super) fn list(&mut self) {
         if std::mem::replace(&mut self.reading.folder, true) {
             return;
         }
         let (folder, tell) = (PathBuf::from(&self.start.cwd), self.tell.clone());
         std::thread::spawn(move || {
-            let _ = tell.send(Came::Files(files::list(&folder)));
+            let files = Paths::of(files::list(&folder));
+            let _ = tell.send(Came::Files(Arc::new(files)));
         });
     }
 
     /// The folder's files, as just listed.
-    pub(super) fn listed(&mut self, files: Vec<String>) {
+    pub(super) fn listed(&mut self, files: Arc<Paths>) {
         self.reading.folder = false;
-        let files = Paths::of(files);
         let ui = &mut self.desk.ui;
-        if ui.files.as_deref() != Some(&files) {
-            ui.files = Some(Arc::new(files));
+        // The same folder listed again keeps the listing it has: its ranking,
+        // and the menu's place in it, are still good.
+        if !ui.files.as_ref().is_some_and(|known| known.same_as(&files)) {
+            ui.files = Some(files);
             ui.listed += 1;
         }
         self.desk.suggest();
@@ -282,14 +294,18 @@ impl Session {
     /// Send a side question (`/btw`): the agent answers it without adding it to
     /// the session. The request is marked so the turn leaves no row in the log.
     pub(super) fn side(&mut self, session: &str, question: &str) {
-        self.ask(
-            "session/prompt",
-            &json!({
-                "sessionId": session,
-                "prompt": [{ "type": "text", "text": question }],
-                "_meta": { "unharnessedTui": { "side": true } },
-            }),
-        );
+        let message = Message {
+            text: question.to_string(),
+            images: Vec::new(),
+        };
+        let mut params = self.blocks(&message);
+        params["sessionId"] = json!(session);
+        // The agent reads the marker; the screen keeps the meaning it gives the
+        // request, recorded before the frame is, so nothing is read back out of
+        // it.
+        params["_meta"] = json!({ "unharnessedTui": { "side": true } });
+        self.chat.siding(self.asked + 1);
+        self.ask("session/prompt", &params);
         // The conversation follows what comes.
         self.desk.ui.top = None;
     }
