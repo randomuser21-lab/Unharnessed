@@ -262,7 +262,6 @@ mod tests {
                 open: |_| {},
             },
             asked: 0,
-            prompt_request: None,
             clock: Instant::now(),
             fresh: false,
             stirred: 0.0,

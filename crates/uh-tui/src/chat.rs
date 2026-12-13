@@ -27,7 +27,6 @@ use crate::mention::without_links;
 use crate::message::{Attached, Message, UNNAMED};
 use crate::models::{self, Model};
 use crate::motion::{Wave, THOUGHT_COOL, WAVE_FADE};
-use crate::credits::Credits;
 use crate::providers::Providers;
 use crate::settings::Settings;
 use crate::skills::Skills;
@@ -344,8 +343,6 @@ pub(crate) struct Chat {
     pub kernel: Kernel,
     /// The providers the agent can use, and the sign-in under way.
     pub providers: Providers,
-    /// The removed allowance, as the agent last reported it.
-    pub credits: Credits,
     /// The agent's settings.
     pub settings: Settings,
     /// The skills the agent resolves, and the toggles the screen makes.

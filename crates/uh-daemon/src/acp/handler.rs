@@ -82,7 +82,6 @@ impl AcpHandler {
                     .providers
                     .handle_request(&id, &method, &params, &self.tx)
                     .await
-                    || super::removed::handle_request(&id, &method, &params, &self.tx).await
                 {
                     true
                 } else {

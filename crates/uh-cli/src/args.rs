@@ -98,10 +98,6 @@ pub struct Args {
     /// `Some(None)` for a bare `model list`, `Some(Some(x))` with a search.
     #[allow(clippy::option_option)]
     pub list_models: Option<Option<String>>,
-    /// `login`: sign in to removed (GitHub device flow).
-    pub login: bool,
-    /// `logout`: forget the stored removed credential.
-    pub logout: bool,
     pub messages: Vec<String>,
     #[allow(clippy::struct_field_names)]
     pub file_args: Vec<String>,
@@ -292,8 +288,6 @@ pub fn parse_args(args: &[String]) -> Args {
             });
         }
         Some(("man", _)) => result.document = Some(DocumentCommand::Man),
-        Some(("login", _)) => result.login = true,
-        Some(("logout", _)) => result.logout = true,
         Some(("model", sub)) => {
             if let Some(("list", list)) = sub.subcommand() {
                 result.list_models = Some(

@@ -44,10 +44,6 @@ pub struct PickerModel {
 
 impl PickerModel {
     pub fn from_model(model: &Model) -> PickerModel {
-        // The allowance labels come from the provider's own catalog (removed
-        // publishes which rows are free); a model of any other provider, or a
-        // launch without that catalog, carries none and reads as plain.
-        let labels = uh_core::removed::picker_entry(&model.provider, &model.id);
         PickerModel {
             id: model.id.clone(),
             name: model.name.clone(),
@@ -60,10 +56,6 @@ impl PickerModel {
                 context_window: Some(model.context_window),
                 input: Some(model.input.clone()),
                 cost: Some(uh_types::acp::meta::ModelPrice::of(&model.cost)),
-                access: labels
-                    .and_then(|entry| entry.access)
-                    .map(|access| access.as_wire().to_string()),
-                usage_x: labels.and_then(|entry| entry.usage_x.clone()),
             }),
         }
     }

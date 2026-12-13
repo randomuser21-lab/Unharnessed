@@ -30,7 +30,6 @@ pub(crate) mod args;
 pub(crate) mod completions;
 pub(crate) mod config;
 pub(crate) mod file_processor;
-pub(crate) mod removed_command;
 pub(crate) mod image_load;
 pub(crate) mod initial_message;
 pub(crate) mod list_models;
@@ -185,15 +184,6 @@ fn main_impl(args: &[String]) -> Result<i32, String> {
         return completions::serve(&document);
     }
 
-    // The removed sign-in commands: they own no session, so they run and exit
-    // before any mode is resolved.
-    if parsed.login {
-        return removed_command::login_command();
-    }
-    if parsed.logout {
-        return removed_command::logout_command();
-    }
-
     let app_mode = mode::AppMode::resolve(&parsed, std::io::stdin().is_terminal());
 
     if parsed.version {
@@ -246,15 +236,6 @@ fn main_impl(args: &[String]) -> Result<i32, String> {
     };
 
     let agent_dir = crate::config::get_agent_dir();
-    // removed's catalog, once per process and only when a credential exists:
-    // every later model-registry load appends it from memory, so no launch
-    // waits on the network for a model list (the fetch is bounded at 3 s and
-    // falls back to the last good copy on disk).
-    tracing::info!(
-        target: "harness.cli",
-        event = "removed_catalog",
-        models = uh_core::removed::install().models_or_zero(),
-    );
     // The launch's settings, loaded once: the session dir and the image
     // handling below read this manager, and the runtime reads the same one
     // instead of building its own copies.

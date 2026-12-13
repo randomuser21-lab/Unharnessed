@@ -18,7 +18,6 @@ mod canvas;
 mod cell;
 mod chat;
 mod clipboard;
-mod credits;
 mod connect;
 mod desk;
 mod draft;

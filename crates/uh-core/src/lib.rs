@@ -60,7 +60,6 @@ pub use tools::compress::range::MIN_COVERAGE_TOKENS;
 
 pub mod auth;
 pub mod context;
-pub mod removed;
 pub mod kernel;
 pub mod models;
 pub mod platform;

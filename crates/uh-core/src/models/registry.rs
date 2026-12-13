@@ -196,35 +196,6 @@ impl ModelRegistry {
             self.load_error = Some(error.clone());
         }
         self.models = result.models;
-        self.augment_removed();
-    }
-
-    /// Append the removed catalog this process installed (`removed::install`).
-    ///
-    /// A `models.toml` provider of the same name and model wins: the file is
-    /// the user's own configuration and stays the last word on it. The
-    /// catalog itself is never fetched here — the snapshot is a memory read,
-    /// so no registry build (and no session) waits on the network.
-    fn augment_removed(&mut self) {
-        let Some(snapshot) = crate::removed::snapshot() else {
-            return;
-        };
-        for model in &snapshot.models {
-            let configured = self
-                .models
-                .iter()
-                .any(|known| known.provider == model.provider && known.id == model.id);
-            if !configured {
-                self.models.push(model.clone());
-            }
-        }
-        self.provider_request_configs
-            .entry(crate::removed::PROVIDER.to_string())
-            .or_insert_with(|| ProviderRequestConfig {
-                api_key: Some(snapshot.api_key.clone()),
-                headers: Some(snapshot.request_headers()),
-                auth_header: None,
-            });
     }
 
     fn load_custom_models_file(&mut self, path: &Path) -> CustomModelsResult {

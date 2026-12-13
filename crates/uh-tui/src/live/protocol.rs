@@ -1,7 +1,5 @@
 use uh_types::acp::types::JsonRpcError;
 
-use crate::credits;
-
 use super::{
     chat, files, history, json, mention, providers, settings, slash, Arc, Attached, Came, Duration,
     Message, Path, PathBuf, Paths, Session, Stage, Value, REWIND, STEER, TAIL_LINES, UNNAMED,
@@ -17,10 +15,6 @@ impl Session {
                     return;
                 }
                 self.ask(providers::LIST, &json!({}));
-                // The allowance, once there is an agent to ask: the header
-                // draws it as soon as the agent answers.
-                let asked = self.ask(credits::USAGE, &json!({}));
-                self.chat.asked_usage(asked);
                 // What this agent started with, and how it takes images.
                 self.read_settings();
                 if self.start.resumes {
@@ -51,13 +45,6 @@ impl Session {
                     {
                         return;
                     }
-                }
-                // A turn just settled: what it spent is now the account's
-                // business, so the meter is asked again.
-                if answers.is_some() && answers == self.prompt_request {
-                    self.prompt_request = None;
-                    let asked = self.ask(credits::USAGE, &json!({}));
-                    self.chat.asked_usage(asked);
                 }
                 self.chat.received(now, frame);
                 self.offer();
@@ -326,9 +313,7 @@ impl Session {
     pub(super) fn prompt(&mut self, session: &str, message: &Message) {
         let mut params = self.blocks(message);
         params["sessionId"] = json!(session);
-        // The turn's own answer is what the allowance moved on: the request
-        // id is kept so its answer can ask again (see `Session::frame`).
-        self.prompt_request = Some(self.ask("session/prompt", &params));
+        self.ask("session/prompt", &params);
         // The conversation follows what comes.
         self.desk.ui.top = None;
     }
