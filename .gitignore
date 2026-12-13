@@ -22,3 +22,6 @@ sandbox/
 
 # Isolated proptest scratch crate (local dev tool, not committed)
 uh-scratch/
+
+# Local agent state (.pi MCP config/lock)
+.pi/
