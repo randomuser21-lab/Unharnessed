@@ -53,6 +53,30 @@ raise ImportError("fixture startup crash")
 """
 
 
+# A server that answers the handshake, then ignores stdin EOF and SIGTERM: only
+# the SDK's bounded kill escalation can end it.
+_STUCK_STDIO_FIXTURE = r"""import json, os, signal, sys, time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+open(os.environ["FIXTURE_PID_FILE"], "w").write(str(os.getpid()))
+while True:
+    line = sys.stdin.readline()
+    if not line:
+        while True:
+            time.sleep(1)
+    request = json.loads(line)
+    if request.get("id") is None:
+        continue
+    method = request.get("method")
+    if method == "initialize":
+        result = {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}, "serverInfo": {"name": "stuck", "version": "1"}}
+    elif method == "tools/list":
+        result = {"tools": []}
+    else:
+        result = {"content": []}
+    print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)
+"""
+
+
 _HTTP_FIXTURE = """from mcp.server.mcpserver import MCPServer
 server = MCPServer("fixture")
 @server.tool(name="http/raw.tool")
@@ -543,6 +567,72 @@ class McpRegistryTest(unittest.TestCase):
 
         run(scenario())
 
+    def test_http_transport_failure_is_redacted(self):
+        secret = "tok-123-secret"
+
+        async def failing_transport(*_args):
+            raise RuntimeError(f"connect failed: Authorization: Bearer {secret}")
+
+        generation = mcp._Generation(
+            "svc",
+            {
+                "type": "http",
+                "url": "https://example.test/mcp",
+                "headers": {"Authorization": f"Bearer {secret}"},
+            },
+        )
+        with mock.patch.object(mcp, "_open_http_transport", failing_transport):
+            with self.assertRaises(mcp.McpStartupError) as caught:
+                run(generation.open())
+        self.assertNotIn(secret, str(caught.exception))
+        self.assertIn("RuntimeError", str(caught.exception))
+
+    def test_stdio_spawn_failure_redacts_the_private_command_path(self):
+        command = "/home/private-agent/bin/secret-mcp-server"
+        generation = mcp._Generation("svc", {"type": "stdio", "command": command, "args": []})
+        with self.assertRaises(mcp.McpStartupError) as caught:
+            run(generation.open())
+        self.assertNotIn(command, str(caught.exception))
+        self.assertNotIn("private-agent", str(caught.exception))
+
+    def test_sdk_cancel_scope_during_startup_is_a_redacted_startup_failure(self):
+        generation = mcp._Generation("svc", {"type": "stdio"})
+        generation._stderr = mock.Mock()
+        generation._stderr.tail.return_value = "transport detail"
+        started = asyncio.Event()
+
+        class PendingSession:
+            async def initialize(self):
+                started.set()
+                await asyncio.Event().wait()
+
+        async def open_transport():
+            return object(), object()
+
+        class SessionContext:
+            async def __aenter__(self):
+                return PendingSession()
+
+            async def __aexit__(self, *_args):
+                return False
+
+        async def scenario():
+            with mock.patch.object(generation, "_open_transport", open_transport), mock.patch(
+                "mcp.ClientSession", return_value=SessionContext()
+            ):
+                opening = asyncio.create_task(generation.open())
+                await started.wait()
+                # The SDK's task group cancels the current task directly: the
+                # caller (open) never asked for this cancellation.
+                generation._lifecycle.cancel()
+                with self.assertRaises(mcp.McpStartupError) as caught:
+                    await opening
+            return str(caught.exception)
+
+        diagnostic = run(scenario())
+        self.assertIn("transport detail", diagnostic)
+        self.assertIn("CancelledError", diagnostic)
+
     def test_short_secret_omits_all_child_details(self):
         generation = mcp._Generation("svc", {"type": "stdio"})
         generation._stderr = mock.Mock()
@@ -930,6 +1020,45 @@ class McpRegistryTest(unittest.TestCase):
 
         run(scenario())
 
+    def test_stdio_child_that_ignores_eof_is_reaped_within_the_teardown_budget(self):
+        # The SDK's stdio teardown is bounded (flush + terminate grace + kill):
+        # the stack-close deadline must outlast it. Cutting it at the grace
+        # boundary cancels the SDK's shielded shutdown, which the anyio task
+        # group swallows: the lifecycle never returns and the child survives
+        # the kernel. The terminate grace stays the real 2s so the old 2s
+        # cutoff reproduces; the kill escalation is shortened to stay fast.
+        from mcp.client import stdio as sdk_stdio
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture = Path(tmp) / "stuck_stdio_server.py"
+            pid_file = Path(tmp) / "stuck.pid"
+            fixture.write_text(_STUCK_STDIO_FIXTURE)
+            config = {
+                "type": "stdio",
+                "command": sys.executable,
+                "args": [str(fixture)],
+                "env": {"FIXTURE_PID_FILE": str(pid_file)},
+                "credentialSource": "acp",
+            }
+
+            async def scenario():
+                generation = mcp._Generation("svc", config)
+                await generation.open()
+                pid = int(pid_file.read_text())
+                started = time.monotonic()
+                with mock.patch.object(sdk_stdio, "_WRITER_FLUSH_TIMEOUT", 0.05), mock.patch.object(
+                    sdk_stdio, "_KILL_REAP_TIMEOUT", 0.1
+                ), mock.patch.object(sdk_stdio, "FORCE_KILL_TIMEOUT", 0.1):
+                    await generation.close()
+                return generation, pid, time.monotonic() - started
+
+            generation, pid, elapsed = run(scenario())
+        self.assertTrue(generation.closed)
+        self.assertTrue(generation._lifecycle.done())
+        self.assertLess(elapsed, mcp._GENERATION_SHUTDOWN_TIMEOUT)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(pid, 0)
+
     # -- session invalidation ----------------------------------------------
 
     def test_failed_call_invalidates_the_cached_generation(self):
@@ -1041,6 +1170,24 @@ class McpRegistryTest(unittest.TestCase):
                 await mcp._dispatch(slow, timeout=0.01)
 
         run(scenario())
+
+    def test_cross_loop_internal_timeout_is_propagated_intact(self):
+        loop = asyncio.new_event_loop()
+        thread = threading.Thread(target=loop.run_forever)
+        thread.start()
+        try:
+            mcp._registry._owner_loop = loop
+
+            async def operation():
+                raise TimeoutError("MCP call timed out")
+
+            with self.assertRaises(TimeoutError) as caught:
+                run(mcp._dispatch(operation))
+            self.assertEqual(str(caught.exception), "MCP call timed out")
+        finally:
+            loop.call_soon_threadsafe(loop.stop)
+            thread.join()
+            loop.close()
 
     # -- stderr tail --------------------------------------------------------
 

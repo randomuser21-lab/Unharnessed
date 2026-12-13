@@ -63,18 +63,25 @@ _DEFAULT_CALL_TIMEOUT = 60.0
 # The host config (crates/uh-core/src/mcp/config.rs) has no upper bound, so this
 # kernel-side cap is the only one: a value above it is rejected, never clamped.
 _MAX_TIMEOUT_SECONDS = 300.0
-# Cross-loop dispatches need their own bound: the owner loop may be wedged.
-_DEFAULT_DISPATCH_TIMEOUT = _DEFAULT_CALL_TIMEOUT
+# Cross-loop dispatches need their own backstop: the owner loop may be wedged.
+# It must outlast every legitimate in-loop deadline: config load
+# (_DEFAULT_STARTUP_TIMEOUT) + server startup (_MAX_TIMEOUT_SECONDS) + one tool
+# call (_MAX_TIMEOUT_SECONDS), with a small margin.
+_DEFAULT_DISPATCH_TIMEOUT = _DEFAULT_STARTUP_TIMEOUT + 2 * _MAX_TIMEOUT_SECONDS + 30.0
 # The host gives the kernel KERNEL_SHUTDOWN_TIMEOUT_MS (5s) to acknowledge
 # shutdown before SIGTERM, so every deadline below must fit inside it:
-#   stack close (2s) + stderr drain join (<=1s) < generation close (3.5s)
-#   < registry shutdown (4.5s) < host deadline (5s).
-# The MCP SDK's own worst-case stdio teardown (flush + grace + SIGKILL
-# escalation + reap) can exceed this; a server that does not close in time is
-# reported as such, never claimed closed, and the host's kill reaps its tree.
-_SHUTDOWN_TIMEOUT = 4.5
-_GENERATION_SHUTDOWN_TIMEOUT = 3.5
-_STACK_CLOSE_TIMEOUT = 2.0
+#   stack close (4.6s) + stderr drain join (0.2s) <= generation close (4.8s)
+#   < registry shutdown (4.9s) < host deadline (5s).
+# The stack-close budget must outlast the MCP SDK's own bounded stdio teardown
+# (writer flush 0.5s + termination grace 2s + SIGKILL/reap 2s = 4.5s): cutting
+# it earlier cancels the SDK's shielded shutdown mid-flight, the anyio task
+# group then swallows that cancellation, stack.aclose() never returns, the
+# lifecycle stays suspended and the server child survives the kernel. The host
+# only kills the kernel pid (crates/uh-core/src/kernel/manager/teardown.rs),
+# never the MCP children, so this chain is the child's only containment.
+_SHUTDOWN_TIMEOUT = 4.9
+_GENERATION_SHUTDOWN_TIMEOUT = 4.8
+_STACK_CLOSE_TIMEOUT = 4.6
 _T = TypeVar("_T")
 _STDERR_BYTE_LIMIT = 8 * 1024
 _STDERR_LINE_LIMIT = 40
@@ -230,10 +237,11 @@ class _StderrTail(io.TextIOBase):
         self._pipe_closed = True
         os.close(self._write_fd)
         # The drain thread owns the read end and ends on EOF; a surviving
-        # grandchild holding the write end can outlive this join.
+        # grandchild holding the write end can outlive this join. The join is
+        # kept short so it fits the generation shutdown budget.
         # ponytail: the read fd is reclaimed when the process tree dies;
         # closing it from another thread is unsafe (fd reuse).
-        self._reader.join(timeout=1)
+        self._reader.join(timeout=0.2)
         super().close()
 
 
@@ -257,6 +265,9 @@ class _Generation:
         self._diagnostic_private_values: tuple[str, ...] = ()
         self._close_requested = asyncio.Event()
         self._lifecycle: asyncio.Task[None] | None = None
+        # Set by open() before it cancels the lifecycle: a CancelledError in
+        # the lifecycle is then the caller's, not the SDK's cancel scope.
+        self._caller_cancelled = False
 
     @property
     def startup_timeout(self) -> float:
@@ -274,6 +285,11 @@ class _Generation:
         try:
             await asyncio.shield(ready)
         except BaseException as exc:
+            # Whatever cancelled this open (the caller, the host, loop
+            # shutdown), the lifecycle's own cancellation is caller-driven
+            # from now on: the SDK's internal cancel scope must not be
+            # mistaken for it.
+            self._caller_cancelled = True
             if ready.done():
                 self._close_requested.set()
             else:
@@ -341,9 +357,23 @@ class _Generation:
                         self._stderr.stop_capture()
             except BaseException as exc:
                 if not ready.done():
-                    if isinstance(exc, asyncio.CancelledError):
+                    if isinstance(exc, asyncio.CancelledError) and self._sdk_cancelled():
+                        # The SDK's task group cancelled startup on its own
+                        # (a transport fault), not the caller: report a
+                        # redacted startup failure with the stderr tail
+                        # instead of a bare cancellation the agent would read
+                        # as its own.
+                        ready.set_exception(self._startup_error(exc))
+                    elif isinstance(exc, asyncio.CancelledError):
                         ready.cancel()
+                    elif isinstance(exc, Exception):
+                        # Every startup failure is redacted, HTTP included and
+                        # exception groups included: the SDK may echo the URL,
+                        # headers or env values. A transport that fails to
+                        # open is a startup failure like any other.
+                        ready.set_exception(self._startup_error(exc))
                     else:
+                        # KeyboardInterrupt/SystemExit: never wrapped.
                         ready.set_exception(exc)
                 return
 
@@ -363,9 +393,12 @@ class _Generation:
                         await self.stack.aclose()
                     closed = True
                 except TimeoutError:
+                    # Never claim a teardown that did not complete. The host
+                    # kills only the kernel pid, so an MCP child left behind
+                    # by a wedged transport survives: say so honestly.
                     _warn(
                         f"MCP server '{self.server}' did not close within "
-                        f"{_STACK_CLOSE_TIMEOUT:g}s; leaving it to the host's kill"
+                        f"{_STACK_CLOSE_TIMEOUT:g}s; its child process may survive this kernel"
                     )
             finally:
                 if self._stderr is not None:
@@ -376,22 +409,43 @@ class _Generation:
 
     def _startup_error(self, exc: BaseException) -> McpStartupError:
         kind = self.config.get("type")
+        # Configuration values are private even when the failing step never
+        # reached the transport-specific redaction setup (a spawn failure, an
+        # unsupported transport): always redact them, plus the cwd.
+        private_values = tuple(
+            dict.fromkeys(
+                self._diagnostic_private_values + _private_config_values(self.config) + (os.getcwd(),)
+            )
+        )
         if self._stderr_disclosable:
             original = _sanitize_diagnostic(
                 f"{type(exc).__name__}: {exc}",
                 self._stderr_secrets,
-                self._diagnostic_private_values,
+                private_values,
                 byte_limit=1024,
             ) or type(exc).__name__
         else:
             original = f"{type(exc).__name__}: details omitted for safe redaction"
         stderr = (
-            self._stderr.tail(self._stderr_secrets, self._diagnostic_private_values)
+            self._stderr.tail(self._stderr_secrets, private_values)
             if self._stderr is not None and self._stderr_disclosable
             else ""
         )
         detail = f" Stderr tail:\n{stderr}" if stderr else ""
         return McpStartupError(f"MCP {kind} server failed during startup ({original}).{detail}")
+
+    def _sdk_cancelled(self) -> bool:
+        """Whether the in-flight cancellation came from the SDK, not the caller.
+
+        open() marks every caller-driven cancellation of the lifecycle. A
+        CancelledError backed by a real cancel request and no such mark is the
+        SDK's shielded task group winding the transport down; a bare
+        CancelledError raise (no cancel request) keeps propagating as before.
+        """
+        if self._caller_cancelled:
+            return False
+        task = asyncio.current_task()
+        return task is not None and task.cancelling() > 0
 
     async def _open_transport(self):
         kind = self.config.get("type")
@@ -445,6 +499,10 @@ class _Generation:
         self._diagnostic_private_values = _private_config_values(self.config) + (os.getcwd(),)
         self._stderr = _StderrTail()
         params = StdioServerParameters(command=command, args=args, cwd=cwd, env=env)
+        # stdio_client owns the spawned process and exposes no pid: the kernel
+        # cannot kill a survivor itself. Its teardown is internally bounded and
+        # the shutdown budget above outlasts it; a child that survives even its
+        # SIGKILL escalation is out of reach (documented, not silently claimed).
         return await self.stack.enter_async_context(stdio_client(params, errlog=self._stderr))
 
     async def discover(self) -> None:
@@ -798,11 +856,17 @@ async def _dispatch(
             raise RuntimeError("Timed out waiting for the MCP owner loop")
         return await wrapped
 
+    deadline: asyncio.Timeout | None = None
     try:
         # Cross-loop work needs its own bound: the owner loop may be wedged.
-        async with asyncio.timeout(_DEFAULT_DISPATCH_TIMEOUT if timeout is None else timeout):
+        async with asyncio.timeout(_DEFAULT_DISPATCH_TIMEOUT if timeout is None else timeout) as deadline:
             return await wait_for_owner()
     except TimeoutError:
+        if deadline is None or not deadline.expired():
+            # The operation's own deadline (startup, call, shutdown), not the
+            # dispatch backstop: propagate it intact and do not cancel work
+            # that already finished with that error.
+            raise
         _cancel_owner_work(owner, owner_task, submitted)
         raise RuntimeError("Timed out waiting for the MCP owner loop") from None
     finally:
@@ -887,11 +951,11 @@ async def call_tool(server: str, tool: str, arguments: dict[str, Any] | None = N
 async def reload(server: str | None = None) -> None:
     if server is not None:
         _validate_name(server, "server")
-    await _dispatch(lambda: _registry.reload(server), timeout=_SHUTDOWN_TIMEOUT + 1)
+    await _dispatch(lambda: _registry.reload(server), timeout=_SHUTDOWN_TIMEOUT)
 
 
 async def close() -> None:
-    await _dispatch(_registry.shutdown, timeout=_SHUTDOWN_TIMEOUT + 1)
+    await _dispatch(_registry.shutdown, timeout=_SHUTDOWN_TIMEOUT)
 
 
 # -- discovery / inventory surface ---------------------------------------------
