@@ -494,6 +494,28 @@ mod tests {
         );
     }
 
+    // 10b (review R5): `toFile` creates the target's parents.
+    //
+    // The archive write used `create_new` on the final path with no `mkdir -p`,
+    // so `toFile: "archive/2026/b1.md"` failed with NotFound on a fresh tree —
+    // and the model read the block's name in the receipt as "the archive was
+    // written". The reference does `mkdirSync(dirname, {recursive:true})`
+    // before writing (`decompress-shared.ts:250`).
+    #[tokio::test]
+    async fn t10b_to_file_creates_its_parents() {
+        let (session, _refs) = folded();
+        let rt = test_runtime(session);
+        let dir = tempfile::TempDir::new().unwrap();
+        let target = dir.path().join("archive").join("2026").join("b1.md");
+        let out = acp_decompress(&rt, &["b1".to_string()], &[], target.to_str())
+            .await
+            .unwrap();
+        assert!(out.contains("written to"), "{out}");
+        assert!(target.is_file(), "the parents were created: {target:?}");
+        let written = std::fs::read_to_string(&target).unwrap();
+        assert!(written.contains("marker-0"), "{written}");
+    }
+
     // 12 + 13: search reads folded originals (not just summaries) and names
     // the block that hides each hit.
     #[test]

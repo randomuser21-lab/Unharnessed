@@ -820,6 +820,58 @@ fn the_end_of_the_ref_space_is_refused() {
     assert_eq!(manager.get_entries().len(), rows);
 }
 
+// A SIX-DIGIT ref names its row, and the fold grammar accepts it.
+//
+// The ceiling moved from 99 999 to 999 999, and the proof was split in halves:
+// minting at the new ceiling, and parsing `m000100` as UNKNOWN. Nothing showed
+// a six-digit ref that RESOLVES — the shape every `compress` call in a session
+// past 100 000 rows uses. Without it, a `ref_value`/parser width that silently
+// stayed at five digits would keep the suite green while every fold in such a
+// session failed as malformed.
+#[test]
+fn a_six_digit_ref_names_its_row() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("sessions");
+    let mut manager = SessionManager::persisted(tmp.path(), &dir);
+    manager.next_seq = 100_000;
+    manager
+        .append_message(ref_user("one past the five-digit ceiling"))
+        .expect("append");
+    // The formatter prints six digits without losing the ordinal...
+    assert_eq!(uh_types::session::entry_ref(100_000), "m100000");
+    // ... and the row the manager actually minted past the old ceiling carries
+    // one (a chunk claims its ordinals as a block, so the first row above the
+    // ceiling is not necessarily 100 000).
+    let row = manager
+        .get_entries()
+        .iter()
+        .filter_map(|entry| entry.ref_id().map(|id| (id.to_string(), entry.seq())))
+        .next_back()
+        .expect("the row carries a ref");
+    assert_eq!(row.0.chars().count(), 7, "six digits: {}", row.0);
+    assert_eq!(Some(row.0.clone()), row.1.map(uh_types::session::entry_ref));
+    let reference = row.0;
+
+    // ... and the fold grammar resolves it over the branch it names.
+    let branch = crate::tools::compress::range::Branch::new(
+        vec![crate::tools::compress::range::BranchEntry {
+            id: reference.clone(),
+            tokens: 5_000,
+        }],
+        std::collections::HashSet::new(),
+    );
+    let decision = crate::tools::compress::range::plan(&branch, &reference, 100)
+        .expect("a six-digit ref is a valid range");
+    match decision {
+        crate::tools::compress::range::Decision::Fold(plan) => assert_eq!(
+            plan.ranges.len(),
+            1,
+            "the range resolved to the row: {plan:?}"
+        ),
+        other => panic!("expected a fold, got {other:?}"),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // P1-A: a row lost at load must be NAMED, never merely counted.
 //
