@@ -138,7 +138,13 @@ impl Chat {
         self.asked.insert(id, Asked::Prompt(turn));
     }
 
-    /// A request about the settings, the skills, or the providers.
+    /// The allowance meter's request went: its answer is drawn, not routed.
+    pub(crate) fn asked_usage(&mut self, id: i64) {
+        self.credits.sent(id, crate::credits::USAGE);
+    }
+
+    /// A request about the settings, the skills, the providers or the
+    /// allowance.
     pub(super) fn other(&mut self, id: i64, method: &str, params: &Value) {
         if self.settings.sent(id, method, params) {
             return;
@@ -147,6 +153,7 @@ impl Chat {
             return;
         }
         self.providers.sent(id, method);
+        self.credits.sent(id, method);
     }
 
     /// The answer to `session/new` or `session/load`: the session, the

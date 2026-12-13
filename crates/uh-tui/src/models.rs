@@ -26,6 +26,11 @@ pub(crate) struct Model {
     pub cost: Option<(f64, f64)>,
     /// What it reads (`text`, `image`); empty when unknown.
     pub input: Vec<String>,
+    /// Where it sits in its provider's allowance (`free_unlimited`, `free`,
+    /// `premium_only`), when the provider publishes one.
+    pub access: Option<String>,
+    /// What a turn on it costs in the provider's own multiplier, as sent.
+    pub usage_x: Option<String>,
 }
 
 /// The models a `model` option lists, its groups flattened. One that
@@ -96,6 +101,8 @@ pub(crate) fn listed(option: &Value, known: &[Model]) -> Vec<Model> {
                         uh_types::ai::ModelInput::Other => "other".to_string(),
                     })
                     .collect(),
+                access: said((details.as_ref()).and_then(|details| details.access.as_deref())),
+                usage_x: said((details.as_ref()).and_then(|details| details.usage_x.as_deref())),
             })
         })
         .collect()
@@ -177,6 +184,31 @@ pub(crate) fn matching<'a>(
     found.into_iter().map(|(_, model)| model).collect()
 }
 
+/// What a model's row says of its provider's allowance, with the space that
+/// sets it off its name: ` · Free Unlimited`, ` · Premium credits only · 24x`.
+///
+/// The words are this screen's; which value means which is the provider's
+/// (`free_unlimited`, `free`, `premium_only`), and one this build does not
+/// know is said as nothing rather than wrong. A free row carries no
+/// multiplier: what it costs is nothing, and the server said so already.
+#[must_use]
+pub(crate) fn allowance(model: &Model) -> Option<String> {
+    let word = match model.access.as_deref()? {
+        "free_unlimited" => "Free Unlimited",
+        "free" => "Free",
+        "premium_only" => "Premium credits only",
+        _ => return None,
+    };
+    let multiplier = match model.access.as_deref() {
+        Some("premium_only") => model
+            .usage_x
+            .as_deref()
+            .map_or_else(String::new, |x| format!(" · {x}x")),
+        _ => String::new(),
+    };
+    Some(format!(" · {word}{multiplier}"))
+}
+
 /// `1M`, `400K`, `128K`: a count of tokens.
 #[must_use]
 pub(crate) fn tokens(count: u64) -> String {
@@ -231,6 +263,8 @@ mod tests {
             window: 0,
             cost: None,
             input: Vec::new(),
+            access: None,
+            usage_x: None,
         }
     }
 
@@ -375,4 +409,38 @@ mod tests {
         one.window = 0;
         assert_eq!(said(&one), ["", "$3/M in", "$15/M out"]);
     }
+    // How a row could say the wrong thing about its allowance: a free row
+    // carrying a price multiplier, a premium row losing its, and an access
+    // value from a newer server shown as some other word.
+    #[test]
+    fn the_allowance_says_what_the_provider_published() {
+        let mut free_unlimited = model("removed", "particle", "Particle");
+        free_unlimited.access = Some("free_unlimited".to_string());
+        // The server sends usage_x on free rows too; what it costs is nothing.
+        free_unlimited.usage_x = Some("0.5".to_string());
+        assert_eq!(
+            allowance(&free_unlimited).as_deref(),
+            Some(" · Free Unlimited")
+        );
+
+        let mut free = model("removed", "glm", "GLM");
+        free.access = Some("free".to_string());
+        assert_eq!(allowance(&free).as_deref(), Some(" · Free"));
+
+        let mut premium = model("removed", "pro", "Pro");
+        premium.access = Some("premium_only".to_string());
+        premium.usage_x = Some("5.9".to_string());
+        assert_eq!(
+            allowance(&premium).as_deref(),
+            Some(" · Premium credits only · 5.9x")
+        );
+
+        // No labels at all (every other provider), and a label this build
+        // does not know, both read as nothing.
+        assert_eq!(allowance(&model("openai", "gpt", "GPT")), None);
+        let mut unknown = model("removed", "x", "X");
+        unknown.access = Some("sponsored".to_string());
+        assert_eq!(allowance(&unknown), None);
+    }
+
 }

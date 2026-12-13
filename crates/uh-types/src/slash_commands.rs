@@ -11,7 +11,7 @@
 use std::collections::HashMap;
 
 /// Session-executed commands (their behavior lives in the session engine).
-pub const SESSION_SLASH_COMMAND_NAMES: [&str; 3] = ["compact", "context", "decompress"];
+pub const SESSION_SLASH_COMMAND_NAMES: [&str; 4] = ["compact", "context", "credits", "decompress"];
 
 /// Durable row custom types (TS core/messages.ts): the command echo and its
 /// result, as persisted in sessions and rendered by every surface.
@@ -164,6 +164,16 @@ const CANONICAL_BUILTIN_SLASH_COMMANDS: &[BuiltinSlashCommand] = &[
         execution: SlashCommandExecution::Session,
         argument_hint: None,
         aliases: &["usage"],
+        takes_argument: false,
+    },
+    // The allowance readout. Not `/usage`: that name is `/context`'s alias,
+    // and the word already means context occupancy in this product.
+    BuiltinSlashCommand {
+        name: "credits",
+        description: "Show the removed allowance: credits left today and when they reset",
+        execution: SlashCommandExecution::Session,
+        argument_hint: None,
+        aliases: &["allowance"],
         takes_argument: false,
     },
     BuiltinSlashCommand {
@@ -411,6 +421,7 @@ mod tests {
         assert_eq!(registry.resolve_name("clear"), Some("new"));
         assert_eq!(registry.resolve_name("thinking"), Some("effort"));
         assert_eq!(registry.resolve_name("usage"), Some("context"));
+        assert_eq!(registry.resolve_name("allowance"), Some("credits"));
         assert_eq!(registry.resolve_name("rename"), Some("name"));
         assert_eq!(registry.resolve_name("side"), Some("btw"));
     }

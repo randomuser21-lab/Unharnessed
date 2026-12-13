@@ -455,6 +455,15 @@ pub struct UnharnessedModelMeta {
     pub input: Option<Vec<crate::ai::ModelInput>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost: Option<ModelPrice>,
+    /// Where the model sits in its provider's allowance, when the provider
+    /// publishes one: `free_unlimited`, `free`, `premium_only`. A value this
+    /// build does not know is shown as nothing rather than wrong.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<String>,
+    /// What a turn on it costs in the provider's own multiplier ("0.5"),
+    /// exactly as the provider published it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_x: Option<String>,
 }
 
 /// Dollars per million tokens, as a picker value carries them.

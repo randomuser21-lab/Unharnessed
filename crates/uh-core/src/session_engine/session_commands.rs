@@ -188,6 +188,7 @@ pub async fn execute_session_command(
     let result = match command.name {
         "compact" => execute_compact(engine, params, command, &mut execution).await,
         "context" => execute_context(engine, command, &mut execution).await,
+        "credits" => execute_credits(command, &mut execution).await,
         "decompress" => execute_decompress(engine, command, &mut execution).await,
         other => Err(format!("Unknown session command: {other}")),
     };
@@ -347,6 +348,31 @@ fn acp_runtime(engine: &SessionEngine) -> Result<std::sync::Arc<AcpRuntime>, Str
 /// user-facing only: the result row is a `session_slash_command_result`, which
 /// [`super::messages::is_context_message`] never serves to the model, so it can
 /// never reach a prompt layer.
+/// `/credits`: the removed allowance, read from the server once. The read is a
+/// blocking request, so it runs off the async workers; a launch without a
+/// removed credential, or without a network, says so in the row instead of
+/// failing the turn.
+async fn execute_credits(
+    command: &SessionSlashCommand,
+    execution: &mut SessionCommandExecution,
+) -> Result<(), String> {
+    let read = tokio::task::spawn_blocking(crate::removed::me::fetch).await;
+    let (text, severity) = match read {
+        Ok(Ok(usage)) => (usage.lines().join("\n"), "info"),
+        Ok(Err(message)) => (message, "error"),
+        Err(error) => (format!("Reading the removed allowance failed: {error}"), "error"),
+    };
+    execution.messages.push(slash_command_result(
+        command,
+        text,
+        severity == "info",
+        severity,
+        (severity == "error").then_some("credits unavailable"),
+        true,
+    ));
+    Ok(())
+}
+
 async fn execute_context(
     engine: &SessionEngine,
     command: &SessionSlashCommand,

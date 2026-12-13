@@ -58,13 +58,13 @@ pub(crate) fn draw(
         return Screen::default();
     }
     if let Some(history) = &ui.history {
-        header(canvas, ui, false);
+        header(canvas, chat, ui, false);
         return history::draw(canvas, chat, ui, history, now);
     }
     // The rows the pointer can lift are taken again as this page is painted.
     kept.heads.clear();
     kept.covered = None;
-    let mut spots = header(canvas, ui, true);
+    let mut spots = header(canvas, chat, ui, true);
     let panel = match (w >= PANEL_FROM, ui.panel) {
         (false, _) => 0,
         (true, true) => (w / 4).clamp(26, 32),
@@ -487,15 +487,42 @@ const HISTORY: &str = "History";
 /// `links`, in a session that can leave its conversation for another,
 /// what leads to a new one and to the saved ones: answers where a click
 /// lands on them.
-fn header(canvas: &mut Canvas, ui: &Ui, links: bool) -> Vec<Area> {
-    let mut mark = glyphs("U", Ink::accent().bold(), 0);
-    mark.extend(glyphs("nharnessed", Ink::text().bold(), 0));
+fn header(canvas: &mut Canvas, chat: &Chat, ui: &Ui, links: bool) -> Vec<Area> {
+    let brand = [("U", Ink::accent().bold()), ("nharnessed", Ink::text().bold())];
+    let mut mark: Vec<Glyph> = Vec::new();
+    for (word, ink) in brand {
+        mark.extend(glyphs(word, ink, 0));
+    }
+    let brand_end = MARGIN.saturating_add(cells(width(&mark)));
     canvas.put(MARGIN, 0, canvas.width, &mark, 1.0);
+    let mut end = canvas.width.saturating_sub(MARGIN);
+    // The removed allowance, when the agent reported one: one line, set to the
+    // right of the brand and left of the links. It keeps its reset only while
+    // that fits beside both; a narrow screen gets the count alone, and one too
+    // narrow for that gets nothing rather than a line crowded onto its
+    // neighbours.
+    if let Some(status) = &chat.credits.status {
+        // What the links take, and the gap that keeps the meter off them.
+        let links_wide = [HISTORY, NEW]
+            .iter()
+            .map(|word| cells(width(&glyphs(word, Ink::faint(), 0))) + 3)
+            .sum::<u16>();
+        let room = end.saturating_sub(brand_end.saturating_add(2).saturating_add(links_wide));
+        let short = status.split(" · ").next().unwrap_or(status);
+        let said = [status.as_str(), short]
+            .iter()
+            .map(|candidate| glyphs(candidate, Ink::faint(), 0))
+            .find(|said| cells(width(said)) <= room);
+        if let Some(said) = said {
+            let x = end.saturating_sub(cells(width(&said)));
+            canvas.put(x, 0, end, &said, 1.0);
+            end = x.saturating_sub(3);
+        }
+    }
     if !links {
         return Vec::new();
     }
     let mut areas = Vec::new();
-    let mut end = canvas.width.saturating_sub(MARGIN);
     let links = [(HISTORY, Spot::History), (NEW, Spot::New)];
     for (word, spot) in links {
         let over = ui.over.as_ref() == Some(&spot);

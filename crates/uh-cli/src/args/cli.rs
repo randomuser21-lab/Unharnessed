@@ -185,6 +185,13 @@ pub(super) enum CliCommand {
     /// Declared here so the generated help, completions and man page list it;
     /// served before parsing by `completions::handle`.
     Man,
+    /// Sign in to removed and unlock its free models
+    ///
+    /// Runs the GitHub device flow, records the consent it is gated on, and
+    /// stores the credential the public `removed-cli-cli` also uses.
+    Login,
+    /// Sign out of removed (forget the stored credential)
+    Logout,
 }
 
 #[derive(Debug, Clone, ClapArgs)]

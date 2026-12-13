@@ -24,7 +24,7 @@ sha2 = "0.10"
 rand = "0.8"
 url = "2"
 globset = "0.4"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream", "blocking"] }
 unicode-normalization = "0.1"
 serde_yaml = "0.9"
 toml = "0.8"

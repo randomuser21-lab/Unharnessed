@@ -130,6 +130,11 @@ impl Chat {
                 if !theirs && self.providers.answered(id, frame) {
                     self.remark();
                 }
+                // The allowance is its own answer: nothing else reads it, and
+                // the header draws whatever line came back.
+                if !theirs {
+                    self.credits.answered(id, frame);
+                }
             }
         }
     }
@@ -319,6 +324,7 @@ impl Chat {
         }
         self.kernel.gone(now);
         self.providers.stopped();
+        self.credits.stopped();
         // What ends the dead end: without an agent nothing can be sent, and
         // the one action that works is a new chat's.
         let how = clean(how);

@@ -226,6 +226,9 @@ struct Session {
     start: Start,
     /// The last request's id.
     asked: i64,
+    /// The request of the turn in flight, so its answer can refresh the
+    /// allowance meter once what the turn spent has settled.
+    prompt_request: Option<i64>,
     clock: Instant,
     /// A key or a paste came: one frame at once, so what is typed shows.
     /// Cleared once that frame is drawn.
@@ -453,6 +456,7 @@ fn new_session(start: Start, agent: Agent, tell: Tell, comes: Receiver<Came>, ui
         closing: false,
         start,
         asked: 0,
+        prompt_request: None,
         clock: Instant::now(),
         fresh: false,
         stirred: 0.0,

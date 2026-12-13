@@ -37,6 +37,7 @@ mod config_options;
 mod connection;
 mod context_events;
 mod events;
+mod removed;
 mod handler;
 mod history;
 mod in_process_config;

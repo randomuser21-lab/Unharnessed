@@ -9,7 +9,7 @@ use crate::chat::Chat;
 use crate::connect::Spot;
 use crate::draft::Draft;
 use crate::line::{cells, Line};
-use crate::models::{connected, maker, matching, specs, Model, NO_KEY};
+use crate::models::{allowance, connected, maker, matching, specs, Model, NO_KEY};
 use crate::motion::progress;
 use crate::providers::Provider;
 use crate::text::{fit, glyphs, width, width_of, Glyph, Ink};
@@ -248,6 +248,12 @@ fn model_row(
     let mut left = glyphs(&model.name, ink, 0);
     left.extend(glyphs("  ", dim, 0));
     left.extend(glyphs(&maker(providers, &model.provider), dim, 0));
+    // What its provider's allowance says of it, in the ink the row already
+    // uses for a note: the free rows are the point of the list, so they are
+    // said in the row's own ink and not in a warning colour.
+    if let Some(said) = allowance(model) {
+        left.extend(glyphs(&said, dim, 0));
+    }
     if keyless {
         left.extend(glyphs(NO_KEY, Ink::faint(), 0));
     }
@@ -292,7 +298,10 @@ fn models_entries(
     let mut names = 0;
     for model in &chat.models {
         let mut name = format!("{}  {}", model.name, maker(providers, &model.provider));
-        // The mark of a missing key keeps its cells too.
+        // The allowance and the mark of a missing key keep their cells too.
+        if let Some(said) = allowance(model) {
+            name.push_str(&said);
+        }
         if keyless(model) {
             name.push_str(NO_KEY);
         }
