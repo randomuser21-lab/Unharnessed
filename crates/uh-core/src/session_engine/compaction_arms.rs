@@ -651,7 +651,8 @@ impl AgentSession {
             .filter(|threshold| *threshold > 0);
         // One branch walk feeds both folds: `branch_usage_totals` returns the
         // cost and the cache reuse over a single pass, instead of the two
-        // walks `branch_cost` + `branch_cache` each did.
+        // parent-chain walks a `branch_cost` + cache-reuse pair of getters
+        // used to do.
         let (cost, (cache_reusable, cache_reused, cache_saved)) = session.branch_usage_totals();
         let averages = self.timing_stats.snapshot();
         compaction::SessionUsage {

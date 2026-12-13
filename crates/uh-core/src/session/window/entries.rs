@@ -1,10 +1,9 @@
 //! Row predicates and folds over session entries.
 
-use std::collections::HashMap;
-
 use uh_types::session::FileEntry;
 
-use super::older_path::{OlderPathUsage, WindowStats};
+use super::older_path::OlderPathUsage;
+use super::WindowStats;
 
 /// The wire `type` tag of `entry` (the `kind` the walk matches on). Known
 /// variants return their canonical `snake_case` tag; an `Unknown` row returns
@@ -18,10 +17,6 @@ pub(super) fn entry_kind(entry: &FileEntry) -> &str {
         FileEntry::ModelChange { .. } => "model_change",
         FileEntry::Compaction { .. } => "compaction",
         FileEntry::Custom { .. } => "custom",
-        FileEntry::ChildUsageAttributed { .. } => "child_usage_attributed",
-        FileEntry::Label { .. } => "label",
-        FileEntry::SessionInfo { .. } => "session_info",
-        FileEntry::SessionState { .. } => "session_state",
         FileEntry::GitState { .. } => "git_state",
         FileEntry::CustomMessage { .. } => "custom_message",
         FileEntry::Unknown { rest } => rest
@@ -149,31 +144,5 @@ pub(super) fn entry_custom_type(entry: &FileEntry) -> Option<&str> {
     match entry {
         FileEntry::Custom { payload, .. } => Some(payload.custom_type.as_str()),
         _ => None,
-    }
-}
-
-/// Fold `child_usage_attributed` aggregates into their target assistant rows.
-/// An id -> row index is built once, so the fold is O(m + e) instead of
-/// O(m * e): every attribution used to rescan every entry. Later rows win,
-/// which is the file-order fold the previous nested loop produced.
-pub(super) fn apply_attributions(entries: &mut [FileEntry], metadata: &[String]) {
-    let index: HashMap<String, usize> = entries
-        .iter()
-        .enumerate()
-        .filter_map(|(position, entry)| entry.id().map(|id| (id.to_owned(), position)))
-        .collect();
-    for row in metadata {
-        let Ok(FileEntry::ChildUsageAttributed { payload, .. }) = serde_json::from_str(row) else {
-            continue;
-        };
-        if let Some(&position) = index.get(&payload.target_id) {
-            if let FileEntry::Message {
-                message: uh_types::session::AgentMessage::Assistant(message),
-                ..
-            } = &mut entries[position]
-            {
-                message.usage = payload.aggregate_usage;
-            }
-        }
     }
 }

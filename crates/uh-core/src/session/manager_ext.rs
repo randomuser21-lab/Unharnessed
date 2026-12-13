@@ -1,12 +1,12 @@
-//! `SessionManager` part 2: queries, branches, labels, status entries.
+//! `SessionManager` part 2: queries, branches, status entries.
 //! Port of the tail of core/session-manager.ts (getBranch/getTree/branch*).
 
 use std::collections::HashSet;
 
-use uh_types::session::{CustomMessageEntry, FileEntry, GitContext, GitStateEntry, LabelEntry};
+use uh_types::session::{CustomMessageEntry, FileEntry, GitContext, GitStateEntry};
 
 use super::manager::SessionManager;
-use super::CONTENT_ENTRY_TYPES;
+use super::{entry_type, CONTENT_ENTRY_TYPES};
 
 impl SessionManager {
     /// True when the session holds user-meaningful content beyond the default
@@ -131,44 +131,14 @@ impl SessionManager {
         Ok(id)
     }
 
-    /// Append a label change for a target entry.
-    ///
-    /// # Errors
-    ///
-    /// Returns the underlying I/O error when the durable append fails.
-    ///
-    /// # Panics
-    ///
-    /// Asserts that the target entry exists.
-    pub fn append_label_change(
-        &mut self,
-        target_id: &str,
-        label: Option<&str>,
-    ) -> std::io::Result<String> {
-        assert!(
-            self.get_entry_by_id(target_id).is_some(),
-            "Entry {target_id} not found"
-        );
-        let base = self.next_base()?;
-        let id = base.id.clone().unwrap_or_default();
-        self.append_entry(FileEntry::Label {
-            payload: LabelEntry {
-                target_id: target_id.to_string(),
-                label: label.map(str::to_string),
-            },
-            base,
-        })?;
-        self.apply_label_entry(target_id, label);
-        Ok(id)
-    }
-
     /// The ancestor path (file order) ending at `from_id` (default: leaf).
     pub fn get_branch(&self, from_id: Option<&str>) -> Vec<&FileEntry> {
         // An absent (or empty) leaf means the file's last row, the same
-        // default `build_session_context` uses. After `reset_leaf()` the
-        // durable leaf is None even though the served context still ends at
-        // that row, so without this fallback the branch view would be empty
-        // and `rewind_to` could never find a target.
+        // default `build_session_context` uses. After the leaf is cleared
+        // (`set_leaf_id(None)`) the durable leaf is None even though the
+        // served context still ends at that row, so without this fallback the
+        // branch view would be empty and `rewind_to` could never find a
+        // target.
         //
         // The walk borrows ids (`&str`) straight from the entries instead of
         // cloning a `String` per level, and resolves each step through the
@@ -212,30 +182,6 @@ impl SessionManager {
             "Entry {branch_from_id} not found"
         );
         self.set_leaf_id(Some(branch_from_id));
-    }
-
-    /// Reset the leaf to the root (next append starts a new root branch).
-    pub fn reset_leaf(&mut self) {
-        self.set_leaf_id(None);
-    }
-}
-
-pub(super) fn entry_type(entry: &FileEntry) -> &'static str {
-    match entry {
-        FileEntry::Header { .. } => "session",
-        FileEntry::Message { .. } => "message",
-        FileEntry::ThinkingLevelChange { .. } => "thinking_level_change",
-        FileEntry::ServiceTierChange { .. } => "service_tier_change",
-        FileEntry::ModelChange { .. } => "model_change",
-        FileEntry::Compaction { .. } => "compaction",
-        FileEntry::Custom { .. } => "custom",
-        FileEntry::ChildUsageAttributed { .. } => "child_usage_attributed",
-        FileEntry::CustomMessage { .. } => "custom_message",
-        FileEntry::Label { .. } => "label",
-        FileEntry::SessionInfo { .. } => "session_info",
-        FileEntry::SessionState { .. } => "session_state",
-        FileEntry::GitState { .. } => "git_state",
-        FileEntry::Unknown { .. } => "unknown",
     }
 }
 
@@ -313,18 +259,5 @@ mod tests {
         assert!(!manager.has_user_content());
         manager.append_message(user("real content")).unwrap();
         assert!(manager.has_user_content());
-    }
-
-    #[test]
-    fn labels_on_active_branch() {
-        let tmp = tempfile::tempdir().unwrap();
-        let mut manager = SessionManager::in_memory(tmp.path());
-        let a = manager.append_message(user("first")).unwrap();
-        let label_entry = manager.append_label_change(&a, Some("checkpoint")).unwrap();
-        assert!(manager.get_entry_by_id(&label_entry).is_some());
-        assert_eq!(manager.get_label(&a).as_deref(), Some("checkpoint"));
-        // Clear the label.
-        manager.append_label_change(&a, None).unwrap();
-        assert_eq!(manager.get_label(&a), None);
     }
 }

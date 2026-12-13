@@ -7,6 +7,8 @@
 use std::path::{Path, PathBuf};
 
 use super::manager::read_session_header;
+use super::CURRENT_SESSION_VERSION;
+use uh_types::session::FileEntry;
 
 /// The minimum normalized length before a "did you mean" suggestion is offered.
 const SUGGESTION_MIN_LENGTH: usize = 4;
@@ -150,10 +152,45 @@ pub fn scan_session_headers(session_dir: &Path) -> Vec<SessionHeaderInfo> {
     headers
 }
 
-/// `findMostRecentSessionForCwd`: the newest session file in `session_dir`
-/// whose header cwd matches, or None.
+/// Whether the file starts like a session this build loads: its header carries
+/// the current format version, and its first row carries the entry `seq` that
+/// [`super::validate_entry_refs`] requires of every row.
+///
+/// A file written before the entry-ref format has a v3 header over rows with no
+/// `seq` at all, so its first row already answers the question; reading two
+/// lines costs what a full load of the whole session would not.
+///
+/// The answer is one-sided, and the callers rely on exactly that: `false`
+/// proves this build refuses the file, while `true` only means the first row did
+/// not settle it (a later row still can, and the open then reports the refusal).
 #[must_use]
-pub fn find_most_recent_session_for_cwd(session_dir: &Path, cwd: &Path) -> Option<PathBuf> {
+pub fn session_file_loadable(path: &Path) -> bool {
+    let Some(header) = read_session_header(path) else {
+        return false;
+    };
+    if header.version.unwrap_or(1) < CURRENT_SESSION_VERSION {
+        return false;
+    }
+    first_entry_line(path).is_none_or(|line| {
+        serde_json::from_str::<FileEntry>(&line).is_ok_and(|entry| entry.seq().is_some())
+    })
+}
+
+/// The first row after the header that carries JSON; `None` for a session
+/// nothing was written to yet (or a tail this read cannot reach, which leaves
+/// the question to the open).
+fn first_entry_line(path: &Path) -> Option<String> {
+    use std::io::BufRead;
+    let file = std::fs::File::open(path).ok()?;
+    std::io::BufReader::new(file)
+        .lines()
+        .skip(1)
+        .map_while(Result::ok)
+        .find(|line| !line.trim().is_empty())
+}
+
+/// The sessions started in `cwd`, the newest first.
+fn sessions_for_cwd_newest_first(session_dir: &Path, cwd: &Path) -> Vec<PathBuf> {
     let mut candidates: Vec<(std::time::SystemTime, PathBuf)> = scan_session_headers(session_dir)
         .into_iter()
         .filter(|header| header_matches_cwd(header, cwd))
@@ -165,7 +202,32 @@ pub fn find_most_recent_session_for_cwd(session_dir: &Path, cwd: &Path) -> Optio
         })
         .collect();
     candidates.sort_by_key(|(modified, _)| std::cmp::Reverse(*modified));
-    candidates.into_iter().map(|(_, path)| path).next()
+    candidates.into_iter().map(|(_, path)| path).collect()
+}
+
+/// `findMostRecentSessionForCwd`: the newest session file in `session_dir`
+/// whose header cwd matches, or None.
+#[must_use]
+pub fn find_most_recent_session_for_cwd(session_dir: &Path, cwd: &Path) -> Option<PathBuf> {
+    sessions_for_cwd_newest_first(session_dir, cwd)
+        .into_iter()
+        .next()
+}
+
+/// The `--continue` candidates: the sessions started in `cwd`, the newest
+/// first, minus the files this build refuses to load.
+///
+/// mtime alone is not an order the load can honour: a folder that predates the
+/// entry-ref format holds sessions an older build wrote (a v3 header over rows
+/// without `seq`), and the newest of those is usually the one the operator's
+/// last run touched. Taking it made `--continue` fail on a folder that holds
+/// loadable sessions further down.
+#[must_use]
+pub fn loadable_sessions_for_cwd(session_dir: &Path, cwd: &Path) -> Vec<PathBuf> {
+    sessions_for_cwd_newest_first(session_dir, cwd)
+        .into_iter()
+        .filter(|path| session_file_loadable(path))
+        .collect()
 }
 
 /// `matchesSavedSessionSelector`: hex ids match by prefix or suffix; plain
@@ -375,6 +437,41 @@ mod tests {
         path
     }
 
+    /// Append one `message` row to a session file; `seq` is what the current
+    /// format stamps on every row and what an older build did not write.
+    fn push_message_row(path: &Path, id: &str, seq: Option<u64>) {
+        let mut row = serde_json::json!({
+            "type": "message",
+            "id": id,
+            "parentId": null,
+            "timestamp": "2026-01-01T00:00:00.000Z",
+            "message": { "role": "user", "content": "hello", "timestamp": 0 },
+        });
+        if let Some(seq) = seq {
+            row["seq"] = serde_json::json!(seq);
+        }
+        let mut body = std::fs::read_to_string(path).unwrap();
+        body.push_str(&row.to_string());
+        body.push('\n');
+        std::fs::write(path, body).unwrap();
+    }
+
+    fn write_session_version(dir: &Path, id: &str, version: Option<u32>) -> PathBuf {
+        let path = write_session(dir, id, "/work");
+        if version != Some(3) {
+            let mut header: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            match version {
+                Some(version) => header["version"] = serde_json::json!(version),
+                None => {
+                    header.as_object_mut().unwrap().remove("version");
+                }
+            }
+            std::fs::write(&path, format!("{header}\n")).unwrap();
+        }
+        path
+    }
+
     fn temp_dir() -> tempfile::TempDir {
         tempfile::tempdir().unwrap()
     }
@@ -464,6 +561,96 @@ mod tests {
             } => assert_eq!(suggestion, "01a0ab79-503d-768f-bfe5-19a937ded438"),
             other => panic!("expected a suggestion, got {other:?}"),
         }
+    }
+
+    // The failure list the session folder shows: a v3 header over rows written
+    // before the entry-ref format (150 of 208 local sessions), an older header
+    // version over rows that do carry refs, a session nothing was asked in, and
+    // a row kind this build does not model. The shallow probe and the load it
+    // stands in for must agree on every one of them, in the one direction the
+    // selection relies on: a file the probe refuses is a file the load refuses.
+    #[test]
+    fn the_shallow_probe_agrees_with_the_load_on_every_known_shape() {
+        let dir = temp_dir();
+        let cases: Vec<(&str, PathBuf, bool)> = vec![
+            (
+                "current",
+                write_session_version(dir.path(), "current", Some(3)),
+                true,
+            ),
+            (
+                "older header",
+                write_session_version(dir.path(), "v2", Some(2)),
+                false,
+            ),
+            (
+                "no version",
+                write_session_version(dir.path(), "v1", None),
+                false,
+            ),
+            (
+                "header only",
+                write_session_version(dir.path(), "empty", Some(3)),
+                true,
+            ),
+        ];
+        push_message_row(&cases[0].1, "m1", Some(1));
+        push_message_row(&cases[1].1, "m1", Some(1));
+        push_message_row(&cases[2].1, "m1", Some(1));
+        // The measured old build: a v3 header, rows with no `seq` at all.
+        let no_seq = write_session_version(dir.path(), "no-seq", Some(3));
+        push_message_row(&no_seq, "m1", None);
+        // A row kind written by a newer build keeps its own `seq`.
+        let unknown = write_session_version(dir.path(), "unknown", Some(3));
+        let mut body = std::fs::read_to_string(&unknown).unwrap();
+        body.push_str("{\"type\":\"future_kind\",\"id\":\"x1\",\"seq\":1}\n");
+        std::fs::write(&unknown, body).unwrap();
+
+        for (label, path, expected) in cases
+            .into_iter()
+            .chain([("no seq", no_seq, false), ("unknown row", unknown, true)])
+        {
+            let loaded = crate::session::manager::load_entries_from_file(&path, false).is_ok();
+            assert_eq!(
+                loaded, expected,
+                "{label}: the load's own answer is the expectation"
+            );
+            assert_eq!(
+                session_file_loadable(&path),
+                loaded,
+                "{label}: the probe must not disagree with the load"
+            );
+        }
+    }
+
+    // `--continue` used to take the newest file by mtime and die on it, leaving
+    // the loadable sessions below untouched.
+    #[test]
+    fn the_continue_candidates_skip_the_files_this_build_refuses() {
+        let dir = temp_dir();
+        let loadable = write_session_version(dir.path(), "loadable", Some(3));
+        push_message_row(&loadable, "m1", Some(1));
+        let unloadable = write_session_version(dir.path(), "old", Some(3));
+        push_message_row(&unloadable, "m1", None);
+        // The refused file is the most recent one: exactly the folder that
+        // made `--continue` fail.
+        let future = std::time::SystemTime::now() + std::time::Duration::from_mins(1);
+        std::fs::File::options()
+            .append(true)
+            .open(&unloadable)
+            .unwrap()
+            .set_modified(future)
+            .unwrap();
+
+        assert_eq!(
+            find_most_recent_session_for_cwd(dir.path(), Path::new("/work")),
+            Some(unloadable),
+            "the most recent file is the one this build refuses"
+        );
+        assert_eq!(
+            loadable_sessions_for_cwd(dir.path(), Path::new("/work")),
+            vec![loadable]
+        );
     }
 
     #[test]

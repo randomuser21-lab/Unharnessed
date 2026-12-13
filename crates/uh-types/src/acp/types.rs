@@ -716,6 +716,27 @@ pub struct SessionListEntryMetaInner {
     /// Absent unless this is the conversation the agent holds.
     #[serde(default)]
     pub current: bool,
+    /// The format the file is written in, and whether this build loads it.
+    ///
+    /// A session folder accumulates files older builds wrote (a v3 header over
+    /// rows that carry no entry `seq`), which no resume opens. Without this
+    /// field a listed row was indistinguishable from a loadable one, and the
+    /// operator found out when a resume refused the file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<SessionFormat>,
+}
+
+/// The session format of one saved conversation file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionFormat {
+    /// The header's `version`; absent on a file that never carried one (v1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<u32>,
+    /// This build loads the file rather than refusing it: the same answer the
+    /// `--continue` selection makes. `false` is a file to delete and replace,
+    /// never one to open.
+    pub loadable: bool,
 }
 
 /// One provider row, as `_unharnessed/providers/list` answers it.

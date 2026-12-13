@@ -1,27 +1,7 @@
 //! Whole-branch accounting older than the retained suffix.
 
-use serde::{Deserialize, Serialize};
-
-/// Whole-branch accounting older than the retained suffix.
-#[derive(Default, Clone, Debug, Serialize, Deserialize)]
-pub struct WindowStats {
-    pub total_messages: u64,
-    pub user_messages: u64,
-    pub assistant_messages: u64,
-    pub tool_results: u64,
-    pub tool_calls: u64,
-    pub input: u64,
-    pub output: u64,
-    pub cache_read: u64,
-    pub cache_write: u64,
-    #[serde(with = "super::window_cache::float_bits")]
-    pub cost: f64,
-}
-
-/// One older-path assistant row's spend-relevant usage: the walk records
-/// raw rows, and an attribution targeting the row replaces it with the
-/// cumulative aggregate before the totals sum (TS
-/// `applyChildUsageAttributions` over the discarded prefix).
+/// One older-path assistant row's spend-relevant usage, as the walk
+/// records it for the discarded prefix's totals.
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct OlderPathUsage {
     pub(super) input: u64,

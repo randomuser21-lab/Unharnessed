@@ -4,9 +4,9 @@
 
 use super::{
     capture_git_context, create_session_id, format_iso_now, get_session_file_path,
-    load_entries_from_file, load_entries_reporting_damage, migrate_to_current_version,
-    AgentMessage, FileEntry, HashMap, NewSessionOptions, Path, PathBuf, SessionHeader,
-    SessionManager, CURRENT_SESSION_VERSION,
+    load_entries_from_file, load_entries_reporting_damage, validate_entry_refs,
+    validate_session_id, AgentMessage, FileEntry, HashMap, NewSessionOptions, Path, PathBuf,
+    SessionHeader, SessionManager, CURRENT_SESSION_VERSION,
 };
 
 /// The fork's branch copy (TS `forkFrom`'s entry loop): drop the source
@@ -147,7 +147,6 @@ impl SessionManager {
             file_entries: Vec::new(),
             window: None,
             by_id: HashMap::new(),
-            labels_by_id: HashMap::new(),
             leaf_id: None,
             unpersisted_leaf_id: None,
             next_seq: 1,
@@ -157,7 +156,6 @@ impl SessionManager {
             block_id_scan_highest: std::sync::atomic::AtomicU64::new(0),
             persist_listeners: Vec::new(),
             context_cache: std::sync::OnceLock::new(),
-            branch_cache: std::sync::OnceLock::new(),
         };
         match session_file {
             Some(file) => manager.set_session_file(file, None),
@@ -233,7 +231,7 @@ impl SessionManager {
         // Read-only: repairing would REWRITE the source (dropping a torn
         // row mid-append into a live file); the copy just skips a torn
         // tail like TS's `loadEntriesFromFile` (read + parse, no repair).
-        let mut entries = load_entries_from_file(source_path, false).map_err(|error| {
+        let entries = load_entries_from_file(source_path, false).map_err(|error| {
             format!(
                 "Cannot fork: cannot read source session file {}: {error}",
                 source_path.display()
@@ -254,7 +252,10 @@ impl SessionManager {
                 source_path.display()
             ));
         }
-        migrate_to_current_version(&mut entries);
+        // The source is read as it is: a fork never upgrades the format under
+        // the user, so an older source is refused here rather than copied into
+        // a fresh v3 header.
+        validate_entry_refs(&entries).map_err(|message| format!("Cannot fork: {message}"))?;
 
         let mut forked = Self::persisted(target_cwd, session_dir);
         // A fresh unique id + header (TS `createUniqueSessionFileTarget`):
@@ -389,7 +390,9 @@ impl SessionManager {
     /// Panics when the existing file cannot be admitted (see [`Self::open`]):
     /// the load failure used to be logged, the path unset and an in-memory
     /// session returned, so the caller could not tell a resumed session from
-    /// a session that will never be written.
+    /// a session that will never be written. It also panics when the header id
+    /// is not a plain directory name (see [`validate_session_id`]): the id
+    /// names `session-artifacts/<id>/`, so `../../..` would write outside it.
     pub fn set_session_file(
         &mut self,
         session_file: PathBuf,
@@ -403,7 +406,7 @@ impl SessionManager {
         let mut damaged_open = false;
         if self.session_file.as_ref().is_some_and(|path| path.exists()) {
             let path = self.session_file.clone().unwrap();
-            let mut entries = match preloaded_entries {
+            let entries = match preloaded_entries {
                 Some(entries) => entries,
                 None => match load_entries_reporting_damage(&path, self.persist) {
                     Ok((entries, damaged)) => {
@@ -441,13 +444,19 @@ impl SessionManager {
                 FileEntry::Header { header } => Some(header.id.clone()),
                 _ => None,
             });
+            // The header id names the session file on the next resume and the
+            // `session-artifacts/<id>/` directory every artifact is written
+            // into, so an id that is not one directory-name component is
+            // refused here — the same gate (and the same panic) as the format
+            // refusal, instead of adopting an id that can walk out of the tree.
+            if let Some(id) = &header_id {
+                if let Err(error) = validate_session_id(id) {
+                    panic!("refusing to open session {}: {error}", path.display());
+                }
+            }
             self.session_id = header_id.unwrap_or_else(create_session_id);
 
-            let should_rewrite = migrate_to_current_version(&mut entries);
             self.file_entries = entries;
-            if should_rewrite {
-                self.rewrite_file();
-            }
             self.build_index();
             if damaged_open {
                 // `build_index` seeded `next_seq` from the highest surviving
@@ -523,7 +532,6 @@ impl SessionManager {
         self.window = None;
         self.has_assistant_entry = false;
         self.by_id.clear();
-        self.labels_by_id.clear();
         self.leaf_id = None;
         self.unpersisted_leaf_id = None;
         self.flushed = false;

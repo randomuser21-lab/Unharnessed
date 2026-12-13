@@ -24,7 +24,6 @@ impl SessionManager {
         // hydrate): the memoized context describes the replaced entries.
         self.invalidate_context_cache();
         self.by_id.clear();
-        self.labels_by_id.clear();
         self.leaf_id = None;
         // A whole-file replacement invalidates any retained-but-unpersisted
         // tip: its id may name a row absent from the new entries, which
@@ -70,14 +69,6 @@ impl SessionManager {
             if let Some(id) = entry.id() {
                 self.by_id.insert(id.to_string(), index);
                 self.leaf_id = Some(id.to_string());
-            }
-            if let FileEntry::Label { payload, .. } = entry {
-                if let Some(label) = &payload.label {
-                    self.labels_by_id
-                        .insert(payload.target_id.clone(), label.clone());
-                } else {
-                    self.labels_by_id.remove(&payload.target_id);
-                }
             }
         }
     }
@@ -222,10 +213,6 @@ impl SessionManager {
         if !self.persist || self.session_file.is_none() {
             return Ok(());
         }
-        let is_session_state_or_info = matches!(
-            self.file_entries[index],
-            FileEntry::SessionState { .. } | FileEntry::SessionInfo { .. }
-        );
         // Bootstrap deferral belongs to a whole-file rewrite: it leaves
         // `flushed = false`, and `flush_now` would then call
         // `try_rewrite_file`, which cannot run with a window attached (and
@@ -234,7 +221,7 @@ impl SessionManager {
         // retained rows contain an assistant message. This keeps the flag
         // honest after `adopt_window` without sending a later `flush_now`
         // into the window-failing rewrite path.
-        if self.window.is_none() && !self.has_assistant_entry && !is_session_state_or_info {
+        if self.window.is_none() && !self.has_assistant_entry {
             self.flushed = false;
             return Ok(());
         }

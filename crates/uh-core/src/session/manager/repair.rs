@@ -7,7 +7,8 @@
 //! of billion-context (MIT, github.com/ranxianglei/billion-context @935d3ae);
 //! no code is ported.
 
-use super::{atomic_write_durable, parse_session_entries, validate_entry_refs, FileEntry, Path};
+use super::{atomic_write_durable, validate_entry_refs, FileEntry, Path};
+use crate::session::{entry_id_in_raw_line, parse_session_entries_reporting, SkippedLine};
 
 pub(super) fn serialize_entry(entry: &FileEntry) -> String {
     serde_json::to_string(entry).unwrap_or_default()
@@ -89,11 +90,23 @@ pub(super) fn repair_jsonl_damage(file_path: &Path) -> bool {
         return false;
     }
     let mut kept_lines: Vec<&[u8]> = Vec::new();
-    let mut dropped_lines = 0usize;
+    let mut dropped_lines: Vec<SkippedLine> = Vec::new();
     let mut repaired_tail = false;
     let mut dirty = false;
     let mut start = 0usize;
+    let mut line_number = 0usize;
+    // Every dropped line is named, not just counted: the row it carried is what
+    // its children's `parent_id` still points at, so the entry id in the log is
+    // the only handle an operator has on the hole the branch walk then reports.
+    let mut record_drop = |line: &[u8], line_number: usize| {
+        dropped_lines.push(SkippedLine {
+            line: line_number,
+            entry_id: entry_id_in_raw_line(&String::from_utf8_lossy(line)).map(str::to_owned),
+            bytes: line.len(),
+        });
+    };
     while start < buffer.len() {
+        line_number += 1;
         let end = match buffer[start..].iter().position(|byte| *byte == 0x0a) {
             Some(offset) => start + offset,
             None => buffer.len(),
@@ -110,7 +123,7 @@ pub(super) fn repair_jsonl_damage(file_path: &Path) -> bool {
             if !line.is_empty() && parses_as_json(line) {
                 kept_lines.push(line);
             } else {
-                dropped_lines += 1;
+                record_drop(line, line_number);
             }
         } else if !terminated {
             // Unterminated tail merges with the next append: re-terminate.
@@ -119,7 +132,7 @@ pub(super) fn repair_jsonl_damage(file_path: &Path) -> bool {
                 kept_lines.push(line);
                 repaired_tail = true;
             } else {
-                dropped_lines += 1;
+                record_drop(line, line_number);
             }
         } else if !line.is_empty() && !parses_as_json(line) {
             // A terminated but torn row has no JSON to recover. Drop it at
@@ -128,7 +141,7 @@ pub(super) fn repair_jsonl_damage(file_path: &Path) -> bool {
             // ever converging. Every row that still parses is kept here
             // and in the zero-prefix / unterminated-tail arms above.
             dirty = true;
-            dropped_lines += 1;
+            record_drop(line, line_number);
         } else {
             kept_lines.push(line);
         }
@@ -158,7 +171,19 @@ pub(super) fn repair_jsonl_damage(file_path: &Path) -> bool {
             "session repair rewrite failed: {error}"
         );
     }
-    let _ = (repaired_tail, dropped_lines);
+    tracing::warn!(
+        event = "session_repair",
+        path = %file_path.display(),
+        reterminated_tail = repaired_tail,
+        dropped = dropped_lines.len(),
+        dropped_lines = %dropped_lines
+            .iter()
+            .map(SkippedLine::describe)
+            .collect::<Vec<_>>()
+            .join(", "),
+        "session crash repair rewrote the file: dropped rows are gone from the tree and \
+         their children keep a dead parent_id"
+    );
     true
 }
 
@@ -202,13 +227,26 @@ pub(crate) fn load_entries_reporting_damage(
     if !file_path.exists() {
         return Ok((Vec::new(), false));
     }
-    let damaged = if repair {
-        repair_jsonl_damage(file_path)
-    } else {
-        false
-    };
+    let damaged = repair && repair_jsonl_damage(file_path);
     let content = std::fs::read_to_string(file_path)?;
-    let entries = finalize_loaded_entries(parse_session_entries(&content));
+    // The parse is the last place a lossy step runs: a row that does not parse
+    // here is skipped, and its children's `parent_id` stops resolving. The
+    // repair's 1 MiB suspicion window is what can miss a torn row (the next
+    // append re-terminates it in place and a large row pushes it past the
+    // window), so this is the line that catches that case — and it names it.
+    let (entries, skipped) = parse_session_entries_reporting(&content);
+    for line in &skipped {
+        tracing::warn!(
+            event = "session_load_skipped_line",
+            path = %file_path.display(),
+            line = line.line,
+            entry_id = line.entry_id.as_deref().unwrap_or("<no id>"),
+            bytes = line.bytes,
+            "session row skipped at load: {} — the branch walk loses every row above it",
+            line.describe()
+        );
+    }
+    let entries = finalize_loaded_entries(entries);
     validate_entry_refs(&entries).map_err(|message| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidData,
