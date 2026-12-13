@@ -311,7 +311,10 @@ pub fn validate_session_id(id: &str) -> Result<(), String> {
 ///
 /// Returns the human-readable refusal: the format version when the file is
 /// older than [`CURRENT_SESSION_VERSION`], otherwise the id of the first entry
-/// without a `seq`.
+/// without a `seq`, and the first content entry whose `seq` an earlier content row
+/// already used (naming its ref). The `custom/seq_watermark` row is exempt:
+/// it spends a chunk's high ordinal as bookkeeping, so a reservation retried
+/// after a failed `fsync` may legitimately leave it on disk twice.
 pub fn validate_entry_refs(entries: &[FileEntry]) -> Result<(), String> {
     // A file written by an older format is refused exactly like a pre-ref one:
     // this build reads one schema, and it never rewrites a session it does not
@@ -330,16 +333,35 @@ pub fn validate_entry_refs(entries: &[FileEntry]) -> Result<(), String> {
              and start a new session)"
         ));
     }
+    let mut seen: HashSet<u64> = HashSet::with_capacity(entries.len());
     for entry in entries {
         if matches!(entry, FileEntry::Header { .. }) {
             continue;
         }
-        if entry.seq().is_none() {
+        let Some(seq) = entry.seq() else {
             let id = entry.id().unwrap_or("<no id>");
             return Err(format!(
                 "session entry {id} has no seq: this session was written before the \
                  mNNNNN entry-ref format and this build does not load older sessions \
                  (delete the session file and start a new session)"
+            ));
+        };
+        // A `seq_watermark` row is bookkeeping, not content: it is not
+        // addressable by a ref, and a reservation retried after a failed fsync
+        // (`append_seq_reservation`) can leave the same row on disk twice.
+        // Refusing it would brick a session the writer itself produced.
+        if seq_watermark_through(entry).is_some() {
+            continue;
+        }
+        if !seen.insert(seq) {
+            let id = entry.id().unwrap_or("<no id>");
+            return Err(format!(
+                "session entry {id} repeats the entry ref {}: two content rows carry the \
+                 same seq, so every ref of that ordinal is ambiguous (a decompress would \
+                 serve one of them, silently). This build refuses such a session; repair \
+                 the file by giving the duplicate row its own seq, or delete the session \
+                 and start a new one",
+                uh_types::session::entry_ref(seq)
             ));
         }
     }
@@ -547,16 +569,30 @@ impl BlockMasks {
         // The rebuild's own id index (entry id -> row) is the one this pass
         // resolves coverage with; it used to build a second, identical map.
         let mut masks = Self::none();
-        for block in journal.serving_on(served) {
-            // One walk of the coverage, not two: the first loop used to collect
-            // the ranks, and the second repeated it to record the mask.
+        // Every CLAIMING block, not only the served ones: a block whose own
+        // line another block covers still owns the ranks it covers — they must
+        // stay masked (the parent's summary stands in for them, §2.6) and they
+        // are attributed to the block whose fold line the model can see, so no
+        // refusal ever names a block with no line on the branch.
+        let claiming: Vec<&crate::context::Block> = journal
+            .blocks()
+            .iter()
+            .filter(|block| block.claims_on(served))
+            .collect();
+        for block in claiming {
+            // One walk of the SUBTREE, not two: the ranks a covered child
+            // stands in for have to be masked AND named by the header (§2.6).
+            // A header built from `masked_on` alone named only the parent's own
+            // ranks, so a rank the child hides looked unfolded to the model —
+            // the one omission that leaves `decompress` with no way back (the
+            // `refs` escape reads a rank the header never placed in the block).
             let mut masked: Vec<&str> = Vec::new();
             // The ranks the rebuild actually hides: covered rows the branch
             // holds AND that it would otherwise serve. A covered row that
             // renders nothing (a settings change, a block row) is not named —
             // the header promises exactly what disappears from the transcript.
             let mut coverage_refs: Vec<String> = Vec::new();
-            for id in block.masked_on(served) {
+            for id in journal.effective_coverage(&block.block.block_id, served) {
                 let Some(&index) = by_id.get(id) else {
                     continue;
                 };
@@ -572,15 +608,18 @@ impl BlockMasks {
                 }
                 masked.push(id);
             }
-            let header = crate::context::fold_header(&block.block.block_id, &coverage_refs);
-            masks.folds.insert(
-                block.entry_id.clone(),
-                crate::context::fold_line(&header, &block.block.summary, true),
-            );
+            // One fold line per rank set: only a block whose own row the branch
+            // still serves gets one, at that row's position.
+            if journal.is_served_on(&block.block.block_id, served) {
+                let header = crate::context::fold_header(&block.block.block_id, &coverage_refs);
+                masks.folds.insert(
+                    block.entry_id.clone(),
+                    crate::context::fold_line(&header, &block.block.summary, true),
+                );
+            }
+            let root = journal.root_block(&block.block.block_id, served).to_string();
             for id in masked {
-                masks
-                    .covered
-                    .insert(id.to_string(), block.block.block_id.clone());
+                masks.covered.insert(id.to_string(), root.clone());
             }
         }
         masks
@@ -888,31 +927,53 @@ pub fn blocks_stranded_by_cut(entries: &[FileEntry], first_kept_entry_id: &str) 
         .enumerate()
         .filter_map(|(index, entry)| Some((entry.id()?, index)))
         .collect();
-    journal
-        .blocks()
-        .iter()
-        .filter(|block| block.is_active())
-        .filter(|block| {
-            // The block's own row falls before the cut: its fold line stops
-            // being served.
-            let anchored_before = by_id
-                .get(block.entry_id.as_str())
-                .is_some_and(|&index| index < cut);
-            // The coverage straddles the cut: the rows before it leave the
-            // branch while the block still claims them.
-            let mut before = false;
-            let mut after = false;
-            for id in &block.block.coverage {
-                match by_id.get(id.as_str()).map(|&index| index < cut) {
-                    Some(true) => before = true,
-                    Some(false) => after = true,
-                    None => {}
-                }
+    // The cut is a FILE question (the base compaction keeps a suffix of the
+    // branch), so the domain a coverage is judged on is every row of the file.
+    let file_ids: HashSet<&str> = by_id.keys().copied().collect();
+    let mut named: Vec<String> = Vec::new();
+    for block in journal.blocks().iter().filter(|block| block.is_active()) {
+        // The block's own row falls before the cut: its fold line stops being
+        // served.
+        let anchored_before = by_id
+            .get(block.entry_id.as_str())
+            .is_some_and(|&index| index < cut);
+        // The SUBTREE straddles the cut: rows before it leave the branch while
+        // the block still claims them. Judged on the closure — a cut in the
+        // middle of a covered child's ranks is a cut through this block's
+        // coverage too, and the direct list never shows it.
+        let mut before = false;
+        let mut after = false;
+        for id in journal.effective_coverage(&block.block.block_id, &file_ids) {
+            match by_id.get(id).map(|&index| index < cut) {
+                Some(true) => before = true,
+                Some(false) => after = true,
+                None => {}
             }
-            anchored_before || (before && after)
-        })
-        .map(|block| block.block.block_id.clone())
-        .collect()
+        }
+        if !(anchored_before || (before && after)) {
+            continue;
+        }
+        // The ROOT comes first (§6): it is the block whose fold line the model
+        // reads, so it is the summary that has to leave for the base summary to
+        // stand in for that pan of history.
+        let root = journal
+            .root_block(&block.block.block_id, &file_ids)
+            .to_string();
+        if !named.contains(&root) {
+            named.push(root);
+        }
+        // ... and a straddling block is named too, even when its root is
+        // already in the list: retiring the root UNMASKS the child, and a child
+        // whose own coverage straddles the cut is stranded the moment it is
+        // served again — one pass of transitions has to leave the journal with
+        // nothing stranded, because that is the invariant the caller asserts
+        // after committing the compaction.
+        let own = block.block.block_id.clone();
+        if !named.contains(&own) {
+            named.push(own);
+        }
+    }
+    named
 }
 
 /// Serve one branch row into the context: masked rows are dropped, an active
@@ -1752,6 +1813,177 @@ mod rebuild_tests {
         assert!(!all.contains("<context-fold"), "{all}");
     }
 
+    /// ONE LINE PER SERVED RANK: a block whose own row another active block
+    /// covers has no position on the branch any more — its fold line would sit
+    /// inside the parent's coverage, and the parent's header does not name it
+    /// (that header names ranks, and the child's summary is not a rank).
+    ///
+    /// Failure list (written before the fix):
+    /// (a) both blocks serve a fold line, so the served context carries two
+    ///     summaries for one rank set and the child's sits at a position the
+    ///     branch no longer renders — the `folds`-before-`covered` precedence;
+    /// (b) the ranks the child covers stay masked but are attributed to the
+    ///     child, so every surface that echoes `covered_by`
+    ///     (`AlreadyFolded`, `search_context`) names a block the model can see
+    ///     no line for.
+    #[test]
+    fn a_block_whose_own_line_is_covered_serves_no_fold_line() {
+        let rows = vec![
+            user("u1", None, 1, "child covered body"),
+            block("b1row", Some("u1"), 2, "b1", &["u1"], "child summary"),
+            user("u2", Some("b1row"), 3, "sibling body"),
+            block(
+                "b2row",
+                Some("u2"),
+                4,
+                "b2",
+                &["b1row", "u2"],
+                "parent summary",
+            ),
+        ];
+        let context = build_session_context(&file(&rows), None);
+
+        let folds: Vec<String> = context
+            .messages
+            .iter()
+            .filter(|message| {
+                matches!(message, AgentMessage::Custom(custom) if custom.custom_type == crate::context::CONTEXT_FOLD)
+            })
+            .map(text_of)
+            .collect();
+        assert_eq!(
+            folds.len(),
+            1,
+            "one fold line for the rank set the branch serves: {folds:?}"
+        );
+        assert!(
+            folds[0].contains("parent summary"),
+            "the served line is the outermost block's: {folds:?}"
+        );
+        let all = served(&context).join("\n");
+        assert!(!all.contains("child summary"), "(a) {all}");
+        assert!(!all.contains("child covered body"), "{all}");
+        assert!(!all.contains("sibling body"), "{all}");
+        // (b) The child's ranks are the parent's now: the only block the model
+        // can address is the one whose line it can see.
+        let owners: std::collections::HashSet<&str> = context
+            .folded
+            .iter()
+            .map(|hidden| hidden.block_id.as_str())
+            .collect();
+        assert_eq!(
+            owners,
+            std::collections::HashSet::from(["b2"]),
+            "covered ranks are attributed to the outermost block"
+        );
+    }
+
+    /// D3.1 (§2.6): the header of a parent names the WHOLE SUBTREE.
+    ///
+    /// Failure list (written before the fix): the header is built from the
+    /// parent's direct coverage, so the ranks a covered child hides are absent
+    /// — the model reads a rank as unfolded, finds no block that names it, and
+    /// the `refs` escape out of a refused `decompress b1` has nothing to aim
+    /// at.
+    #[test]
+    fn the_fold_header_of_a_parent_names_its_childrens_ranks() {
+        let rows = vec![
+            user("u1", None, 1, "child covered body"),
+            block("b1row", Some("u1"), 2, "b1", &["u1"], "child summary"),
+            user("u2", Some("b1row"), 3, "parent body"),
+            block(
+                "b2row",
+                Some("u2"),
+                4,
+                "b2",
+                &["b1row", "u2"],
+                "parent summary",
+            ),
+        ];
+        let context = build_session_context(&file(&rows), None);
+        let folds: Vec<String> = context
+            .messages
+            .iter()
+            .filter(|message| {
+                matches!(message, AgentMessage::Custom(custom) if custom.custom_type == crate::context::CONTEXT_FOLD)
+            })
+            .map(text_of)
+            .collect();
+        assert_eq!(folds.len(), 1, "{folds:?}");
+        assert!(
+            folds[0].starts_with("<context-fold b2 m00001,m00003>"),
+            "the header names the child's first rank too (the block row itself is no rank, \
+             so the two spans are not contiguous): {folds:?}"
+        );
+        // ... and the equality the header promises: every rank it names is
+        // masked, and every masked rank is named.
+        let masked: Vec<String> = context
+            .folded
+            .iter()
+            .filter_map(|hidden| hidden.reference.clone())
+            .collect();
+        assert_eq!(
+            masked,
+            vec!["m00001".to_string(), "m00003".to_string()],
+            "the ranks the header names are exactly the ranks that disappear"
+        );
+    }
+
+    /// D3.3 (§6): the block a cut names is the ROOT of the subtree it strands,
+    /// and retiring that root is the only transition that frees anything.
+    ///
+    /// Failure list (written before the fix): the stranded block is the covered
+    /// CHILD, so the caller journals `retired b1`, b2 goes on masking b1's
+    /// ranks and its own, and two summaries stay in the journal for one stretch
+    /// of history while the cut has already taken the rows apart.
+    #[test]
+    fn a_cut_through_a_covered_coverage_names_the_root() {
+        use super::blocks_stranded_by_cut;
+        let rows = vec![
+            user("u1", None, 1, "child one"),
+            user("u2", Some("u1"), 2, "child two"),
+            block("b1row", Some("u2"), 3, "b1", &["u1", "u2"], "child summary"),
+            user("u3", Some("b1row"), 4, "parent body"),
+            block(
+                "b2row",
+                Some("u3"),
+                5,
+                "b2",
+                &["b1row", "u3"],
+                "parent summary",
+            ),
+        ];
+        let entries = file(&rows);
+        // The cut lands between u1 and u2: inside b1's coverage, while both of
+        // b2's direct rows (b1row, u3) sit after it. The ROOT comes first — it
+        // is the summary the model reads — and the straddling child follows,
+        // because retiring the root alone serves that child again.
+        assert_eq!(blocks_stranded_by_cut(&entries, "u2"), ["b2", "b1"]);
+        // Retiring the root alone is NOT enough: b1 is served again with a
+        // coverage the cut sliced, so it is still stranded.
+        let mut root_only_rows = rows;
+        root_only_rows.push(serde_json::json!({
+            "id": "s1", "parentId": "b2row", "timestamp": "2024-01-01T00:00:00.000Z",
+            "seq": 6, "type": "custom", "customType": "compression_block_state",
+            "data": {"blockId": "b2", "retired": true},
+        }));
+        assert_eq!(
+            blocks_stranded_by_cut(&file(&root_only_rows), "u2"),
+            ["b1"]
+        );
+        // Both transitions in one pass leave nothing stranded.
+        let mut retired_rows = root_only_rows;
+        retired_rows.push(serde_json::json!({
+            "id": "s2", "parentId": "s1", "timestamp": "2024-01-01T00:00:00.000Z",
+            "seq": 7, "type": "custom", "customType": "compression_block_state",
+            "data": {"blockId": "b1", "retired": true},
+        }));
+        assert_eq!(
+            blocks_stranded_by_cut(&file(&retired_rows), "u2"),
+            Vec::<String>::new()
+        );
+    }
+
     /// A fold line is a rendering: it never enters the served rows' ref space,
     /// so the model's own summary cannot be folded into itself, and the rows
     /// after it keep the refs the file gave them.
@@ -1882,5 +2114,124 @@ mod session_id_tests {
         let id = "x".repeat(MAX_SESSION_ID_LEN + 1);
         let error = validate_session_id(&id).expect_err("an unbounded id is refused");
         assert!(error.contains("over the"), "{error}");
+    }
+}
+// ---------------------------------------------------------------------------
+// `validate_entry_refs`: the failure list this battery pins, written before the
+// uniqueness check existed.
+//
+// (a) two CONTENT rows share one ordinal -> load refused, naming `mNNNNN`;
+// (b) a `seq_watermark` row repeats (a reservation retried after a failed
+//     `fsync`) -> load ACCEPTED: the row is not addressable, and refusing it
+//     would brick a session the writer itself produced;
+// (c) a chunked session (watermark rows above content rows, gaps allowed)
+//     loads;
+// (d) an un-modeled row carrying a `seq` is content for this check: a foreign
+//     writer's duplicate must not slip through because the row parses as
+//     `Unknown`.
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod validate_refs_tests {
+    use super::*;
+
+    fn row(json: &str) -> FileEntry {
+        serde_json::from_str(json).expect("deserialize entry")
+    }
+
+    fn message(id: &str, seq: u64) -> FileEntry {
+        row(&format!(
+            "{{\"type\":\"message\",\"id\":\"{id}\",\"parentId\":null,\
+             \"timestamp\":\"2024-01-01T00:00:00.000Z\",\"seq\":{seq},\
+             \"message\":{{\"role\":\"user\",\"content\":\"{id}\",\"timestamp\":0}}}}"
+        ))
+    }
+
+    fn watermark(id: &str, through: u64) -> FileEntry {
+        row(&format!(
+            "{{\"type\":\"custom\",\"customType\":\"{SEQ_WATERMARK}\",\
+             \"data\":{{\"through\":{through}}},\"id\":\"{id}\",\
+             \"parentId\":null,\"timestamp\":\"2024-01-01T00:00:00.000Z\",\
+             \"seq\":{through}}}"
+        ))
+    }
+
+    fn header() -> FileEntry {
+        row("{\"type\":\"session\",\"version\":3,\"id\":\"s\",\"cwd\":\"/tmp\",\
+             \"timestamp\":\"2024-01-01T00:00:00.000Z\"}")
+    }
+
+    #[test]
+    fn a_duplicated_content_seq_is_refused_and_named() {
+        let entries = vec![
+            header(),
+            watermark("w1", 106),
+            message("a1", 43),
+            message("a2", 44),
+            message("a3", 43),
+        ];
+        let error = validate_entry_refs(&entries).expect_err("two rows, one ref");
+        assert!(
+            error.contains("m00043"),
+            "the refusal names the ambiguous ref: {error}"
+        );
+        assert!(
+            error.contains("a3"),
+            "the refusal names the offending row: {error}"
+        );
+        assert!(
+            error.contains("repair the file"),
+            "the refusal says what the operator can do: {error}"
+        );
+    }
+
+    #[test]
+    fn a_repeated_watermark_row_is_exempt() {
+        // The retried-reservation state: the same row on disk twice, same id
+        // and same `through`. It is not content and no ref addresses it.
+        let entries = vec![
+            header(),
+            watermark("w1", 64),
+            message("a1", 1),
+            watermark("w1", 64),
+            message("a2", 2),
+        ];
+        assert_eq!(validate_entry_refs(&entries), Ok(()));
+    }
+
+    #[test]
+    fn a_chunked_session_loads() {
+        // Two reservation boundaries: the watermark rows sit above the content
+        // rows and the ordinals they claim are never handed out as content.
+        let entries = vec![
+            header(),
+            watermark("w1", 64),
+            message("a1", 1),
+            message("a2", 2),
+            watermark("w2", 128),
+            message("a3", 65),
+            message("a4", 66),
+        ];
+        assert_eq!(validate_entry_refs(&entries), Ok(()));
+    }
+
+    #[test]
+    fn an_unmodeled_row_carrying_a_seq_is_counted() {
+        let foreign = row(
+            "{\"type\":\"some_future_kind\",\"id\":\"f1\",\"parentId\":null,\
+             \"timestamp\":\"2024-01-01T00:00:00.000Z\",\"seq\":7}",
+        );
+        assert!(validate_entry_refs(&[header(), message("a1", 7), foreign]).is_err());
+    }
+
+    #[test]
+    fn a_row_without_a_seq_is_still_refused() {
+        let bare = row(
+            "{\"type\":\"message\",\"id\":\"e1\",\"parentId\":null,\
+             \"timestamp\":\"2024-01-01T00:00:00.000Z\",\
+             \"message\":{\"role\":\"user\",\"content\":\"hi\",\"timestamp\":0}}",
+        );
+        let error = validate_entry_refs(&[header(), bare]).expect_err("no seq");
+        assert!(error.contains("entry e1 has no seq"), "{error}");
     }
 }

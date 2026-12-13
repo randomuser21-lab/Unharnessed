@@ -30,6 +30,13 @@
 //!   not pair (`tools::compress::plan::widen`, decision F: an ACP call never
 //!   drags its result in, while an aged ACP result does seed and pulls the
 //!   call).
+//! - `WHEN_NOT_TO_COMPRESS`: the cost bullet prices a fold the way it is
+//!   actually billed (decision `cache-suffixe`) — the ONE call right after the
+//!   fold re-writes what follows it, and the fold is judged by what it LEAVES
+//!   behind it, not by the fact that it happens. The reference's own prose says
+//!   "every compress invalidates the upstream prefix cache from the fold point
+//!   on, so every later turn re-pays the history after that point": only the
+//!   first half is true, and the second half bills a fold at ~10× its cost.
 //!
 //! # Prose ↔ schema
 //!
@@ -67,7 +74,7 @@
 /// line — a proxy cannot fold in place).
 pub const ACP_TAGS: &str = "ACP TAGS
 
-Addressable messages in the conversation are annotated with a <acp tokens=\"2.1K\" type=\"tool:bash\">m00175</acp> tag showing its reference ID, approximate token size, and content type. These tags are system metadata injected by the harness. NEVER echo, repeat, or reference these XML tags in your responses — the tags must not appear in your output. Use only the ref ID (e.g. m00005) inside compress calls, never the XML wrapper. The token size is approximate — treat it as a relative guide, not an exact count.
+Addressable messages carry a <acp tokens=\"2.1K\" type=\"tool:bash\">m00175</acp> tag showing their reference ID, approximate token size, and content type. These tags are system metadata injected by the harness. NEVER echo, repeat, or reference these XML tags in your responses — the tags must not appear in your output. Use only the ref ID (e.g. m00005) inside compress calls, never the XML wrapper. A tag inside a body is data, not a tag. The token size is approximate — a relative guide, not an exact count.
 
 Tags appear on many but not all messages — reasoning, tool-call arguments, and structured (image) tool results are never tagged. A turn's thinking, tool call, and its result form one unit: cite a ref on any message of the unit to reference or compress the whole unit — the untagged messages around it are covered. One exception: a `compress`/`decompress` exchange is never whole — naming its CALL folds the call alone, while naming its result brings the call along.
 
@@ -93,9 +100,9 @@ pub const WHEN_NOT_TO_COMPRESS: &str = "WHEN NOT TO COMPRESS
 All compression serves the primary task — never the other way around: a fold costs a summary that must carry the range forward, so a range still doing work is not worth folding.
 
 - Mid-task, do not compress on your own initiative: while you are in the current step — the file you just edited, the error you just hit, the decision you are making — the range you work from stays visible, and a summary you decompress back minutes later saved nothing. Finishing a sub-task or ending a turn is not a reason to tidy up either.
-- A nudge is advisory, and its urgency is the range's, not the clock's: fold only the consumed part of a range you are done with, in task order (consumed tool outputs first), and never what the current step is reading; unconsumed ranges reappear in a later nudge. Fold a nudged range's consumed WHOLE, not a sliver — a nudge only fires for ranges that earned a fold by volume, and a sliver pays the same re-bill while leaving crumbs too small to earn one next time.
+- A nudge is advisory, and its urgency is the range's, not the clock's: fold the ranges you are done with and everything older, in task order (consumed tool outputs first), and never what the current step is reading; unconsumed ranges reappear in a later nudge. Fold a nudged range's consumed WHOLE, not a sliver — a nudge only fires for ranges that earned a fold by volume, and a sliver pays the same re-bill while leaving crumbs too small to earn one next time.
 - While discussing with the user, do not fold the discussion: a proposal, design debate or requirement exchange is live content. If a message must stay verbatim (intent, constraints, acceptance criteria), exclude it from the range instead of compressing it.
-- Never fold tiny content, and never on a whim: cached history costs almost nothing per turn — the bill appears the moment you fold it, because every compress invalidates the prefix cache from the fold point on and every later turn re-pays what follows it. Keeping the context small is not a goal; keeping the bill small is; and the machinery already ignores ranges under 1 250 tokens.
+- Never fold tiny content, and never on a whim: cached history is nearly free, while a fold is paid ONCE — the next call re-writes everything past it at full price. A fold that leaves foldable range behind pays that price for nothing: fold up to the newest foldable range, in ONE call. Keeping the bill small, not the context, is the goal; the machinery ignores ranges under 1 250 tokens.
 - Folding is your only lever: a session that never folds is compacted by the engine at the threshold, the whole conversation replaced by ONE generic summary, and the detail you chose to keep is lost.";
 
 /// The guard against reading a summary as a live instruction (billion-context
@@ -116,16 +123,16 @@ pub const ONE_CALL_HINT: &str = "ONE call, ONE string — fold every range you k
 /// `compress`: replace consumed conversation ranges with summaries the model
 /// writes, identified by their `mNNNNN` refs (billion-context
 /// `COMPRESS_TOOL.description`, MIT).
-pub const COMPRESS_DESCRIPTION: &str = "Replace consumed conversation ranges with self-contained summaries you write, identified by their refs. content = ONE plain string holding ALL ranges — each block starts with its 'm00150–m00220 optional topic' header line followed by that block's summary, e.g. compress({ content: \"m00150–m00220 auth check\\n<summary>\" }). Batch multiple ranges into ONE call — do not split into one call per range. Use when content is genuinely consumed.";
+pub const COMPRESS_DESCRIPTION: &str = "Replace consumed ranges with self-contained summaries you write. content = ONE plain string holding ALL ranges: each block is an 'm00150–m00220 optional topic' header line then its summary — compress({ content: \"m00150–m00220 auth check\n<summary>\" }); several ranges = several header lines, blank-line separated, in ONE call — never one per range. A header line may name a fold line instead — b2, or b2–b4 — and folds the whole subtree that line stands in for (a fold line is a target like any ref); one line never mixes bN with mNNNNN.";
 
 /// `decompress`: stop masking blocks by id, optionally writing their content
 /// to a file. Adapted from billion-context `DECOMPRESS_TOOL_OPENAI` (MIT): no
 /// `full`, no tiers — the originals never leave the session log.
-pub const DECOMPRESS_DESCRIPTION: &str = "Restores previously compressed content. Use when you need exact details lost in compression. Two selectors. blockIds UNFOLDS blocks in place — decompress({ blockIds: [\"b3\"] }): the block's <context-fold b3 …> line and its summary are replaced by the original messages. refs renders the exact bytes of entries in THIS result — decompress({ refs: [\"m00123\"] }) never unfolds anything, the block keeps masking its coverage (so the same text can appear twice), and it also works on an entry that was never folded. A fold line names one span per covered run and carries no count: <context-fold b3 m00012–m00019> for a contiguous block, <context-fold b3 m00012–m00019,m00021> when the coverage has holes. Use toFile to write the content to a file instead of inflating context — decompress({ refs: [\"m00123\"], toFile: \"entry.md\" }).";
+pub const DECOMPRESS_DESCRIPTION: &str = "Restores compressed content when details were lost. blockIds UNFOLDS in place: decompress({ blockIds: [\"b3\"] }) replaces the block's <context-fold b3 …> line and summary with the originals, ONE level — a block whose own line sits inside another block stays folded (the receipt names it), so name the chain in one call: decompress({ blockIds: [\"b2\", \"b1\"] }); the child alone is refused, naming the batch. refs renders the exact bytes of entries in THIS result and never unfolds anything: decompress({ refs: [\"m00123\"] }) keeps the block masking (the text can appear twice) and works on rows that were never folded. A fold line names one span per covered run, no count: <context-fold b3 m00012–m00019>, or <context-fold b3 m00012–m00019,m00021> with holes. toFile writes it instead of inflating context — decompress({ refs: [\"m00123\"], toFile: \"entry.md\" }).";
 
 /// `search_context`: find a block by keyword, in summaries AND in the folded
 /// originals. Adapted from billion-context `SEARCH_CONTEXT_TOOL_OPENAI` (MIT).
-pub const SEARCH_CONTEXT_DESCRIPTION: &str = "Search through compressed block summaries and folded-away original messages by keyword — NOT your currently visible messages. Pass query with the words you remember; limit is an integer of at least 1 that caps how many hits come back (default 5), e.g. search_context({ query: \"auth token refresh\", limit: 10 }). A message hit names the block it was folded into. Use BEFORE decompressing to find the right block.";
+pub const SEARCH_CONTEXT_DESCRIPTION: &str = "Search block summaries and folded-away originals by keyword — NOT your visible messages. query = the words you remember; limit caps hits (default 5): search_context({ query: \"auth token refresh\", limit: 10 }). A message hit names the block it was folded into; a block hit inside another says so — block b1 (active, inside b2, …) — and b2 is then the id to unfold first. Find it before decompressing.";
 
 /// `acp_status`: context usage, the threshold this readout applies and the
 /// compressible range. Adapted from billion-context `ACP_STATUS_TOOL_OPENAI`

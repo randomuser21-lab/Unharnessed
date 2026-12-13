@@ -22,6 +22,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uh_types::session::FileEntry;
 
+/// The deepest hierarchy this build serves: three generations (`0`, `1`, `2`).
+///
+/// The source paper's tier-3 is "unobserved; carried from design values", so
+/// implementing a depth nobody has measured buys nothing and lengthens every
+/// closure.
+pub const MAX_BLOCK_TIER: u8 = 2;
+
 /// `customType` of a block row.
 pub const COMPRESSION_BLOCK: &str = "compression_block";
 /// The `data` key a block row and a transition both name their block by.
@@ -38,16 +45,27 @@ pub struct CompressionBlock {
     pub block_id: String,
     /// The run (agent run / turn batch) that produced the block.
     pub run_id: String,
-    /// Reserved for the tiered compaction (out of V0): `0` today.
+    /// The block's depth: `0` covers message rows only, `n` is
+    /// `1 + max(tier of the blocks it covers)`. Private — the writer derives
+    /// it ([`CompressionBlock::new`]) and the fold validates it against the
+    /// journal, so no caller can hand a depth to the journal that the journal's
+    /// own shape contradicts.
     #[serde(default)]
-    pub tier: u8,
+    tier: u8,
     /// Short human label for the covered stretch of conversation.
     pub topic: String,
     /// The summary the rebuild serves in place of the coverage.
     pub summary: String,
-    /// Entry ids the block covers (`directMessageIds` in the source design).
+    /// Entry ids the block covers DIRECTLY (`directMessageIds` in the source
+    /// design): message rows, and the rows of blocks it stands in for.
+    ///
+    /// Private on purpose: a raw read is only the right answer for the writer,
+    /// the overlap invariant and the compaction cut — every other reader wants
+    /// the subtree, which is [`BlockJournal::effective_coverage`]. Keeping the
+    /// field public let a sixth raw reader appear with nothing in the compiler
+    /// to notice.
     #[serde(default)]
-    pub coverage: Vec<String>,
+    coverage: Vec<String>,
     /// Token count of the covered rows at compression time.
     #[serde(default)]
     pub compressed_tokens: u64,
@@ -69,6 +87,54 @@ pub struct CompressionBlockState {
 }
 
 impl CompressionBlock {
+    /// The ONLY way to build a block: `tier` and `coverage` are private, so the
+    /// writer that owns the journal is the one place a depth is decided instead
+    /// of received, and no struct literal can bypass it.
+    ///
+    /// `tier` is the depth the journal's shape implies (`0` for message rows,
+    /// `1 + max(tier of the covered blocks)` otherwise); the fold refuses a
+    /// block whose stored depth disagrees with what it recomputes.
+    #[must_use]
+    pub fn new(
+        block_id: &str,
+        run_id: &str,
+        tier: u8,
+        topic: &str,
+        summary: &str,
+        coverage: Vec<String>,
+        compressed_tokens: u64,
+    ) -> Self {
+        Self {
+            block_id: block_id.to_string(),
+            run_id: run_id.to_string(),
+            tier,
+            topic: topic.to_string(),
+            summary: summary.to_string(),
+            coverage,
+            compressed_tokens,
+            created_at: crate::session::manager::format_iso_now(),
+        }
+    }
+
+    /// The entry ids this block names ITSELF, in the order the writer planned
+    /// them (branch order). Not the subtree — see
+    /// [`BlockJournal::effective_coverage`].
+    ///
+    /// Exactly three readers may take this answer: the writer (which writes
+    /// it), the overlap invariant (whose defect IS a shared direct claim) and
+    /// the compaction cut (which moves direct rows). Every other reader of a
+    /// covering wants the closure.
+    #[must_use]
+    pub fn direct_coverage(&self) -> &[String] {
+        &self.coverage
+    }
+
+    /// The depth the journal says this block sits at (see the field).
+    #[must_use]
+    pub fn tier(&self) -> u8 {
+        self.tier
+    }
+
     /// The typed payload as the `data` of its `custom` row.
     ///
     /// # Errors
@@ -152,6 +218,9 @@ pub enum JournalDefect {
     DuplicateBlockId,
     /// Two active blocks of the same branch cover one entry id.
     OverlappingCoverage,
+    /// A block's coverage names the row of a block journaled AFTER it (or its
+    /// own row): the closure would not terminate on the journal.
+    CoverageAfterBlock,
 }
 
 /// A session file whose block journal cannot be folded.
@@ -194,6 +263,15 @@ impl BlockJournalError {
             entry_id: Some(entry_id.to_string()),
         }
     }
+
+    fn coverage_after_block(block_id: &str, other: &str, entry_id: &str) -> Self {
+        Self {
+            kind: JournalDefect::CoverageAfterBlock,
+            block_id: block_id.to_string(),
+            other_block_id: Some(other.to_string()),
+            entry_id: Some(entry_id.to_string()),
+        }
+    }
 }
 
 impl std::fmt::Display for BlockJournalError {
@@ -210,6 +288,16 @@ impl std::fmt::Display for BlockJournalError {
                 "session journal holds two active compression blocks ({b} and {other}) \
                  covering the same entry {entry}: at most one active block may cover an \
                  entry, or the rebuild serves two fold lines for one rank (refusing to \
+                 fold)",
+                b = self.block_id,
+                other = self.other_block_id.as_deref().unwrap_or("?"),
+                entry = self.entry_id.as_deref().unwrap_or("?"),
+            ),
+            JournalDefect::CoverageAfterBlock => write!(
+                formatter,
+                "session journal holds block {b} covering {entry}, the row of block {other}, \
+                 which is journaled AFTER it: a block may only stand in for rows already \
+                 written, or the fold recurses on a journal it promises to fold (refusing to \
                  fold)",
                 b = self.block_id,
                 other = self.other_block_id.as_deref().unwrap_or("?"),
@@ -301,10 +389,17 @@ impl Block {
         !self.entry_id.is_empty() && ids.contains(self.entry_id.as_str())
     }
 
-    /// The block is served on the branch holding `ids`: active, and anchored
-    /// there. Its one fold line takes the block row's position.
+    /// The block CLAIMS the branch holding `ids`: active, and anchored there.
+    /// Its ranks are its own, whether or not its own fold line is on that
+    /// branch.
+    ///
+    /// This is the predicate the overlap invariant reads (I3), NOT
+    /// [`BlockJournal::serving_on`]: a covered child still claims its ranks, so
+    /// answering "its line is served" here would let two children of one parent
+    /// claim a rank unseen — accepted today, refused at the next rebuild, and
+    /// then every block of the session stops masking at once.
     #[must_use]
-    pub fn is_served_on(&self, ids: &HashSet<&str>) -> bool {
+    pub fn claims_on(&self, ids: &HashSet<&str>) -> bool {
         self.is_active() && self.is_anchored_on(ids)
     }
 
@@ -323,6 +418,29 @@ impl Block {
             .iter()
             .map(String::as_str)
             .filter(move |id| ids.contains(id))
+    }
+
+    /// `effective_coverage` walked for one block: its direct ranks, and for each
+    /// one that is the row of an active block, that block's own ranks.
+    fn collect_effective<'a>(
+        &'a self,
+        ids: &HashSet<&str>,
+        by_row: &HashMap<&'a str, &'a Block>,
+        seen: &mut HashSet<&'a str>,
+        out: &mut Vec<&'a str>,
+    ) {
+        for id in self.block.direct_coverage() {
+            if !ids.contains(id.as_str()) || !seen.insert(id.as_str()) {
+                continue;
+            }
+            out.push(id.as_str());
+            if let Some(child) = by_row
+                .get(id.as_str())
+                .filter(|child| child.is_active())
+            {
+                child.collect_effective(ids, by_row, seen, out);
+            }
+        }
     }
 
     /// Whether unmasking this block would change what the branch holding `ids`
@@ -415,15 +533,29 @@ impl BlockJournal {
         // A transition carries its own row's entry id so the branch-scoped
         // fold can tell which branch wrote it (borrowed: the row is right here).
         let mut states: Vec<(Option<&str>, CompressionBlockState)> = Vec::new();
-        for entry in entries {
+        // Every block row's own position, by entry id: I3a asks, for each
+        // claimed entry, whether the row it names was written BEFORE the
+        // claimer. Positions, not block ordinals: a rewound branch can carry
+        // b4 before b1, and the rule is about the file.
+        let mut block_rows: HashMap<&str, (usize, &str)> = HashMap::new();
+        let mut own_row: Vec<usize> = Vec::new();
+        for (index, entry) in entries.iter().enumerate() {
             if let Some(block) = CompressionBlock::from_entry(entry) {
                 if block_index.contains_key(block.block_id.as_str()) {
                     return Err(BlockJournalError::duplicate(&block.block_id));
                 }
                 block_index.insert(block.block_id.clone(), blocks.len());
+                let entry_id = entry.id().unwrap_or_default().to_string();
+                if let (Some(row_id), Some(claimed)) = (entry.id(), claimed_block_id(entry)) {
+                    // Borrowed from `entries`, not from the block: the journal
+                    // owns `blocks` and both the map and the journal outlive the
+                    // fold's own locals.
+                    block_rows.insert(row_id, (index, claimed));
+                }
+                own_row.push(index);
                 blocks.push(Block {
                     block,
-                    entry_id: entry.id().unwrap_or_default().to_string(),
+                    entry_id,
                     expanded: false,
                     retired: false,
                 });
@@ -431,11 +563,15 @@ impl BlockJournal {
                 // A `compression_block` row this build cannot parse: keep its
                 // id so a transition naming it is not reported unknown.
                 tombstones.push(block_id.to_string());
+                if let Some(entry_id) = entry.id() {
+                    block_rows.insert(entry_id, (index, block_id));
+                }
             } else if let Some(state) = CompressionBlockState::from_entry(entry) {
                 states.push((entry.id(), state));
             }
         }
         let mut journal = Self { blocks, tombstones };
+        journal.refuse_coverage_after_block(&own_row, &block_rows)?;
         for (row_id, state) in &states {
             if let Some(served) = served {
                 // A transition belongs to the branch its own row is on. A
@@ -462,15 +598,52 @@ impl BlockJournal {
         Ok(journal)
     }
 
-    /// No two active blocks of one branch may cover the same entry (the design
-    /// invariant I3): the rebuild would serve two fold lines for that rank, and
-    /// `decompress` could not say which mask it lifted.
+    /// I3a: a block may only stand in for rows already written.
+    ///
+    /// The closure that `effective_coverage` walks follows "this row is a block
+    /// row" edges; an edge pointing FORWARD in the file (or at the block's own
+    /// row) is a cycle, and the rebuild is infallible by contract, so the file
+    /// must be refused at the fold instead of overflowing the stack on the path.
+    /// This is also what makes the recursion's termination provable rather than
+    /// asserted.
+    fn refuse_coverage_after_block(
+        &self,
+        own_row: &[usize],
+        block_rows: &HashMap<&str, (usize, &str)>,
+    ) -> Result<(), BlockJournalError> {
+        for (at, block) in self.blocks.iter().enumerate() {
+            let Some(&claimed_at) = own_row.get(at) else {
+                continue;
+            };
+            for entry_id in block.block.direct_coverage() {
+                let Some(&(row_at, other)) = block_rows.get(entry_id.as_str()) else {
+                    continue;
+                };
+                if row_at >= claimed_at {
+                    return Err(BlockJournalError::coverage_after_block(
+                        &block.block.block_id,
+                        other,
+                        entry_id,
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// No two active blocks of one branch may cover the same entry DIRECTLY (the
+    /// design invariant I3): the rebuild would serve two fold lines for that
+    /// rank, and `decompress` could not say which mask it lifted. Covering the
+    /// ROW of another block is not an overlap — that is the filiation.
+    ///
+    /// Judged on [`Block::claims_on`], never on [`Self::serving_on`]: a covered
+    /// child must still lend its ranks to this invariant (§2.3).
     fn refuse_overlapping_coverage(&self, served: &HashSet<&str>) -> Result<(), BlockJournalError> {
         let mut covered: HashMap<&str, &str> = HashMap::new();
         for block in self
             .blocks
             .iter()
-            .filter(|block| block.is_served_on(served))
+            .filter(|block| block.claims_on(served))
         {
             for entry_id in block.masked_on(served) {
                 if let Some(other) = covered.insert(entry_id, &block.block.block_id) {
@@ -584,8 +757,14 @@ impl BlockJournal {
         &self.tombstones
     }
 
-    /// The blocks the branch holding `ids` serves: active and anchored there,
-    /// each one serving its single fold line at the block row's position.
+    /// The blocks the branch holding `ids` SERVES: active, anchored there, and
+    /// whose own row no active anchored block covers. Each serves its single
+    /// fold line at the block row's position.
+    ///
+    /// A block whose own line another block covers serves nothing: the fold
+    /// line has no position left on the branch, the parent's header names ranks
+    /// (its summary is not one), and rendering it anyway put two summaries in
+    /// the context for one rank set.
     ///
     /// There is no "whole coverage" gate: a block that lost a covered row (a
     /// rewind, a fork cut, a crash repair) still serves its summary and masks
@@ -597,8 +776,146 @@ impl BlockJournal {
     pub fn serving_on(&self, ids: &HashSet<&str>) -> Vec<&Block> {
         self.blocks
             .iter()
-            .filter(|block| block.is_served_on(ids))
+            .filter(|block| block.claims_on(ids) && !self.line_is_masked(&block.entry_id, ids))
             .collect()
+    }
+
+    /// Whether the branch holding `ids` serves this block's fold line
+    /// ([`Self::serving_on`], asked about one id).
+    #[must_use]
+    pub fn is_served_on(&self, block_id: &str, ids: &HashSet<&str>) -> bool {
+        let Some(block) = self.get(block_id) else {
+            return false;
+        };
+        block.claims_on(ids) && !self.line_is_masked(&block.entry_id, ids)
+    }
+
+    /// Whether another claiming block of the branch holding `ids` covers the row
+    /// `entry_id` — the one question that tells a served block from a covered
+    /// one.
+    fn line_is_masked(&self, entry_id: &str, ids: &HashSet<&str>) -> bool {
+        self.blocks.iter().any(|other| {
+            other.entry_id != entry_id
+                && other.claims_on(ids)
+                && other.masked_on(ids).any(|id| id == entry_id)
+        })
+    }
+
+    /// The entry ids `block_id` really covers: its own coverage plus, for every
+    /// covered entry that is the row of a still-ACTIVE block, that block's own
+    /// effective coverage — walked in file order, so the result is branch order
+    /// (a block may only stand in for rows already written, which the fold
+    /// enforces).
+    ///
+    /// Only active descendants descend (I3b): a block that was decompressed or
+    /// retired no longer stands in for its ranks — the branch serves them again
+    /// — so counting them would name ranks the fold line does not hide, and an
+    /// archive would hold content the context already shows.
+    ///
+    /// `ids` is the branch domain ([`Block::masked_on`]'s), because masking is
+    /// a branch fact: a child row the branch no longer holds does not descend,
+    /// and its ranks are served there. Passing the domain here rather than
+    /// filtering afterwards is what keeps a header from naming a served rank.
+    #[must_use]
+    pub fn effective_coverage(&self, block_id: &str, ids: &HashSet<&str>) -> Vec<&str> {
+        let by_row: HashMap<&str, &Block> = self
+            .blocks
+            .iter()
+            .map(|block| (block.entry_id.as_str(), block))
+            .collect();
+        let mut out: Vec<&str> = Vec::new();
+        let mut seen: HashSet<&str> = HashSet::new();
+        if let Some(block) = self.get(block_id) {
+            block.collect_effective(ids, &by_row, &mut seen, &mut out);
+        }
+        out
+    }
+
+    /// The block that DIRECTLY covers the row of `block_id` — its parent — if
+    /// the branch still masks that row. `None` for a root, and for an id the
+    /// journal does not hold.
+    #[must_use]
+    pub fn covering_block<'a>(&'a self, block_id: &'a str, ids: &HashSet<&str>) -> Option<&'a str> {
+        let block = self.get(block_id)?;
+        self.blocks
+            .iter()
+            .rev()
+            .find(|other| {
+                other.entry_id != block.entry_id
+                    && other.claims_on(ids)
+                    && other.masked_on(ids).any(|id| id == block.entry_id)
+            })
+            .map(|other| other.block.block_id.as_str())
+    }
+
+    /// The depth the journal's own shape implies for `block_id`: `0` when it
+    /// stands in for message rows only, else `1 + max(stored depth of the blocks
+    /// whose ROWS it covers)`.
+    ///
+    /// The equation is local on purpose (it reads the children's STORED depth,
+    /// never their own recomputed one): a child that was decompressed keeps its
+    /// depth, so a journal written by an older build stays consistent after the
+    /// model unfolds the child — and a hand edit of any single `tier` still
+    /// breaks the equation at its parent, which is what makes the journal
+    /// self-verifying. `exec` writes exactly this number and [`Self::tier_mismatch`]
+    /// reads it back.
+    #[must_use]
+    pub fn tier_for_coverage(&self, coverage: &[String]) -> u8 {
+        let deepest = self
+            .blocks
+            .iter()
+            .filter(|block| coverage.iter().any(|id| id == &block.entry_id))
+            .map(|block| block.block.tier())
+            .max();
+        deepest.map_or(0, |depth| depth.saturating_add(1))
+    }
+
+    /// The depth the journal says `block_id` has, recomputed from its own
+    /// coverage (`0` for an id the journal does not hold).
+    #[must_use]
+    pub fn recomputed_tier(&self, block_id: &str) -> u8 {
+        self.get(block_id).map_or(0, |block| {
+            self.tier_for_coverage(block.block.direct_coverage())
+        })
+    }
+
+    /// The first block whose stored depth the journal contradicts, with both
+    /// numbers: `None` when every row agrees.
+    ///
+    /// A row that disagrees is refused by the fold path (`exec`): a wrong depth
+    /// is a wrong hierarchy, and the closure, the cut and every receipt would
+    /// speak in a shape the journal does not have.
+    #[must_use]
+    pub fn tier_mismatch(&self) -> Option<(&str, u8, u8)> {
+        self.blocks.iter().find_map(|block| {
+            let expected = self.recomputed_tier(&block.block.block_id);
+            (block.block.tier() != expected).then_some((
+                block.block.block_id.as_str(),
+                block.block.tier(),
+                expected,
+            ))
+        })
+    }
+
+    /// The TOP of `block_id`'s chain: the block whose fold line is the one the
+    /// branch serves, and therefore the only id a refusal may name (§2.4 D1a).
+    ///
+    /// An id the journal does not hold names itself: callers resolve it first,
+    /// and a refusal that names the id it was given is still the truth.
+    #[must_use]
+    pub fn root_block<'a>(&'a self, block_id: &'a str, ids: &HashSet<&str>) -> &'a str {
+        let mut id = block_id;
+        // The fold refuses a coverage written after its block (I3a), so a
+        // journal this type produced has no cycle; the set keeps a hand-built
+        // one from looping in a rebuild that promises to terminate.
+        let mut visited: HashSet<&str> = HashSet::new();
+        while visited.insert(id) {
+            match self.covering_block(id, ids) {
+                Some(parent) => id = parent,
+                None => break,
+            }
+        }
+        id
     }
 }
 
@@ -894,6 +1211,188 @@ mod tests {
             "the suffix alone re-issues b1: that is the collision the \
              manager's whole-file allocation avoids"
         );
+    }
+
+    // -----------------------------------------------------------------
+    // The pagoda: transitivity, I3a and the separation of the two predicates.
+    //
+    // Failure list, written before the code:
+    // (p1) `effective_coverage` stops at the direct list, so a `toFile` of the
+    //      parent silently truncates its subtree;
+    // (p2) it descends through an EXPANDED child, whose ranks are served again
+    //      (that child no longer stands in for them), so the header and the
+    //      archive count ranks the branch renders;
+    // (p3) `root_block` stops one level up, so a refusal names a block that is
+    //      itself covered — an address the model cannot use (D1a);
+    // (p4) a coverage naming a block row journaled AFTER it makes the closure
+    //      recurse on a journal the rebuild calls infallible (I3a);
+    // (p5) making `is_served_on` mean "its line is served" quietly drops the
+    //      covered children from the overlap invariant, so two children of one
+    //      parent may claim a rank: the journal is accepted today and refuses
+    //      itself tomorrow, and every block stops masking at once (§2.3).
+    // -----------------------------------------------------------------
+    fn all<'a>(ids: &'a [&'a str]) -> HashSet<&'a str> {
+        ids.iter().copied().collect()
+    }
+
+    #[test]
+    fn the_closure_is_the_direct_coverage_when_nothing_nests() {
+        let journal = fold(&[block_row("b1", &["m1", "m2", "m9"])]);
+        let branch = all(&["row-b1", "m0", "m1", "m2", "m9"]);
+        assert_eq!(
+            journal.effective_coverage("b1", &branch),
+            ["m1", "m2", "m9"]
+        );
+        assert_eq!(journal.covering_block("b1", &branch), None);
+        assert_eq!(journal.root_block("b1", &branch), "b1");
+        assert_eq!(
+            journal.effective_coverage("b9", &branch),
+            Vec::<&str>::new()
+        );
+    }
+
+    /// (p1)(p3): the closure descends, and the root is the TOP of the chain.
+    #[test]
+    fn the_closure_descends_and_the_root_is_the_topmost_block() {
+        let journal = fold(&[
+            block_row("b1", &["m1", "m2"]),
+            block_row("b2", &["m3", "row-b1"]),
+            block_row("b3", &["row-b2", "m4"]),
+        ]);
+        let branch = all(&["row-b1", "row-b2", "row-b3", "m1", "m2", "m3", "m4"]);
+        assert_eq!(
+            journal.effective_coverage("b2", &branch),
+            ["m3", "row-b1", "m1", "m2"],
+            "(p1) the subtree, in branch order"
+        );
+        // Depth first, in each block's own coverage order: the ranks of a
+        // covered block are contiguous under the row that covers it. (The exact
+        // global branch order is not derivable from the coverage lists alone —
+        // only the journal positions hold it — so the header merges these into
+        // spans and the archive writes them per block.)
+        assert_eq!(
+            journal.effective_coverage("b3", &branch),
+            ["row-b2", "m3", "row-b1", "m1", "m2", "m4"]
+        );
+        assert_eq!(journal.covering_block("b1", &branch), Some("b2"));
+        assert_eq!(journal.covering_block("b2", &branch), Some("b3"));
+        assert_eq!(journal.covering_block("b3", &branch), None);
+        assert_eq!(
+            journal.root_block("b1", &branch),
+            "b3",
+            "(p3) a refusal must name the block whose line is on the branch"
+        );
+        assert_eq!(journal.root_block("b3", &branch), "b3");
+        assert_eq!(
+            journal.root_block("b7", &branch),
+            "b7",
+            "an unknown id names itself"
+        );
+    }
+
+    /// (p2) A decompressed or retired child no longer stands in for its ranks:
+    /// they are served again, so they are not covered any more.
+    #[test]
+    fn the_closure_does_not_descend_through_an_inactive_block() {
+        let entries = vec![
+            block_row("b1", &["m1", "m2"]),
+            block_row("b2", &["row-b1", "m3"]),
+            state_row(&CompressionBlockState::expanded("b1")),
+        ];
+        let journal = fold(&entries);
+        let branch = all(&["row-b1", "row-b2", "m1", "m2", "m3"]);
+        assert_eq!(
+            journal.effective_coverage("b2", &branch),
+            ["row-b1", "m3"],
+            "(p2) an expanded child's ranks are served, not covered"
+        );
+        // The parent still masks the child's ROW (that is where the child's
+        // summary used to sit); what the child's expansion changes is its own
+        // ranks, which are served again and contribute nothing to the closure.
+        assert_eq!(
+            journal.covering_block("b1", &branch),
+            Some("b2")
+        );
+    }
+
+    /// The closure and the parent walk are judged on the BRANCH domain: a child
+    /// row a rewind left off the branch masks nothing there, so its ranks are
+    /// served and must not be counted as covered (a header that named them
+    /// would send the model looking for a rank it can already read).
+    #[test]
+    fn an_off_branch_child_row_does_not_descend() {
+        let journal = fold(&[block_row("b1", &["m1"]), block_row("b2", &["row-b1"])]);
+        let branch = all(&["row-b2", "m1"]);
+        assert_eq!(journal.effective_coverage("b2", &branch), Vec::<&str>::new());
+        assert_eq!(journal.covering_block("b1", &branch), None);
+        assert_eq!(journal.root_block("b1", &branch), "b1");
+    }
+
+    /// (p4) A coverage that names a row written AFTER its block would make the
+    /// closure recurse without end: refused at the fold by name.
+    #[test]
+    fn a_coverage_naming_a_later_block_row_refuses_the_fold() {
+        let entries = vec![block_row("b2", &["row-b1"]), block_row("b1", &["m1"])];
+        let error = BlockJournal::scan(&entries).expect_err("(p4) the fold must refuse");
+        assert_eq!(error.kind, JournalDefect::CoverageAfterBlock);
+        assert_eq!(error.block_id, "b2");
+        assert_eq!(error.other_block_id.as_deref(), Some("b1"));
+        assert!(error.to_string().contains("b2"), "{error}");
+        assert!(error.to_string().contains("b1"), "{error}");
+        // A block covering its own row is the same defect (and the case that
+        // would recurse on itself).
+        let selfish = vec![block_row("b1", &["row-b1", "m1"])];
+        assert_eq!(
+            BlockJournal::scan(&selfish)
+                .expect_err("a self-claim is a cycle")
+                .kind,
+            JournalDefect::CoverageAfterBlock
+        );
+        // A coverage naming an ordinary row that happens to come later is NOT
+        // this defect (rewinds move rows); nothing recurses through it.
+        let forward = vec![block_row("b1", &["m2"])];
+        assert!(BlockJournal::scan(&forward).is_ok());
+    }
+
+    /// (p5) `serving_on` is "its own fold line is on the branch"; the overlap
+    /// invariant must keep judging every CLAIMING block, covered or not.
+    #[test]
+    fn a_covered_child_still_claims_its_ranks_for_the_overlap_invariant() {
+        // b1's line is covered by b2, and both claim m2: the journal would
+        // serve b1's ranks under b2 AND b1's own claim, then refuse itself the
+        // day b2 is decompressed.
+        let entries = vec![
+            block_row("b1", &["m1", "m2"]),
+            block_row("b2", &["row-b1", "m2"]),
+        ];
+        let served = all(&["row-b1", "row-b2", "m1", "m2"]);
+        let error = BlockJournal::scan_on_branch(&entries, &served)
+            .expect_err("(p5) two claiming blocks for one rank are fatal");
+        assert_eq!(error.kind, JournalDefect::OverlappingCoverage);
+        assert_eq!(error.entry_id.as_deref(), Some("m2"));
+    }
+
+    /// `serving_on` excludes a block whose own row another claiming block
+    /// masks; the file-wide journal still holds it.
+    #[test]
+    fn a_covered_block_is_held_but_not_served() {
+        let journal = fold(&[
+            block_row("b1", &["m1"]),
+            block_row("b2", &["row-b1", "m2"]),
+        ]);
+        let served = all(&["row-b1", "row-b2", "m1", "m2"]);
+        let names: Vec<&str> = journal
+            .serving_on(&served)
+            .iter()
+            .map(|block| block.block.block_id.as_str())
+            .collect();
+        assert_eq!(names, ["b2"], "one fold line per rank set");
+        assert!(journal
+            .get("b1")
+            .expect("the journal holds b1")
+            .claims_on(&served));
+        assert!(!journal.is_served_on("b1", &served));
+        assert!(journal.is_served_on("b2", &served));
     }
 
     /// (j)/(k): a block off-branch (a rewind past it) has no position to

@@ -84,16 +84,15 @@ fn folded_then_grown(session: &mut SessionManager, range: std::ops::Range<usize>
     let ids = message_ids(session);
     let coverage = ids[range].to_vec();
     session
-        .append_compression_block(&crate::context::CompressionBlock {
-            block_id: "b1".to_string(),
-            run_id: "run-1".to_string(),
-            tier: 0,
-            topic: "the folded turns".to_string(),
-            summary: "The user asked for the folded turns and every marker came back.".to_string(),
-            coverage: coverage.clone(),
-            compressed_tokens: 40,
-            created_at: "2026-01-01T00:00:00.000Z".to_string(),
-        })
+        .append_compression_block(&crate::context::CompressionBlock::new(
+            "b1",
+            "run-1",
+            0,
+            "the folded turns",
+            "The user asked for the folded turns and every marker came back.",
+            coverage.clone(),
+            40,
+        ))
         .unwrap();
     grow(session, 4, 6);
     coverage[0].clone()
@@ -265,5 +264,82 @@ async fn a_shift_that_leaves_nothing_to_summarize_is_refused() {
     };
     assert_ne!(run.entry.first_kept_entry_id, folded_head);
     assert_eq!(retired_block_ids(&session), ["b1"]);
+    registration.unregister();
+}
+
+/// (5, §6) The cut is resolved against the SUBTREE, and the block it retires is
+/// the ROOT.
+///
+/// Failure list, written before the fix:
+///  5a. the straddle is judged on the DIRECT coverage only, so a cut inside a
+///      covered child's ranks is invisible when the parent's own rows all sit
+///      after the cut;
+///  5b. the re-anchor target is the stranded BLOCK's coverage head instead of
+///      its ROOT's: the shift then lands inside the root's own coverage and the
+///      root is stranded anyway (an invariant test that passes on b1 alone and
+///      fails on b2);
+///  5c. the `retired` transition names the covered CHILD, which frees nothing:
+///      the parent goes on masking the child's ranks and two summaries stay in
+///      the journal for one stretch of history.
+#[tokio::test]
+async fn a_cut_is_resolved_against_the_subtree_and_retires_the_root() {
+    let registration = faux_registration();
+    registration.set_responses(vec![summarizer_step(), summarizer_step()]);
+    let model = registration.get_model();
+    let tmp = tempfile::tempdir().unwrap();
+    let mut session = session_with_turns(tmp.path(), 4);
+    // b1 covers four turns; b2 covers b1's ROW **and** one message row that sits
+    // BEFORE b1's coverage head, so the subtree's head is not b1's head.
+    let child_head = folded_then_grown(&mut session, 4..8);
+    let ids = message_ids(&session);
+    let b1_row = crate::context::BlockJournal::scan(session.retained_entries())
+        .expect("journal")
+        .get("b1")
+        .expect("b1")
+        .entry_id
+        .clone();
+    let root_head = ids[2].clone();
+    assert_ne!(root_head, child_head, "the subtree head is not the child's");
+    session
+        .append_compression_block(&crate::context::CompressionBlock::new(
+            "b2",
+            "run-2",
+            0,
+            "the parent",
+            "The turns before the block were folded once already.",
+            vec![root_head.clone(), b1_row],
+            40,
+        ))
+        .unwrap();
+    let outcome = execute_compaction(
+        &mut session,
+        options(
+            model,
+            super::super::compaction::CompactionSettings {
+                reserve_tokens: 100,
+                keep_recent_tokens: 20,
+                ..Default::default()
+            },
+        ),
+    )
+    .await
+    .unwrap();
+    let CompactOutcome::Ran(run) = outcome else {
+        panic!("expected the compaction to run");
+    };
+    // (5b) the shift keeps the ROOT whole, not just b1.
+    assert_eq!(run.entry.first_kept_entry_id, root_head);
+    // (5a) the invariant, judged on the subtree: nothing active covers a rank
+    // the compaction no longer serves.
+    assert_eq!(
+        crate::session::blocks_stranded_by_cut(
+            session.retained_entries(),
+            &run.entry.first_kept_entry_id
+        ),
+        Vec::<String>::new()
+    );
+    // (5c) a shift needs no transition at all, and had it needed one it would
+    // have named b2.
+    assert_eq!(retired_block_ids(&session), Vec::<String>::new());
     registration.unregister();
 }

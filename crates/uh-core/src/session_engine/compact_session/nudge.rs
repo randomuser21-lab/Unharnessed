@@ -384,7 +384,7 @@ pub const REFUSAL_RIGHT: &str =
 /// nudge and the FORCED turn both render it, so no rule can live in one path
 /// and be missing from the other (the escalation used to ask for a summary
 /// with none of the writing rules).
-pub const FOLD_REQUEST: &str = "FOLD REQUEST (engine-issued, not a new task; keep recent work unfolded): call `compress` on the oldest consumed ranges you are done with — ONE call, one self-contained summary per range, with the refs it covers from the Compressible ranges below. Fold a whole consumed range, never a sliver, and never a range you are still working from, and never a range under 1 250 tokens. Never write a `<context-fold …>` line yourself: only the harness renders a fold, and a hand-written one folds nothing.";
+pub const FOLD_REQUEST: &str = "FOLD REQUEST (engine-issued, not a new task; keep recent work unfolded): call `compress` on the consumed ranges you are done with, ending at the newest foldable one — ONE call, one self-contained summary per range, with the refs it covers from the Compressible ranges below. The call right after a fold re-writes everything past it at the full input price, so a fold that stops short pays that price for nothing: reach the newest foldable range. Fold whole consumed ranges, never a sliver, and never a range you are still working from, and never a range under 1 250 tokens. Never write a `<context-fold …>` line yourself: only the harness renders a fold, and a hand-written one folds nothing.";
 
 /// The forced turn's request text: the engine's one escalation when a nudge was
 /// ignored, and the text `/compact` admits in agent-driven mode. It is a NORMAL
@@ -392,7 +392,7 @@ pub const FOLD_REQUEST: &str = "FOLD REQUEST (engine-issued, not a new task; kee
 /// so it carries the SAME rules as the nudge — the fold it asks for is the
 /// worst moment to write a summary blind — and nothing about the consumed
 /// percentage.
-pub const FORCED_TURN_REQUEST: &str = "Context compaction request (engine-issued, not a new task): the conversation has grown enough that consumed work should be folded now. Use the compress tool on the oldest consumed ranges you are done with — a self-contained summary plus the refs it covers — and keep recent work unfolded. If nothing can be folded safely, say so in one line and continue the task; do not answer this request with a summary of it.";
+pub const FORCED_TURN_REQUEST: &str = "Context compaction request (engine-issued, not a new task): the conversation has grown enough that consumed work should be folded now. Use the compress tool on the consumed ranges you are done with — a self-contained summary plus the refs it covers — ending at the newest foldable one, and keep recent work unfolded. If nothing can be folded safely, say so in one line and continue the task; do not answer this request with a summary of it.";
 
 /// Format a token count the billion-context way (`1.2K`).
 fn format_k(n: u64) -> String {
@@ -404,7 +404,9 @@ fn format_k(n: u64) -> String {
 }
 
 /// Render the compressible ranges as the lines a fold request carries, oldest
-/// first. Empty when no span is offered.
+/// first — the fold is judged on what it LEAVES behind it (decision
+/// `cache-suffixe`), so the header names the row a fold has to reach. Empty when
+/// no span is offered.
 #[must_use]
 pub fn render_ranges(compressible_ranges: &[(String, String, usize, u64)]) -> String {
     if compressible_ranges.is_empty() {
@@ -418,7 +420,7 @@ pub fn render_ranges(compressible_ranges: &[(String, String, usize, u64)]) -> St
         .collect::<Vec<_>>()
         .join("\n");
     format!(
-        "Compressible ranges ({}, oldest first):\n{lines}",
+        "Compressible ranges ({}, oldest first — a fold must reach the newest one):\n{lines}",
         compressible_ranges.len()
     )
 }

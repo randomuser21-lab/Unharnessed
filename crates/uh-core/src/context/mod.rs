@@ -41,7 +41,7 @@ mod block;
 pub use block::{
     claimed_block_id, max_block_ordinal, next_block_id, Block, BlockJournal, BlockJournalError,
     CompressionBlock, CompressionBlockState, JournalDefect, COMPRESSION_BLOCK,
-    COMPRESSION_BLOCK_STATE,
+    COMPRESSION_BLOCK_STATE, MAX_BLOCK_TIER,
 };
 
 #[cfg(test)]
@@ -109,6 +109,30 @@ pub fn fold_line(header: &str, summary: &str, wrap: bool) -> String {
     } else {
         format!("{header}\n\n{summary}")
     }
+}
+
+/// The block id a served `<context-fold bN …>` line names (`None` for any other
+/// message).
+///
+/// A fold line is the only rendering whose identity is a BLOCK, so this is how
+/// the planner finds the fold target `bN` among the served rows.
+#[must_use]
+pub fn fold_line_block_id(message: &uh_types::session::AgentMessage) -> Option<&str> {
+    let uh_types::session::AgentMessage::Custom(custom) = message else {
+        return None;
+    };
+    if custom.custom_type != CONTEXT_FOLD {
+        return None;
+    }
+    let text = match &custom.content {
+        uh_types::ai::UserContent::Text(text) => text.as_str(),
+        uh_types::ai::UserContent::Blocks(blocks) => match blocks.first()? {
+            uh_types::ai::UserContentBlock::Text(text) => text.text.as_str(),
+            _ => return None,
+        },
+    };
+    let rest = text.strip_prefix("<context-fold ")?;
+    Some(rest.split([' ', '>']).next().unwrap_or_default())
 }
 
 /// The model-facing body of a fold row, whether or not it was built by
