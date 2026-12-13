@@ -87,6 +87,7 @@ use super::super::compaction::{
 use super::super::compaction_arms::{AcpNotification, NotificationSink, WindowCredit};
 use super::nudge;
 use crate::context::{BlockJournal, CompressionBlockState};
+use crate::search::{Algorithm, DocKind, DocRole, Options, SearchDoc};
 use crate::session::manager::SessionManager;
 use crate::session::SessionContext;
 use crate::tools::compress::plan::OwnedEntry;
@@ -507,14 +508,15 @@ pub fn acp_status(rt: &AcpRuntime, session: &SessionManager) -> String {
     out
 }
 
-/// One `search_context` hit, in report order.
-struct Hit {
-    label: String,
-    snippet: String,
-}
-
-/// Run a `search_context` call: grep the **folded originals** and the block
-/// summaries for `query` (case-insensitive).
+/// Run a `search_context` call: search the **folded originals** and the block
+/// summaries for `query`.
+///
+/// The matching and the ranking belong to [`crate::search`] (the reference's
+/// `substring` algorithm: one lowercased substring count PER QUERY TERM, so a
+/// multi-word query is an OR and not one literal phrase — the phrase-only
+/// matcher this function used to carry answered "no match" to every query
+/// whose words were not adjacent). This function owns only what the engine
+/// cannot know: the labels (block state, covered count) and the snippets.
 ///
 /// A hit in a folded entry names the block that hides it (it is out of the
 /// served context but still readable through `decompress({refs})`); a hit in a
@@ -539,7 +541,8 @@ pub fn acp_search(session: &SessionManager, query: &str, limit: Option<usize>) -
         Ok(journal) => journal,
         Err(error) => return format!("search_context: {error}"),
     };
-    let mut hits: Vec<Hit> = Vec::new();
+    let mut docs: Vec<SearchDoc> = Vec::new();
+    let mut labels: Vec<(String, String)> = Vec::new();
     // Blocks first (journal order), then the folded originals (branch order):
     // both derive from the file, so the same session answers the same list.
     // A branch-scoped journal keeps every block row of the FILE (only the
@@ -580,40 +583,73 @@ pub fn acp_search(session: &SessionManager, query: &str, limit: Option<usize>) -
             (Some(root), _, _) => format!("active, inside {root}"),
             (None, _, _) => "active".to_string(),
         };
-        if let Some(snippet) = snippet_around(&block.block.summary, &needle) {
-            hits.push(Hit {
-                label: format!(
-                    "block {} ({state}, {} covered entr{}, {} chars)",
-                    block.block.block_id,
-                    covered,
-                    if covered == 1 { "y" } else { "ies" },
-                    block.block.summary.chars().count()
-                ),
-                snippet,
-            });
-        }
+        labels.push((
+            format!(
+                "block {} ({state}, {} covered entr{}, {} chars)",
+                block.block.block_id,
+                covered,
+                if covered == 1 { "y" } else { "ies" },
+                block.block.summary.chars().count()
+            ),
+            block.block.summary.clone(),
+        ));
+        docs.push(SearchDoc {
+            kind: DocKind::Block,
+            reference: block.block.block_id.clone(),
+            // The topic is searched with the summary: the reference scores
+            // `topic + summary` for every block doc (`blockDocs`).
+            text: format!("{} {}", block.block.topic, block.block.summary),
+            block_id: Some(block.block.block_id.clone()),
+            role: None,
+            tokens: 0,
+            order: docs.len(),
+        });
     }
     for entry in entries.iter().filter(|entry| entry.covered_by.is_some()) {
         let text = entry_text(&entry.message);
-        let Some(snippet) = snippet_around(&text, &needle) else {
-            continue;
-        };
         let block = entry.covered_by.as_deref().unwrap_or_default();
-        hits.push(Hit {
-            label: format!(
+        labels.push((
+            format!(
                 "{} (folded into {block}, {} chars)",
                 entry.reference,
                 text.chars().count()
             ),
-            snippet,
+            text.clone(),
+        ));
+        docs.push(SearchDoc {
+            kind: DocKind::Message,
+            reference: entry.reference.clone(),
+            text,
+            block_id: Some(block.to_string()),
+            role: Some(match entry.message {
+                SessionAgentMessage::User(_) => DocRole::User,
+                SessionAgentMessage::Assistant(_) => DocRole::Assistant,
+                _ => DocRole::Tool,
+            }),
+            tokens: entry.tokens,
+            order: docs.len(),
         });
     }
-    if hits.is_empty() {
+    let limit = limit.unwrap_or(5).max(1);
+    // The engine ranks every doc (`search_context` keeps the reference's
+    // substring algorithm and its ~zero floor, `src/decompress-shared.ts:869`:
+    // one literal occurrence is a positive signal, and the fuzzy channel's
+    // n-grams would turn a garbage query into a weak match).
+    let ranked = crate::search::search_hits(
+        &docs,
+        &needle,
+        Options {
+            algorithm: Algorithm::Substring,
+            limit: docs.len().max(1),
+            preview_len: 200,
+            min_score: 1e-9,
+        },
+    );
+    if ranked.is_empty() {
         return format!("search_context: no folded block or summary matches {query:?}");
     }
-    let limit = limit.unwrap_or(5).max(1);
-    let total = hits.len();
-    let shown = hits.iter().take(limit).collect::<Vec<_>>();
+    let total = ranked.len();
+    let shown = ranked.iter().take(limit).collect::<Vec<_>>();
     let mut out = format!(
         "search_context: {total} match(es) for {query:?}{} (showing {})",
         if total > shown.len() {
@@ -624,9 +660,23 @@ pub fn acp_search(session: &SessionManager, query: &str, limit: Option<usize>) -
         shown.len()
     );
     for hit in shown {
-        let _ = write!(out, "\n- {}: {}", hit.label, hit.snippet);
+        let (label, text) = &labels[hit.order];
+        let snippet = snippet_for(text, &needle)
+            .unwrap_or_else(|| crate::search::preview(text, &needle, 160));
+        let _ = write!(out, "\n- {label}: {snippet}");
     }
     out
+}
+
+/// The snippet of `text` around the FIRST query term it holds.
+///
+/// `search_context` no longer requires the whole phrase (the words of a query
+/// may sit in different places), so the window follows the first term that is
+/// actually there instead of the literal query.
+fn snippet_for(text: &str, needle: &str) -> Option<String> {
+    needle
+        .split_whitespace()
+        .find_map(|term| snippet_around(text, term))
 }
 
 /// A window of `content` around the first match of `needle` (already
@@ -1158,6 +1208,22 @@ pub async fn acp_decompress(
                  was created.\n{reasons}",
                 target.display()
             );
+        }
+        // The target's parents are created, like every other path this
+        // session writes: a `toFile: "archive/b3.md"` used to fail with
+        // NotFound on a fresh `archive/`, and the model read that as "the
+        // archive was written" because the receipt started with the block's
+        // name (reference `decompress-shared.ts:250` does the same `mkdir -p`).
+        if let Some(parent) = target.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|error| {
+                    anyhow::anyhow!(
+                        "decompress: cannot create {} for {}: {error} \u{2014} nothing was written",
+                        parent.display(),
+                        target.display()
+                    )
+                })?;
+            }
         }
         let bytes = write_new_file_streaming(&target, |out| {
             use std::io::Write as _;

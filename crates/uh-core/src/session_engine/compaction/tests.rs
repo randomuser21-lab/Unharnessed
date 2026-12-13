@@ -301,6 +301,25 @@ fn token_estimation() {
         rest: serde_json::Map::default(),
     });
     assert_eq!(estimate_tokens(&user), 2);
+    // CJK counts 1:1 and the Latin remainder keeps chars/4
+    // (reference `kernel/src/tokenize.ts:6-16`): eight ideographs are eight
+    // tokens, not two, or the nudge bands arrive four times too late.
+    let text = |body: &str| {
+        AgentMessage::User(uh_types::ai::UserMessage {
+            content: uh_types::ai::UserContent::Text(body.to_string()),
+            timestamp: 0,
+            rest: serde_json::Map::default(),
+        })
+    };
+    assert_eq!(estimate_tokens(&text("圧縮圧縮圧縮圧縮")), 8);
+    assert_eq!(estimate_tokens(&text("あいうえお")), 5);
+    assert_eq!(estimate_tokens(&text("한국어")), 3);
+    // Mixed: one CJK char plus three Latin chars (1 + ceil(3/4) = 2).
+    assert_eq!(estimate_tokens(&text("abc中")), 2);
+    // Pure Latin is unchanged: 8 chars -> 2, 1 char -> 1 (ceiling).
+    assert_eq!(estimate_tokens(&text("abcdefgh")), 2);
+    assert_eq!(estimate_tokens(&text("a")), 1);
+    assert_eq!(estimate_tokens(&text("")), 0);
     // Usage math: totalTokens wins.
     let usage = uh_types::ai::Usage {
         input: 10,

@@ -640,6 +640,98 @@ fn search_context_finds_a_motif_that_only_exists_in_a_folded_entry() {
     assert!(hit.contains("block b1 (active"), "{hit}");
 }
 
+/// `search_context` matches PER TERM, not one literal phrase.
+///
+/// The bug this pins: the tool scored a doc only when it held the WHOLE query
+/// string, so `"needle-in-the-original summary-only-xylophone"` — two words
+/// that live in two different places — answered "no folded block or summary
+/// matches", and the model concluded the detail was never discussed. The
+/// reference's `substring` algorithm ORs the query's terms
+/// (`kernel/src/search/algorithms/substring.ts:17`).
+///
+/// One session, one fold: the first term lives only in a folded original, the
+/// second only in the block summary. The call must return BOTH, and rank the
+/// original (whose body holds the rarer term once) ahead of nothing — the
+/// assertions are on the set, not on the order, because the scores are close.
+#[test]
+fn search_context_matches_each_query_term_not_the_whole_phrase() {
+    let home = tempfile::TempDir::new().unwrap();
+    write_agent_driven_settings(home.path());
+
+    // The same fixture shape as the test above (declared there): the needles
+    // sit in the SECOND prompt, because the first is the task statement and
+    // never folds.
+    let first = blob("FIRST PROMPT", "statement-row", 16_450);
+    let answer = blob("FIRST ANSWER", "folded-row-2", 16_450);
+    let second = blob("SECOND PROMPT", "needle-in-the-original", 16_450);
+    let second_answer = blob("SECOND ANSWER", "visible-answer", 16_450);
+    let third = blob("THIRD PROMPT", "visible-prompt", 16_450);
+    let third_answer = blob("THIRD ANSWER", "later-answer", 16_450);
+    let script = serde_json::json!({
+        "responses": [
+            { "text": answer },
+            { "text": second_answer },
+            { "text": third_answer },
+        ]
+    });
+    let (_, stderr, code) = run_in_home(
+        home.path(),
+        &["--mode", "json", "-p", &first, &second, &third],
+        &script,
+    );
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let (range, _covered) = foldable_range(home.path(), "how is the context?");
+    let script = serde_json::json!({
+        "contextWindow": 44_000,
+        "maxTokens": 512,
+        "responses": [
+            call("compress", &serde_json::json!({ "content": format!(
+                "{range} the opening\n## Summary\nThe user opened with FIRST PROMPT; the \
+                 summary mentions summary-only-xylophone.") })),
+            { "text": "folded" },
+        ]
+    });
+    let (_, stderr, code) = run_in_home(
+        home.path(),
+        &["--continue", "--mode", "json", "-p", "fourth prompt"],
+        &script,
+    );
+    assert_eq!(code, 0, "fold stderr: {stderr}");
+
+    // Neither term is adjacent to the other anywhere in the session.
+    let script = serde_json::json!({
+        "responses": [
+            call("search_context", &serde_json::json!({
+                "query": "needle-in-the-original summary-only-xylophone"
+            })),
+            { "text": "found" },
+        ]
+    });
+    let (stdout, stderr, code) = run_in_home(
+        home.path(),
+        &["--continue", "--mode", "json", "-p", "find both"],
+        &script,
+    );
+    assert_eq!(code, 0, "search stderr: {stderr}");
+    let results = tool_results(&events(&stdout));
+    let hit = results
+        .iter()
+        .find(|text| text.contains("search_context:"))
+        .unwrap_or_else(|| panic!("a search answer: {results:?}"));
+    assert!(
+        hit.contains("search_context: 2 match") ,
+        "both terms are hits, not a phrase miss: {hit}"
+    );
+    assert!(
+        hit.contains("folded into b1"),
+        "the folded original is one of them: {hit}"
+    );
+    assert!(
+        hit.contains("block b1 (active"),
+        "the summary is the other: {hit}"
+    );
+}
+
 /// The refs the model READS name the rows the model actually sees, even after
 /// an in-run fold moves the served rows under the live loop.
 ///

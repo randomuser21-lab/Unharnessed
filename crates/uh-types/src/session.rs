@@ -515,7 +515,13 @@ pub struct EntryBase {
 /// that no tool can ever target again. The writer therefore refuses to hand out
 /// an ordinal above this one (the append fails loudly) instead of minting a row
 /// the model can see and never address.
-pub const MAX_ENTRY_SEQ: u64 = 99_999;
+/// The last entry sequence a session can allocate: `m999999`.
+///
+/// It was `99_999`, which capped a long-lived session at five-digit refs and
+/// made the parser refuse a sixth digit as malformed. The reference allocates
+/// `[mb]\d{1,7}`, so the ceiling is raised to the same order of magnitude
+/// while staying inside the ref widths the parser accepts.
+pub const MAX_ENTRY_SEQ: u64 = 999_999;
 
 /// Stable ref token for a persisted entry ordinal (`m00012`).
 ///

@@ -20,12 +20,29 @@ use uh_types::session::{AgentMessage, FileEntry};
 /// change a compaction decision for any input that fits in memory.
 const MAX_COUNTED_CHARS: usize = 16 * 1024 * 1024;
 
-/// Chars in `text`, capped at [`MAX_COUNTED_CHARS`] and widened to `u64`
-/// with `try_from` (saturating) instead of a truncating `as u64` cast.
-/// The `take` bound means the count never exceeds the cap, so the
-/// fallback is unreachable in practice and only keeps this total.
-fn counted_chars(text: &str) -> u64 {
-    u64::try_from(text.chars().take(MAX_COUNTED_CHARS).count()).unwrap_or(u64::MAX)
+/// True for a character the reference counts 1:1 instead of 1/4
+/// (`kernel/src/tokenize.ts:11`): CJK unified ideographs, kana, and hangul.
+fn is_cjk(ch: char) -> bool {
+    matches!(ch as u32, 0x4E00..=0x9FFF | 0x3040..=0x30FF | 0xAC00..=0xD7AF)
+}
+
+/// Token estimate of one text body: CJK characters count 1:1, everything else
+/// `ceil(chars / 4)` (reference `defaultCountTokens`, `tokenize.ts:6-16`).
+///
+/// The two halves are counted before the division, so a body mixing scripts
+/// never rounds its Latin part up per CJK character. Punctuation, digits and
+/// symbols in code/JSON stay counted, hence the ceiling on the remainder.
+fn estimate_chars(text: &str) -> u64 {
+    let mut cjk = 0u64;
+    let mut other = 0u64;
+    for ch in text.chars().take(MAX_COUNTED_CHARS) {
+        if is_cjk(ch) {
+            cjk = cjk.saturating_add(1);
+        } else {
+            other = other.saturating_add(1);
+        }
+    }
+    cjk.saturating_add(div4(other))
 }
 
 /// Context tokens from usage: `totalTokens` when present, else the sum.
@@ -70,26 +87,24 @@ pub fn get_last_assistant_usage(entries: &[FileEntry]) -> Option<uh_types::ai::U
 /// count their characters, images a flat 4,800 chars (~1,200 tokens), and
 /// un-modeled blocks zero (TS sizes only typed blocks).
 fn user_content_tokens(content: &uh_types::ai::UserContent) -> u64 {
-    div4(match content {
-        uh_types::ai::UserContent::Text(text) => counted_chars(text),
+    match content {
+        uh_types::ai::UserContent::Text(text) => estimate_chars(text),
         uh_types::ai::UserContent::Blocks(blocks) => blocks.iter().fold(0u64, |total, block| {
             total.saturating_add(match block {
-                uh_types::ai::UserContentBlock::Text(text) => counted_chars(&text.text),
-                uh_types::ai::UserContentBlock::Image(_) => 4_800, // ~1200 tokens
+                uh_types::ai::UserContentBlock::Text(text) => estimate_chars(&text.text),
+                uh_types::ai::UserContentBlock::Image(_) => 1_200,
                 uh_types::ai::UserContentBlock::Raw(_) => 0,
             })
         }),
-    })
+    }
 }
 
-/// Chars/4 heuristic token estimate — an APPROXIMATION with no fixed sign:
-/// it overestimates Latin prose and JSON (where a token is ~4 chars) and
-/// `UNDER`estimates scripts that pack a token into one or two characters (CJK:
-/// ~1 token per char, so this returns a quarter of the real count), because
-/// [`counted_chars`] counts `char`s while the divisor assumes Latin. It feeds
-/// the nudge bands and `acp_status`, so a CJK-heavy session reaches a band
-/// later than its real usage says; the threshold arm keeps its own anchor on
-/// the provider's reported usage, which is not this estimate.
+/// Heuristic token estimate: CJK counts 1:1, everything else chars/4
+/// (reference `defaultCountTokens`, `tokenize.ts:6-16`). It remains an
+/// APPROXIMATION with no fixed sign for Latin prose and JSON (a token is ~4
+/// chars there). It feeds the nudge bands and `acp_status`; the threshold arm
+/// keeps its own anchor on the provider's reported usage, which is not this
+/// estimate.
 #[must_use]
 pub fn estimate_tokens(message: &AgentMessage) -> u64 {
     match message {
@@ -99,38 +114,36 @@ pub fn estimate_tokens(message: &AgentMessage) -> u64 {
             for block in &assistant.content {
                 match block {
                     uh_types::ai::AssistantContentBlock::Text(text) => {
-                        total = total.saturating_add(counted_chars(&text.text));
+                        total = total.saturating_add(estimate_chars(&text.text));
                     }
                     uh_types::ai::AssistantContentBlock::Thinking(thinking) => {
-                        total = total.saturating_add(counted_chars(&thinking.thinking));
+                        total = total.saturating_add(estimate_chars(&thinking.thinking));
                     }
                     uh_types::ai::AssistantContentBlock::ToolCall(call) => {
                         let arguments = serde_json::to_string(&call.arguments)
-                            .map_or(0, |json| counted_chars(&json));
+                            .map_or(0, |json| estimate_chars(&json));
                         total = total
-                            .saturating_add(counted_chars(&call.name))
+                            .saturating_add(estimate_chars(&call.name))
                             .saturating_add(arguments);
                     }
                     // Un-modeled block: no estimate beats rejecting the row.
                     uh_types::ai::AssistantContentBlock::Raw(_) => {}
                 }
             }
-            div4(total)
+            total
         }
         AgentMessage::Custom(custom) => user_content_tokens(&custom.content),
-        AgentMessage::ToolResult(result) => {
-            div4(result.content.iter().fold(0u64, |total, block| {
-                total.saturating_add(match block {
-                    uh_types::ai::UserContentBlock::Text(text) => counted_chars(&text.text),
-                    uh_types::ai::UserContentBlock::Image(_) => 4_800,
-                    uh_types::ai::UserContentBlock::Raw(_) => 0,
-                })
-            }))
-        }
+        AgentMessage::ToolResult(result) => result.content.iter().fold(0u64, |total, block| {
+            total.saturating_add(match block {
+                uh_types::ai::UserContentBlock::Text(text) => estimate_chars(&text.text),
+                uh_types::ai::UserContentBlock::Image(_) => 1_200,
+                uh_types::ai::UserContentBlock::Raw(_) => 0,
+            })
+        }),
         AgentMessage::BashExecution(bash) => {
-            div4(counted_chars(&bash.command).saturating_add(counted_chars(&bash.output)))
+            estimate_chars(&bash.command).saturating_add(estimate_chars(&bash.output))
         }
-        AgentMessage::CompactionSummary(summary) => div4(counted_chars(&summary.summary)),
+        AgentMessage::CompactionSummary(summary) => estimate_chars(&summary.summary),
     }
 }
 

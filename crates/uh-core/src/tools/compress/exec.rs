@@ -325,13 +325,40 @@ pub fn execute(
         coverage,
         u64::from(plan.covered_tokens),
     );
+    // CACHE COST (reference `kernel/src/cache-report.ts:38-60`, the
+    // `compRepay` term): a fold does not only remove the covered tokens, it
+    // makes every SERVED byte after its first covered row a cache miss on the
+    // next request. The divergence point is that first covered row; what sits
+    // before it is the part of the prefix the provider can still reuse. The
+    // receipt names both numbers so the model stops reading "saved" as the
+    // whole story, and a fold that repaints most of the prefix is called out
+    // (the reference logs `degenerate-fold` for the same shape).
+    let first_covered = entries
+        .iter()
+        .position(|entry| plan.covered_ids.iter().any(|reference| *reference == entry.id));
+    let (cached_prefix, repaint) = first_covered.map_or((0, 0), |at| {
+        let prefix: u64 = entries[..at]
+            .iter()
+            .map(|entry| u64::from(entry.tokens))
+            .sum();
+        let total: u64 = entries.iter().map(|entry| u64::from(entry.tokens)).sum();
+        (prefix, total.saturating_sub(prefix))
+    });
     session.append_compression_block(&block)?;
     // The fold LANDED: the window is refreshed, never spent — folding is what
     // the window asked for, so the next consumed range is as legitimate as
     // this one. (A refusal returned above leaves the credit untouched.)
     window.open();
     Ok(Receipt {
-        text: fold_receipt(&block_id, &plan, &header_refs, stored_tokens, served_tokens),
+        text: fold_receipt(
+            &block_id,
+            &plan,
+            &header_refs,
+            stored_tokens,
+            served_tokens,
+            cached_prefix,
+            repaint,
+        ),
         applied: true,
         fold: Some(FoldEvent {
             block_id,
@@ -502,6 +529,8 @@ fn fold_receipt(
     refs: &[String],
     stored_tokens: u32,
     served_tokens: u64,
+    cached_prefix: u64,
+    repaint: u64,
 ) -> String {
     let refs: Vec<String> = refs.to_vec();
     let header = crate::context::fold_header(block_id, &refs);
@@ -528,6 +557,19 @@ fn fold_receipt(
     text.push_str("\nThe next turn serves one line in their place. `decompress({\"blockIds\": [\"");
     text.push_str(block_id);
     text.push_str("\"]})` puts the originals back.");
+    // The number a fold is judged by is not `saved` alone: everything the
+    // provider had cached after this point is re-sent at write price once.
+    let _ = write!(
+        text,
+        "\nCache: ~{cached_prefix} token(s) before the fold stay cached; ~{repaint} token(s) after \
+         it are re-read at write price on the next request."
+    );
+    if repaint > saved.saturating_mul(4) && saved > 0 {
+        text.push_str(
+            " This fold repaints most of the prefix (a degenerate fold): folding a range nearer \
+             the tail keeps far more of the cache — prefer the newest foldable run.",
+        );
+    }
     text
 }
 

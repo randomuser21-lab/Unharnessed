@@ -272,7 +272,10 @@ pub enum Syntax {
         /// The offending token.
         found: String,
     },
-    /// A `m` ref whose digit run is not exactly five digits: `m1`, `m000001`.
+    /// A `m` ref whose digit run is not five to seven digits: `m1`, `m0001`,
+    /// `m00000001`. Five is the width every ref up to 99 999 prints at; a
+    /// session that outgrew it keeps going (`MAX_ENTRY_SEQ` is 999 999), and a
+    /// padded or truncated width is still a typo, not a target.
     RefWidth {
         /// The offending token.
         found: String,
@@ -789,7 +792,7 @@ fn read_ref(text: &str) -> Result<(Target, &str), Syntax> {
         };
         return Err(Syntax::NotARef { found });
     }
-    if digits.len() != 5 {
+    if !(5..=7).contains(&digits.len()) {
         return Err(Syntax::RefWidth {
             found: token(text).to_string(),
         });
@@ -940,7 +943,7 @@ mod tests {
     #[test]
     fn f03_ref_width() {
         let branch = branch(10, 100, &[]);
-        for request in ["m1", "m000001", "m0001"] {
+        for request in ["m1", "m0001", "m12345678"] {
             assert_eq!(
                 plan(&branch, request, 20),
                 Err(PlanError::Syntax {
@@ -1242,10 +1245,16 @@ mod tests {
             }
             other => panic!("expected an unknown-ref refusal, got {other:?}"),
         }
-        // Nothing was planned: the refusal is the whole answer. A six-digit
-        // ref (m000100) never reaches resolution: it is malformed, not unknown.
+        // Nothing was planned: the refusal is the whole answer. A ref past
+        // this branch's refs (six digits, m000100) is WELL FORMED — a session
+        // may outgrow 99 999 rows — so it is refused as unknown, and an
+        // eight-digit width is the malformed one.
         assert!(matches!(
             plan(&branch, "m00001–m000100", 100),
+            Err(PlanError::UnknownRef { .. })
+        ));
+        assert!(matches!(
+            plan(&branch, "m00001–m12345678", 100),
             Err(PlanError::Syntax {
                 detail: Syntax::RefWidth { .. },
                 ..

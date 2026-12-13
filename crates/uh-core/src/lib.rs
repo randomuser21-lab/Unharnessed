@@ -67,6 +67,7 @@ pub mod platform;
 pub mod prompts;
 pub mod resource_paths;
 pub mod resources;
+pub mod search;
 pub mod session;
 pub mod session_engine;
 pub mod settings;

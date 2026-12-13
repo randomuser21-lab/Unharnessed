@@ -16,13 +16,23 @@
 //!   TRIMMED, not refused: the rest of the batch still folds;
 //! - so is the session's OPENING TASK STATEMENT: the first user entry of the
 //!   branch is the only copy of what the session was asked to do, so the kernel
-//!   keeps it visible itself instead of asking the prompt to (`protected.ts`
-//!   §3.3). A range that reaches into it is trimmed the same way, and the
-//!   readout never offers it;
-//! - a `compress`/`decompress` exchange is protected metadata — except the
+//!   keeps it visible itself instead of asking the prompt to (`prune.ts`'s
+//!   first-user pin). A range that reaches into it is trimmed the same way, and
+//!   the readout never offers it;
+//! - and so is the NEWEST user entry: the live instruction of the turn being
+//!   answered. The reference protects it as Rule 3 of its recommended-range
+//!   computation (`recommend.ts:139-155`, `protected.ts:330`); it is the one
+//!   region whose loss makes the model answer the folded history instead of
+//!   the current ask;
+//! - a `compress` exchange is protected metadata — except the
 //!   [`COMPRESS_EXCHANGE_KEEP_RECENT`] newest, which stay visible while older
 //!   ones become ordinary foldable content (refinement E), and except a
-//!   failed exchange, which is not metadata at all (objective rule 7);
+//!   failed exchange, which is not metadata at all (objective rule 7).
+//!   `decompress` is deliberately NOT metadata (reference `protected.ts:18`,
+//!   `:146`): restored content must be foldable again at once;
+//! - the exchanges of [`NEVER_PRESERVE_RECENT_TOOLS`] are exempt from the
+//!   recent zone altogether, so the payload the model just asked back does not
+//!   buy itself three more turns of residency (reference `protected.ts:146`);
 //! - a tool call and its result are never split: pairing is by `toolCallId`
 //!   over the whole branch, at a fixed point, and never by distance
 //!   (refinement F);
@@ -69,15 +79,19 @@
 //!     the entries that stay;
 //! 14. a batch entirely inside the protected zone is refused by name, never
 //!     reported as a success no-op;
-//! 15. the newest 3 compress/decompress exchanges are protected, the 4th
-//!     older one folds;
+//! 15. the newest 3 compress exchanges are protected, the 4th older one folds;
 //! 16. a failed compress exchange is NOT protected (it is not metadata);
-//! 17. `decompress` counts toward the same recency clock as `compress`.
+//! 17. a `decompress` exchange is never metadata: it folds like any content
+//!     and does not occupy one of the three compress slots.
 //! 17b. the branch's FIRST user entry is the task statement: a range that
 //!      reaches into it is trimmed with a note naming it, a batch made only of
 //!      it is refused by name, and `foldable_runs` never offers it. A branch
 //!      with no user row has no such zone; an entry already inside the recent
 //!      tail is trimmed once, by the tail's own note.
+//! 17c. the NEWEST user entry is protected like the first: a range that reaches
+//!      it is trimmed with the same note (reference Rule 3, `recommend.ts:139`);
+//! 17d. a `decompress`/`search_context` exchange is exempt from the recent
+//!      zone: it folds even when it is among the last 3 entries.
 //!
 //! Nested blocks (decision 5, objective rule 7):
 //! 18. a range that would fold part of an active block's coverage is refused
@@ -141,8 +155,8 @@ pub const FAILED_PREFIXES: [&str; 3] = [
     "[Compression no-op",
 ];
 
-/// How many of the NEWEST `compress`/`decompress` exchanges keep the metadata
-/// exemption; older ones become foldable (refinement E, reference #4348).
+/// How many of the NEWEST `compress` exchanges keep the metadata exemption;
+/// older ones become foldable (refinement E, reference #4348).
 pub const COMPRESS_EXCHANGE_KEEP_RECENT: usize = 3;
 
 /// How many trailing entries the recent zone always protects (decision D7).
@@ -151,8 +165,30 @@ pub const RECENT_MESSAGES: usize = 3;
 /// How many trailing tokens the recent zone protects (decision D7).
 pub const RECENT_TOKENS: u32 = 5_000;
 
-/// The ACP tools whose exchanges are load-bearing metadata.
+/// The ACP tools whose exchanges are load-bearing metadata (protected while
+/// recent, and exempt from tool-pair widening).
 pub const ACP_TOOLS: [&str; 2] = ["compress", "decompress"];
+
+/// The ACP tools whose NEWEST exchanges stay visible as metadata.
+///
+/// `decompress` is excluded on purpose: the reference keeps it foldable so a
+/// restored block can be folded again in the same step (`protected.ts:18`,
+/// `:146`, where `ALWAYS_PROTECTED_TOOLS` is `["compress", "acp_rule"]`).
+/// Folding a `decompress` receipt loses nothing — the `expanded` transition row
+/// is the state, and the receipt is only prose about it.
+pub const METADATA_TOOLS: [&str; 1] = ["compress"];
+
+/// The tools whose exchanges the recent zone never keeps (reference
+/// `NEVER_PRESERVE_RECENT_TOOLS`, `protected.ts:146-152`): their payload is a
+/// large restored body the model wants reclaimed right away.
+///
+/// The reference also lists `read` and `bash`. This fork has neither — its one
+/// tool is `ipython`, which stays in the recent zone on purpose: it is the
+/// working step, not a payload read. Both HALVES of an exempt exchange leave
+/// the zone together, because this fork never splits a tool pair at fold time;
+/// the reference instead carves the call back in (#2886) because it repairs
+/// orphaned halves after the fact.
+pub const NEVER_PRESERVE_RECENT_TOOLS: [&str; 2] = ["decompress", "search_context"];
 
 // ---------------------------------------------------------------------
 // The snapshot the planner reads
@@ -227,6 +263,15 @@ impl ServedEntry<'_> {
     /// True when this is the call half of a `compress`/`decompress` exchange.
     fn is_acp_call(&self) -> bool {
         self.role == Role::ToolCall && self.tool_name.is_some_and(is_acp_tool)
+    }
+
+    /// True when this is the call half of a [`METADATA_TOOLS`] exchange — the
+    /// one set that buys its exchange residency.
+    fn is_metadata_call(&self) -> bool {
+        self.role == Role::ToolCall
+            && self
+                .tool_name
+                .is_some_and(|name| METADATA_TOOLS.iter().any(|tool| tool.eq_ignore_ascii_case(name)))
     }
 }
 
@@ -870,10 +915,10 @@ pub enum Refusal {
     /// Protection left nothing to fold.
     #[error(
         "Nothing foldable in this call — every requested message is protected or already folded: \
-         the session's first user message (the task statement), the last {RECENT_MESSAGES} \
-         messages and {RECENT_TOKENS} tokens stay visible, and a compress/decompress exchange \
-         stays visible while it is recent. Nothing was folded. Target older content, or continue \
-         your task without compressing"
+         the session's first user message (the task statement) and its newest one (the live \
+         request), the last {RECENT_MESSAGES} messages and {RECENT_TOKENS} tokens stay visible, \
+         and a compress exchange stays visible while it is recent. Nothing was folded. Target \
+         older content, or continue your task without compressing"
     )]
     FullyProtected,
     /// Blocked media left nothing to fold.
@@ -1337,40 +1382,78 @@ fn check_plan_fits(plan: &Plan, index: &HashMap<&str, usize>) -> Result<(), Refu
 
 /// The tail that is never folded: the last [`RECENT_MESSAGES`] entries plus
 /// every entry that leaves fewer than [`RECENT_TOKENS`] tokens behind it.
+///
+/// The windows count only the rows the zone is allowed to KEEP: the exchanges
+/// of [`NEVER_PRESERVE_RECENT_TOOLS`] are filtered out first (reference
+/// `recommend.ts:100-137` builds its `visible` list the same way), so a big
+/// restored body neither spends a slot nor its tokens.
 fn protected_tail(branch: &[ServedEntry<'_>]) -> HashSet<usize> {
+    let exempt = never_preserved_exchanges(branch);
+    let kept: Vec<usize> = (0..branch.len())
+        .filter(|at| {
+            !branch[*at]
+                .tool_call_id
+                .is_some_and(|id| exempt.contains(id))
+        })
+        .collect();
     let mut tail = HashSet::new();
-    for at in branch.len().saturating_sub(RECENT_MESSAGES)..branch.len() {
-        tail.insert(at);
+    for at in kept.iter().skip(kept.len().saturating_sub(RECENT_MESSAGES)) {
+        tail.insert(*at);
     }
     let mut suffix = 0u32;
-    for at in (0..branch.len()).rev() {
+    for at in kept.iter().rev() {
         if suffix < RECENT_TOKENS {
-            tail.insert(at);
+            tail.insert(*at);
         }
-        suffix = suffix.saturating_add(branch[at].tokens);
+        suffix = suffix.saturating_add(branch[*at].tokens);
     }
     tail
 }
 
-/// The session's opening task statement: its FIRST user entry, wherever it
-/// sits on the branch.
-///
-/// The paper's kernel enforces this floor itself (`kernel/src/protected.ts`,
-/// §3.3) instead of leaving the rule to the prompt: the first user message is
-/// the only copy of what the session was asked to do, and a fold consumes it
-/// into a summary plus a `decompress` the model does not spontaneously reach
-/// for. A branch with no user row (a resumed or synthetic context) has no
-/// intent zone at all.
-fn protected_intent(branch: &[ServedEntry<'_>]) -> HashSet<usize> {
+/// The exchange ids of [`NEVER_PRESERVE_RECENT_TOOLS`], keyed by their CALL
+/// half (a result half carries no tool name of its own).
+fn never_preserved_exchanges<'a>(branch: &[ServedEntry<'a>]) -> HashSet<&'a str> {
     branch
         .iter()
-        .position(|entry| entry.user_authored)
-        .map_or_else(HashSet::new, |at| HashSet::from([at]))
+        .filter(|entry| entry.role == Role::ToolCall)
+        .filter(|entry| {
+            entry.tool_name.is_some_and(|name| {
+                NEVER_PRESERVE_RECENT_TOOLS
+                    .iter()
+                    .any(|tool| tool.eq_ignore_ascii_case(name))
+            })
+        })
+        .filter_map(|entry| entry.tool_call_id)
+        .collect()
+}
+
+/// The session's intent zones: its FIRST user entry (the task statement) and
+/// its NEWEST one (the live ask), wherever they sit on the branch.
+///
+/// The kernel enforces both floors itself instead of leaving the rule to the
+/// prompt: the first user message is the only copy of what the session was
+/// asked to do (`prune.ts`'s first-user pin), and the newest one is the
+/// instruction the current turn must answer (reference Rule 3,
+/// `recommend.ts:139-155`, `protected.ts:330` — the reference added it after
+/// folding the live request became a reported failure, #5109). A fold loses
+/// both into a summary plus a `decompress` the model does not spontaneously
+/// reach for. A branch with no user row (a resumed or synthetic context) has
+/// no intent zone at all; a branch with exactly one user row gets one entry,
+/// not two.
+fn protected_intent(branch: &[ServedEntry<'_>]) -> HashSet<usize> {
+    let mut intent = HashSet::new();
+    if let Some(at) = branch.iter().position(|entry| entry.user_authored) {
+        intent.insert(at);
+    }
+    if let Some(at) = branch.iter().rposition(|entry| entry.user_authored) {
+        intent.insert(at);
+    }
+    intent
 }
 
 /// Entries of the [`COMPRESS_EXCHANGE_KEEP_RECENT`] newest live
-/// `compress`/`decompress` exchanges. A failed exchange is never protected
-/// (it is refuse, not metadata), whichever of its halves is asked about.
+/// [`METADATA_TOOLS`] exchanges. A failed exchange is never protected (it is a
+/// refusal, not metadata), whichever of its halves is asked about.
 fn protected_exchanges(branch: &[ServedEntry<'_>]) -> HashSet<usize> {
     let mut order: Vec<&str> = Vec::new();
     let mut failed: HashSet<&str> = HashSet::new();
@@ -1382,7 +1465,7 @@ fn protected_exchanges(branch: &[ServedEntry<'_>]) -> HashSet<usize> {
         }
     }
     for entry in branch {
-        if !entry.is_acp_call() {
+        if !entry.is_metadata_call() {
             continue;
         }
         let Some(id) = entry.tool_call_id else {
@@ -2080,9 +2163,10 @@ mod tests {
         assert!(plan.adjustments.is_empty(), "{:?}", plan.adjustments);
     }
 
-    // 17: a decompress exchange occupies the same recency slot as compress.
+    // 17: a decompress exchange is NOT metadata: it folds like content and
+    // holds none of the three compress slots (reference protected.ts:18, :146).
     #[test]
-    fn f17_decompress_counts_toward_the_recency_clock() {
+    fn f17_decompress_is_not_metadata() {
         let mut specs = plain(60, 300);
         specs[2] = Spec::new("m00003", 300).call("d1", "decompress");
         specs[10] = Spec::new("m00011", 300).call("c2", "compress");
@@ -2092,9 +2176,51 @@ mod tests {
         specs[34] = Spec::new("m00035", 300).result("c3");
         let plan = fold(&specs, "m00003–m00013", 20);
         assert!(
-            !ids(&plan).contains(&"m00003"),
-            "decompress holds one of the three slots: {:?}",
+            ids(&plan).contains(&"m00003"),
+            "a decompress call is foldable content: {:?}",
             ids(&plan)
+        );
+        assert!(
+            !ids(&plan).contains(&"m00011"),
+            "the recent compress calls keep their slot: {:?}",
+            ids(&plan)
+        );
+    }
+
+    // 17c: the NEWEST user entry is protected, not only the opening one
+    // (reference Rule 3, recommend.ts:139-155).
+    #[test]
+    fn f17c_newest_user_entry_is_protected() {
+        let mut specs = plain(30, 3_000);
+        specs[0] = Spec::new("m00001", 200).user();
+        specs[20] = Spec::new("m00021", 200).user();
+        let plan = fold(&specs, "m00018–m00024", 100);
+        let folded = ids(&plan);
+        assert!(
+            !folded.contains(&"m00021"),
+            "the live ask stays visible: {folded:?}"
+        );
+        assert!(folded.contains(&"m00019"), "{folded:?}");
+    }
+
+    // 17d: a decompress exchange is exempt from the recent zone, both halves
+    // (reference NEVER_PRESERVE_RECENT_TOOLS, protected.ts:146-152).
+    #[test]
+    fn f17d_decompress_exchange_is_exempt_from_the_recent_zone() {
+        let mut specs = plain(12, 3_000);
+        // m00011 / m00012 sit in the last-3 window AND in the 5000-token
+        // suffix; without the exemption neither half could fold.
+        specs[9] = Spec::new("m00010", 3_000).call("d1", "decompress");
+        specs[10] = Spec::new("m00011", 3_000).result("d1");
+        let plan = fold(&specs, "m00010–m00012", 100);
+        let folded = ids(&plan);
+        assert!(
+            folded.contains(&"m00010") && folded.contains(&"m00011"),
+            "both halves leave the zone together: {folded:?}"
+        );
+        assert!(
+            !folded.contains(&"m00012"),
+            "a plain tail row keeps its slot: {folded:?}"
         );
     }
 
@@ -2441,8 +2567,12 @@ mod tests {
                 }),
             Some(vec!["m00001".to_string()])
         );
-        // (h) a later user turn is not the intent: it folds.
+        // (h) a MIDDLE user turn is not an intent zone: it folds. Only the
+        // session's first and its NEWEST user row are pinned (the reference's
+        // Rule 3, `recommend.ts:139-155`), so the branch grows a later ask.
+        specs[50] = Spec::new("m00051", 300).user();
         assert!(ids(&fold(&specs, "m00031\u{2013}m00040", 400)).contains(&"m00031"));
+        assert!(!ids(&fold(&specs, "m00020\u{2013}m00051", 400)).contains(&"m00051"));
 
         // (c) the batch IS the intent: refused by name, never a no-op.
         assert_eq!(decide(&specs, "m00001", 20), Err(Refusal::FullyProtected));
