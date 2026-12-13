@@ -750,8 +750,10 @@ class BashHandle:
                             self._pump_transfer = False
             except (OSError, ValueError):
                 # Not a clean EOF: the captured text is a prefix, so say it.
-                self._abandon_completion()
+                # Commit the marker before waking the finalizers: _report/_watch
+                # may drain the buffer as soon as the completion terminal is set.
                 self._buffer.write(_TRUNCATED_MARKER)
+                self._abandon_completion()
         finally:
             # Whatever killed the pump (even an unexpected exception), the
             # reporter must never wait for a completion that cannot arrive.
