@@ -175,7 +175,7 @@ fn run_quiet(command: &str, args: &[&str]) -> bool {
 /// One statement per line, so the batched override probe executes exactly the
 /// same statements as separate `python -c` calls and a failure names its own
 /// assertion. Both this path and the memoized managed-venv path share it.
-const RUNTIME_READY_CHECK: &str = r#"import rlm
+const RUNTIME_READY_CHECK: &str = r"import rlm
 assert callable(rlm.host_request)
 assert not hasattr(rlm, 'background')
 from rlm.bash import BashHandle, BashResult
@@ -191,7 +191,7 @@ assert callable(_repl.host_request)
 assert callable(_repl.is_active)
 assert _repl.PROTOCOL_VERSION == 3
 assert callable(rlm.emit)
-assert not hasattr(rlm, 'HOST_COMM_TARGET')"#;
+assert not hasattr(rlm, 'HOST_COMM_TARGET')";
 
 /// The caller-owned override entry point: one interpreter for the runtime
 /// verdict and every import. Its result is unpacked by the caller-facing

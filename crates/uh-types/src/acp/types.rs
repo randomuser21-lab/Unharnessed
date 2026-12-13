@@ -388,6 +388,11 @@ impl NewSessionParams {
     /// Parse `session/new` params. Unknown fields are ignored, matching the
     /// TS SDK's tolerance of forward-compatible params; a known field of the
     /// wrong JSON kind is an `invalid params` detail, not silently absent.
+    ///
+    /// # Errors
+    ///
+    /// Returns the `invalid params` detail when `cwd` is present but is not a
+    /// string.
     pub fn parse(params: &Value) -> Result<NewSessionParams, String> {
         let cwd = match params.get("cwd") {
             None => None,
