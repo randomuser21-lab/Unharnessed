@@ -454,6 +454,10 @@ class BashHandle:
         self._kill_lock = threading.Lock()
         self._started = time.monotonic()
         self._started_at = datetime.now(timezone.utc).isoformat()
+        # Journal target captured at spawn: a late retirement write must land
+        # in the journal that enrolled this pid, not whichever journal the
+        # environment names when the process finally reaps.
+        self._journal: tuple[str | None, str | None] | None = None
         # Own process group so kill() signals the whole pipeline.
         self._status_read = -1
         self._wake_read = -1
@@ -526,7 +530,8 @@ class BashHandle:
                 reaped=False,
                 tail="",
             )
-        enrolled = _record_journal(self._pid, active=True)
+        self._journal = _journal_env()
+        enrolled = _record_journal(self._pid, active=True, journal=self._journal)
         if not enrolled:
             # Fail closed: a configured journal that cannot enroll the pid must
             # not let the command run (the host reaper would never see it).
@@ -864,7 +869,7 @@ class BashHandle:
         if callback is not None:
             callback()
         if delivered:
-            _record_journal(self._pid, active=False)
+            _record_journal(self._pid, active=False, journal=self._journal)
         with _live_lock:
             _live_handles.discard(self)
             # Freeze the bounded activity record before the last strong
@@ -1212,7 +1217,7 @@ class BashHandle:
             _live_handles.discard(self)
             _activity_handles.pop(self._activity_id, None)
         if delivered:
-            _record_journal(self._pid, active=False)
+            _record_journal(self._pid, active=False, journal=self._journal)
 
     def _abort_threads(self, started: list[str]) -> None:
         """A Thread.start() failed after the spawn: stop the command and unwind.
@@ -1504,7 +1509,18 @@ def _process_start_id(pid: int) -> str | None:
         return None
 
 
-def _record_journal(pid: int, active: bool) -> bool:
+def _journal_env() -> tuple[str | None, str | None]:
+    return (
+        os.environ.get("UNHARNESSED_INTERNAL_ORPHAN_PROCESS_JOURNAL"),
+        os.environ.get("UNHARNESSED_KERNEL_OWNER_PID"),
+    )
+
+
+def _record_journal(
+    pid: int,
+    active: bool,
+    journal: tuple[str | None, str | None] | None = None,
+) -> bool:
     """Return True only when a configured journal actually holds this record.
 
     The host reaper reads this file after a kernel dies: a missing, truncated
@@ -1513,9 +1529,13 @@ def _record_journal(pid: int, active: bool) -> bool:
     enrollment failure here must be reported so the caller can kill the child.
     Retirement writes (active=False) are intentionally identity-free and their
     result is ignored by callers.
+
+    ``journal`` is the (path, owner) target captured at spawn: retirement must
+    land in the journal that enrolled the pid even if the environment now names
+    another one (tests swap journals between cases). Callers without a captured
+    target fall back to the current environment.
     """
-    path = os.environ.get("UNHARNESSED_INTERNAL_ORPHAN_PROCESS_JOURNAL")
-    owner = os.environ.get("UNHARNESSED_KERNEL_OWNER_PID")
+    path, owner = _journal_env() if journal is None else journal
     if not path or not owner:
         return True  # journaling disabled: nothing to fail closed on
     try:
@@ -1571,7 +1591,7 @@ def _kill_live_handles() -> None:
     for handle in handles:
         delivered = _signal_group(handle._pid, signal.SIGKILL)
         if delivered:
-            _record_journal(handle._pid, active=False)
+            _record_journal(handle._pid, active=False, journal=handle._journal)
 
 
 def _install_shutdown_hook() -> None:
