@@ -482,6 +482,21 @@ fn context_status(rt: &AcpRuntime, session: &SessionManager, with_foldable: bool
 #[must_use]
 pub fn acp_status(rt: &AcpRuntime, session: &SessionManager) -> String {
     let status = acp_context_status(rt, session);
+    // The numbers the model is shown, on one line: the audit trail of "what
+    // did the harness believe about the context when it nudged" is otherwise
+    // only reproducible from the conversation.
+    tracing::info!(
+        event = "acp_status",
+        session_id = %session.get_session_id(),
+        estimate_tokens = status.estimate_tokens,
+        window = status.window,
+        threshold = status.threshold,
+        served_messages = status.served_messages,
+        blocks = status.blocks.len(),
+        masked_entries = status.masked_entries,
+        masked_tokens = status.masked_tokens,
+        foldable_runs = status.foldable.len(),
+    );
     let mut out = format!(
         "context: ~{} tokens / window {} (threshold {})\nmessages: {} served\ncompressed: {} active block(s) mask {} entr{} (~{} tokens) behind ~{} tokens of summaries",
         status.estimate_tokens,
@@ -646,6 +661,15 @@ pub fn acp_search(session: &SessionManager, query: &str, limit: Option<usize>) -
             limit: docs.len().max(1),
             min_score: 1e-9,
         },
+    );
+    tracing::info!(
+        event = "acp_search",
+        session_id = %session.get_session_id(),
+        query = %needle,
+        corpus = docs.len(),
+        hits = ranked.len(),
+        shown = ranked.len().min(limit),
+        limit,
     );
     if ranked.is_empty() {
         return format!("search_context: no folded block or summary matches {query:?}");
@@ -1145,6 +1169,15 @@ pub async fn acp_decompress(
         restored.push((entry, entry_text(&entry.message)));
     }
 
+    tracing::info!(
+        event = "acp_decompress",
+        session_id = %session.get_session_id(),
+        blocks = block_ids.len(),
+        refs = refs.len(),
+        restored_entries = restored.len(),
+        to_file = to_file.is_some(),
+        outcomes = outcomes.len(),
+    );
     // `toFile`: the bytes go to disk and the context is left as it is.
     if let Some(path) = to_file {
         // C4: the kernel resolved a relative target against the PROCESS cwd,

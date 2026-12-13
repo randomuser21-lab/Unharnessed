@@ -84,6 +84,21 @@ async fn boundary_decision(
             force_turn: policy.force_turn,
         },
     );
+    // The boundary decision, on one line: which band the context sits in, and
+    // whether this boundary fired a nudge or issued the forced turn. Without
+    // it, a session log says a request went out with a nudge appended and
+    // nothing about why, or why not.
+    tracing::info!(
+        event = "acp_nudge",
+        band = ?outcome.band,
+        fired = outcome.nudge.is_some(),
+        force = outcome.force,
+        estimate_tokens = view.estimate_tokens,
+        window,
+        folds = view.folds,
+        ranges = view.ranges.len(),
+        forced = state.forced.is_some(),
+    );
     if let Some(band) = outcome.nudge {
         // The window alone, never the anchored estimate: with BOTH numbers in
         // the text the model computes the consumed ratio at every crossing,

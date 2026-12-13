@@ -116,8 +116,14 @@ pub struct FoldEvent {
 impl Receipt {
     /// A refusal: nothing was folded, and the exchange is not metadata.
     fn refused(text: impl std::fmt::Display) -> Self {
+        let text = format!("[Compression refused: {text}]");
+        // One line per refused call, with the reason the model was told. The
+        // receipt is the only other copy and it lives in the conversation:
+        // without this, "why did the last ten folds fold nothing" was
+        // unanswerable from `logs/harness.jsonl` alone.
+        tracing::info!(event = "acp_fold_refused", reason = %text);
         Self {
-            text: format!("[Compression refused: {text}]"),
+            text,
             applied: false,
             fold: None,
         }
@@ -131,6 +137,7 @@ impl Receipt {
             text.push('\n');
             text.push_str(&note.message());
         }
+        tracing::info!(event = "acp_fold_noop", notes = notes.len(), reason = %text);
         Self {
             text,
             applied: false,
@@ -363,6 +370,23 @@ pub fn execute(
         (prefix, after.saturating_add(served_tokens))
     });
     session.append_compression_block(&block)?;
+    // The committed fold, as one line: which block, how deep, how much it
+    // covered and what it cost the cache. The model's receipt carries the same
+    // numbers, but a log that cannot say "which fold, when, at what gain" makes
+    // a long session impossible to audit after the fact.
+    tracing::info!(
+        event = "acp_fold",
+        session_id = %session.get_session_id(),
+        block_id = %block_id,
+        tier,
+        refs = plan.covered_ids.len(),
+        tokens_before = u64::from(plan.covered_tokens),
+        tokens_after = served_tokens,
+        gain = u64::from(plan.covered_tokens).saturating_sub(served_tokens),
+        cached_prefix,
+        repaint,
+        "the fold committed",
+    );
     // The fold LANDED: the window is refreshed, never spent — folding is what
     // the window asked for, so the next consumed range is as legitimate as
     // this one. (A refusal returned above leaves the credit untouched.)
