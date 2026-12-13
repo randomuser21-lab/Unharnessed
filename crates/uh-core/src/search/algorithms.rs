@@ -11,7 +11,7 @@
 use super::doc_cache::features;
 use super::tokenizer::{char_bigrams, has_cjk, tokenize};
 use super::types::{Algorithm, SearchDoc};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// BM25 saturation and length-normalization constants (reference values).
 const BM25_K1: f64 = 1.2;
@@ -56,13 +56,13 @@ pub fn substring(docs: &[SearchDoc], query: &str) -> Vec<f64> {
     }
     docs.iter()
         .map(|doc| {
-            // The memoized lowercase form: a doc's body never changes, and
-            // re-lowering the whole corpus per call is what the cache exists
-            // to avoid (reference `docFeatures(d.text).lower`).
-            let lower = features(&doc.text).lower.clone();
+            // The memoized lowercase form, BORROWED: the cache exists so the
+            // corpus is lowered once, and cloning it per call would pay the
+            // full copy anyway (reference `docFeatures(d.text).lower`).
+            let features = features(&doc.text);
             terms
                 .iter()
-                .map(|term| count_occurrences(&lower, term) as f64)
+                .map(|term| count_occurrences(&features.lower, term) as f64)
                 .sum()
         })
         .collect()
@@ -88,19 +88,19 @@ pub fn bm25(docs: &[SearchDoc], query: &str) -> Vec<f64> {
     let count = docs.len().max(1) as f64;
     let total_len: usize = features.iter().map(|feature| feature.len).sum();
     let average_len = total_len as f64 / count;
-    let mut idf: Vec<(String, f64)> = Vec::new();
+    let mut idf: HashMap<&str, f64> = HashMap::new();
     for term in &query_terms {
-        if idf.iter().any(|(seen, _)| seen == term) {
+        if idf.contains_key(term.as_str()) {
             continue;
         }
         let doc_freq = features
             .iter()
             .filter(|feature| feature.tf.contains_key(term))
             .count() as f64;
-        idf.push((
-            term.clone(),
+        idf.insert(
+            term,
             (1.0 + (count - doc_freq + 0.5) / (doc_freq + 0.5)).ln(),
-        ));
+        );
     }
     features
         .iter()
@@ -110,10 +110,7 @@ pub fn bm25(docs: &[SearchDoc], query: &str) -> Vec<f64> {
                 .iter()
                 .filter_map(|term| {
                     let frequency = *feature.tf.get(term)? as f64;
-                    let weight = idf
-                        .iter()
-                        .find(|(seen, _)| seen == term)
-                        .map_or(0.0, |(_, idf)| *idf);
+                    let weight = idf.get(term.as_str()).copied().unwrap_or(0.0);
                     let denominator =
                         frequency + BM25_K1 * (1.0 - BM25_B + BM25_B * length / (average_len));
                     Some(weight * frequency * (BM25_K1 + 1.0) / denominator)
@@ -132,8 +129,12 @@ pub fn bm25(docs: &[SearchDoc], query: &str) -> Vec<f64> {
 #[must_use]
 pub fn fuzzy(docs: &[SearchDoc], query: &str) -> Vec<f64> {
     let lowered = query.to_lowercase();
+    // The reference splits on `/\s,+/`: every Unicode whitespace separates
+    // terms. A hand-written list left NBSP and U+3000 INSIDE a token, so
+    // "to\u{a0}of" became one 5-character token that passed the gate the
+    // stop-word rule exists to apply.
     let query_terms: Vec<&str> = lowered
-        .split([' ', ',', '\t', '\n'])
+        .split(|ch: char| ch.is_whitespace() || ch == ',')
         .filter(|term| {
             let count = term.chars().count();
             count >= 4 || (count >= 2 && has_cjk(term))

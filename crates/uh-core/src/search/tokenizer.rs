@@ -44,7 +44,9 @@ pub fn tokenize(text: &str, stem_terms: bool) -> Vec<String> {
     let lower = text.to_lowercase();
     let mut tokens: Vec<String> = Vec::new();
 
-    // Latin: one run of [a-z0-9_], kept when it has at least two characters.
+    // Latin: one run of [a-z0-9_], cut to the reference's `LATIN_WORD`
+    // (`[a-z][a-z0-9_]*[a-z0-9]`: a term STARTS on a letter and ENDS on an
+    // alphanumeric), kept when it has at least two characters.
     let mut word = String::new();
     for ch in lower.chars() {
         if ch.is_ascii_alphanumeric() || ch == '_' {
@@ -72,15 +74,42 @@ pub fn tokenize(text: &str, stem_terms: bool) -> Vec<String> {
 }
 
 /// Keep one finished Latin run as a term (two characters or more).
+///
+/// The reference's `LATIN_WORD` is `[a-z][a-z0-9_]*[a-z0-9]`, so a run is
+/// TRIMMED to start on its first ASCII letter and end on its last
+/// alphanumeric: `foo_` is `foo`, `8080port` is `port`, `2fa` is `fa`, and a
+/// run with no letter at all (`100`) contributes nothing (the regex's
+/// single-character alternative matches, then the `length >= 2` filter drops
+/// it). Keeping the raw run instead made `config_` unmatchable by `config` and
+/// turned every numeric column of a log into a term.
 fn push_latin(tokens: &mut Vec<String>, word: &mut String, stem_terms: bool) {
-    if word.chars().count() >= 2 {
-        tokens.push(if stem_terms { stem(word) } else { word.clone() });
+    let bytes = word.as_bytes();
+    let start = bytes.iter().position(u8::is_ascii_alphabetic);
+    let end = bytes.iter().rposition(u8::is_ascii_alphanumeric);
+    if let (Some(start), Some(end)) = (start, end) {
+        if end > start {
+            let term = &word[start..=end];
+            tokens.push(if stem_terms {
+                stem(term)
+            } else {
+                term.to_string()
+            });
+        }
     }
     word.clear();
 }
 
-/// The documented out-of-vocabulary fallback: every bigram, then every
-/// character, so a one-character query still resolves.
+/// The documented out-of-vocabulary fallback: every overlapping bigram, and a
+/// single character only when the run IS one character.
+///
+/// The reference's fallback (`cjkRunTokens`) also pushes every single
+/// character, but only for runs the dictionary found no word in. Without a
+/// dictionary every run takes that path, and the singles then let a query
+/// `验证` match the doc `试验证明` through the unrelated characters `验`/`证` —
+/// the exact cross-word false positive the dictionary exists to prevent. So
+/// the fallback here stops at the bigrams: `身份验证` still matches
+/// `身份验证流程` (the `身份`/`验证` bigrams), and a one-character query still
+/// resolves.
 fn push_cjk_run(tokens: &mut Vec<String>, run: &str) {
     let chars: Vec<char> = run.chars().collect();
     if chars.len() == 1 {
@@ -89,9 +118,6 @@ fn push_cjk_run(tokens: &mut Vec<String>, run: &str) {
     }
     for pair in chars.windows(2) {
         tokens.push(pair.iter().collect());
-    }
-    for ch in chars {
-        tokens.push(ch.to_string());
     }
 }
 
@@ -128,13 +154,27 @@ mod tests {
     fn latin_is_split_and_short_terms_dropped() {
         // Two characters is the reference's floor (`w.length >= 2`), so a
         // stop word like "to" stays a term — BM25's IDF is what defuses it.
-        assert_eq!(tokenize("The Token to the cache_v2", false), [
-            "the".to_string(),
-            "token".to_string(),
-            "to".to_string(),
-            "the".to_string(),
-            "cache_v2".to_string()
-        ]);
+        assert_eq!(
+            tokenize("The Token to the cache_v2", false),
+            [
+                "the".to_string(),
+                "token".to_string(),
+                "to".to_string(),
+                "the".to_string(),
+                "cache_v2".to_string()
+            ]
+        );
+        // The reference's `LATIN_WORD` trims each run to its first letter and
+        // its last alphanumeric: identifiers and digit-led tokens behave.
+        assert_eq!(
+            tokenize("foo_ bar", false),
+            ["foo".to_string(), "bar".to_string()]
+        );
+        assert_eq!(
+            tokenize("8080port 2fa", false),
+            ["port".to_string(), "fa".to_string()]
+        );
+        assert_eq!(tokenize("100 tokens", false), ["tokens".to_string()]);
         // Stems only when asked: the substring channel matches literals.
         assert_eq!(tokenize("compressed", true), ["compress".to_string()]);
         assert_eq!(tokenize("compressed", false), ["compressed".to_string()]);
@@ -142,12 +182,13 @@ mod tests {
 
     #[test]
     fn cjk_runs_fall_back_to_bigrams_and_single_chars() {
-        // "身份验证" -> 3 bigrams + 4 chars: the reference's OOV fallback.
+        // "身份验证" -> its 3 overlapping bigrams, no single characters (see
+        // `push_cjk_run`: the singles are what made 验证 match 试验证明).
         let tokens = tokenize("身份验证", false);
-        assert_eq!(tokens.len(), 7, "{tokens:?}");
-        assert!(tokens.contains(&"身份".to_string()), "{tokens:?}");
-        assert!(tokens.contains(&"验证".to_string()), "{tokens:?}");
-        assert!(tokens.contains(&"验".to_string()), "{tokens:?}");
+        assert_eq!(
+            tokens,
+            ["身份".to_string(), "份验".to_string(), "验证".to_string()]
+        );
         // One character is its own token.
         assert_eq!(tokenize("验", false), ["验".to_string()]);
         // A query mixes scripts without splitting a CJK run.

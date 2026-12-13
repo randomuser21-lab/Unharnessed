@@ -65,19 +65,34 @@ pub fn features(text: &str) -> Arc<Features> {
             chars: 0,
         })
     });
-    let Ok(mut cache) = cache.lock() else {
-        // A poisoned cache is not worth failing a search over.
+    let size = text.chars().count();
+    // A body larger than the whole cache is never stored, and crucially never
+    // EVICTS what is stored: one 10 MB folded tool result used to clear the
+    // corpus on every call, so every later search re-tokenized everything.
+    // (The reference refuses to cache an oversize doc for the same reason.)
+    if size > CAP_CHARS {
         return Arc::new(Features::build(text));
+    }
+    if let Ok(cache) = cache.lock() {
+        if let Some(hit) = cache.entries.get(text) {
+            return Arc::clone(hit);
+        }
+    }
+    // Build OUTSIDE the lock: a panic while building must not poison the cache
+    // for the whole process (every later call would then re-tokenize the
+    // corpus with no signal).
+    let built = Arc::new(Features::build(text));
+    let Ok(mut cache) = cache.lock() else {
+        return built;
     };
     if let Some(hit) = cache.entries.get(text) {
         return Arc::clone(hit);
     }
-    let built = Arc::new(Features::build(text));
-    if cache.chars.saturating_add(text.chars().count()) > CAP_CHARS {
+    if cache.chars.saturating_add(size) > CAP_CHARS {
         cache.entries.clear();
         cache.chars = 0;
     }
-    cache.chars = cache.chars.saturating_add(text.chars().count());
+    cache.chars = cache.chars.saturating_add(size);
     cache.entries.insert(text.to_string(), Arc::clone(&built));
     built
 }
@@ -94,9 +109,6 @@ mod tests {
         assert_eq!(first.len, 3);
         assert_eq!(first.tf.get("token"), Some(&2));
         // Distinct text gets its own entry.
-        assert!(!std::sync::Arc::ptr_eq(
-            &first,
-            &features("another body")
-        ));
+        assert!(!std::sync::Arc::ptr_eq(&first, &features("another body")));
     }
 }

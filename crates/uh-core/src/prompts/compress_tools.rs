@@ -132,7 +132,7 @@ pub const DECOMPRESS_DESCRIPTION: &str = "Restores compressed content when detai
 
 /// `search_context`: find a block by keyword, in summaries AND in the folded
 /// originals. Adapted from billion-context `SEARCH_CONTEXT_TOOL_OPENAI` (MIT).
-pub const SEARCH_CONTEXT_DESCRIPTION: &str = "Search block summaries and folded-away originals by keyword — NOT your visible messages. query = the words you remember; limit caps hits (default 5): search_context({ query: \"auth token refresh\", limit: 10 }). A message hit names the block it was folded into; a block hit inside another says so — block b1 (active, inside b2, …) — and b2 is then the id to unfold first. Find it before decompressing.";
+pub const SEARCH_CONTEXT_DESCRIPTION: &str = "Search block summaries and folded-away originals by keyword — NOT your visible messages. query = words (any one can hit); limit caps hits (default 5): search_context({ query: \"auth token refresh\", limit: 10 }). A message hit names the block it was folded into; a block hit inside another says so — block b1 (active, inside b2, …) — and b2 is then the id to unfold first. Find it before decompressing.";
 
 /// `acp_status`: context usage, the threshold this readout applies and the
 /// compressible range. Adapted from billion-context `ACP_STATUS_TOOL_OPENAI`

@@ -33,7 +33,10 @@ pub fn stem(word: &str) -> String {
     if w.ends_with("ation") && w.len() > 6 {
         w.truncate(w.len() - 3);
     } else if w.ends_with("tion") && w.len() > 5 {
-        w.truncate(w.len() - 3);
+        // `slice(0, -4) + "t"`: "action" -> "act", not "actt". Stripping only
+        // the "ion" and appending "t" leaves the ghost stem "actt", which no
+        // other word in the corpus shares.
+        w.truncate(w.len() - 4);
         w.push('t');
     } else if w.ends_with("ion") && w.len() > 4 {
         w.truncate(w.len() - 3);
@@ -66,6 +69,11 @@ mod tests {
         // text it came from stem identically either way.
         assert_eq!(stem("authentication"), "authenticat");
         assert_eq!(stem("compression"), "compress");
+        // `-tion` keeps the letter before the suffix: "action" -> "act"
+        // (the reference slices 4, then appends "t"), never "actt".
+        assert_eq!(stem("action"), "act");
+        assert_eq!(stem("function"), "funct");
+        assert_eq!(stem("connection"), "connect");
         assert_eq!(stem("subagents"), "subagent");
         // Short words are left alone, and "ss" is never treated as a plural.
         assert_eq!(stem("ion"), "ion");

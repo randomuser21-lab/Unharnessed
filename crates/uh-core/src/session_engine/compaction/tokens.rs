@@ -26,25 +26,6 @@ fn is_cjk(ch: char) -> bool {
     matches!(ch as u32, 0x4E00..=0x9FFF | 0x3040..=0x30FF | 0xAC00..=0xD7AF)
 }
 
-/// Token estimate of one text body: CJK characters count 1:1, everything else
-/// `ceil(chars / 4)` (reference `defaultCountTokens`, `tokenize.ts:6-16`).
-///
-/// The two halves are counted before the division, so a body mixing scripts
-/// never rounds its Latin part up per CJK character. Punctuation, digits and
-/// symbols in code/JSON stay counted, hence the ceiling on the remainder.
-fn estimate_chars(text: &str) -> u64 {
-    let mut cjk = 0u64;
-    let mut other = 0u64;
-    for ch in text.chars().take(MAX_COUNTED_CHARS) {
-        if is_cjk(ch) {
-            cjk = cjk.saturating_add(1);
-        } else {
-            other = other.saturating_add(1);
-        }
-    }
-    cjk.saturating_add(div4(other))
-}
-
 /// Context tokens from usage: `totalTokens` when present, else the sum.
 /// Output counts: the response becomes part of the next prompt.
 #[must_use]
@@ -83,68 +64,116 @@ pub fn get_last_assistant_usage(entries: &[FileEntry]) -> Option<uh_types::ai::U
     None
 }
 
-/// Chars/4 estimate of a user/custom/tool-result content body: text blocks
-/// count their characters, images a flat 4,800 chars (~1,200 tokens), and
-/// un-modeled blocks zero (TS sizes only typed blocks).
-fn user_content_tokens(content: &uh_types::ai::UserContent) -> u64 {
-    match content {
-        uh_types::ai::UserContent::Text(text) => estimate_chars(text),
-        uh_types::ai::UserContent::Blocks(blocks) => blocks.iter().fold(0u64, |total, block| {
-            total.saturating_add(match block {
-                uh_types::ai::UserContentBlock::Text(text) => estimate_chars(&text.text),
-                uh_types::ai::UserContentBlock::Image(_) => 1_200,
-                uh_types::ai::UserContentBlock::Raw(_) => 0,
-            })
-        }),
+/// One message's characters, split into the two buckets the estimate needs.
+///
+/// The split is kept until the WHOLE message is counted, so the `/4` ceiling is
+/// applied once per message, like the reference's `defaultCountTokens` call on
+/// the joined message text — rounding each block separately inflated a message
+/// of three short blocks from 1 token to 3.
+#[derive(Default)]
+pub(crate) struct TokenCount {
+    cjk: u64,
+    other: u64,
+    /// Tokens added flat (an image block's fixed weight).
+    extra: u64,
+}
+
+impl TokenCount {
+    /// A counter for one message: add every body, then ask for [`Self::tokens`]
+    /// once, so the `/4` ceiling applies to the message and not to each block.
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Add one text body.
+    pub(crate) fn add(&mut self, text: &str) {
+        for ch in text.chars().take(MAX_COUNTED_CHARS) {
+            if is_cjk(ch) {
+                self.cjk = self.cjk.saturating_add(1);
+            } else {
+                self.other = self.other.saturating_add(1);
+            }
+        }
+    }
+
+    /// Add one image block's flat weight.
+    pub(crate) fn add_image(&mut self) {
+        self.extra = self.extra.saturating_add(IMAGE_TOKENS);
+    }
+
+    /// The message's estimate.
+    pub(crate) fn tokens(&self) -> u64 {
+        self.cjk
+            .saturating_add(div4(self.other))
+            .saturating_add(self.extra)
     }
 }
 
-/// Heuristic token estimate: CJK counts 1:1, everything else chars/4
-/// (reference `defaultCountTokens`, `tokenize.ts:6-16`). It remains an
-/// APPROXIMATION with no fixed sign for Latin prose and JSON (a token is ~4
-/// chars there). It feeds the nudge bands and `acp_status`; the threshold arm
-/// keeps its own anchor on the provider's reported usage, which is not this
-/// estimate.
+/// The flat token weight of one image block (~1 200 tokens).
+pub(crate) const IMAGE_TOKENS: u64 = 1_200;
+
+/// Add one user/tool-result content body to `counts`.
+fn add_user_content(counts: &mut TokenCount, content: &uh_types::ai::UserContent) {
+    match content {
+        uh_types::ai::UserContent::Text(text) => counts.add(text),
+        uh_types::ai::UserContent::Blocks(blocks) => {
+            for block in blocks {
+                match block {
+                    uh_types::ai::UserContentBlock::Text(text) => counts.add(&text.text),
+                    uh_types::ai::UserContentBlock::Image(_) => counts.add_image(),
+                    uh_types::ai::UserContentBlock::Raw(_) => {}
+                }
+            }
+        }
+    }
+}
+
+/// Heuristic token estimate of one session message: CJK counts 1:1, everything
+/// else chars/4 (reference `defaultCountTokens`, `tokenize.ts:6-16`), rounded
+/// ONCE for the whole message. It remains an APPROXIMATION with no fixed sign
+/// for Latin prose and JSON (a token is ~4 chars there). It feeds the nudge
+/// bands and `acp_status`; the threshold arm keeps its own anchor on the
+/// provider's reported usage, which is not this estimate.
 #[must_use]
 pub fn estimate_tokens(message: &AgentMessage) -> u64 {
+    let mut counts = TokenCount::new();
     match message {
-        AgentMessage::User(user) => user_content_tokens(&user.content),
+        AgentMessage::User(user) => add_user_content(&mut counts, &user.content),
+        AgentMessage::Custom(custom) => add_user_content(&mut counts, &custom.content),
+        AgentMessage::ToolResult(result) => {
+            for block in &result.content {
+                match block {
+                    uh_types::ai::UserContentBlock::Text(text) => counts.add(&text.text),
+                    uh_types::ai::UserContentBlock::Image(_) => counts.add_image(),
+                    uh_types::ai::UserContentBlock::Raw(_) => {}
+                }
+            }
+        }
         AgentMessage::Assistant(assistant) => {
-            let mut total = 0u64;
             for block in &assistant.content {
                 match block {
-                    uh_types::ai::AssistantContentBlock::Text(text) => {
-                        total = total.saturating_add(estimate_chars(&text.text));
-                    }
+                    uh_types::ai::AssistantContentBlock::Text(text) => counts.add(&text.text),
                     uh_types::ai::AssistantContentBlock::Thinking(thinking) => {
-                        total = total.saturating_add(estimate_chars(&thinking.thinking));
+                        counts.add(&thinking.thinking);
                     }
                     uh_types::ai::AssistantContentBlock::ToolCall(call) => {
-                        let arguments = serde_json::to_string(&call.arguments)
-                            .map_or(0, |json| estimate_chars(&json));
-                        total = total
-                            .saturating_add(estimate_chars(&call.name))
-                            .saturating_add(arguments);
+                        counts.add(&call.name);
+                        if let Ok(json) = serde_json::to_string(&call.arguments) {
+                            counts.add(&json);
+                        }
                     }
                     // Un-modeled block: no estimate beats rejecting the row.
                     uh_types::ai::AssistantContentBlock::Raw(_) => {}
                 }
             }
-            total
         }
-        AgentMessage::Custom(custom) => user_content_tokens(&custom.content),
-        AgentMessage::ToolResult(result) => result.content.iter().fold(0u64, |total, block| {
-            total.saturating_add(match block {
-                uh_types::ai::UserContentBlock::Text(text) => estimate_chars(&text.text),
-                uh_types::ai::UserContentBlock::Image(_) => 1_200,
-                uh_types::ai::UserContentBlock::Raw(_) => 0,
-            })
-        }),
         AgentMessage::BashExecution(bash) => {
-            estimate_chars(&bash.command).saturating_add(estimate_chars(&bash.output))
+            counts.add(&bash.command);
+            counts.add(&bash.output);
         }
-        AgentMessage::CompactionSummary(summary) => estimate_chars(&summary.summary),
+        AgentMessage::CompactionSummary(summary) => counts.add(&summary.summary),
     }
+    counts.tokens()
 }
 
 fn div4(chars: u64) -> u64 {

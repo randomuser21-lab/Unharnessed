@@ -896,54 +896,57 @@ pub fn loop_convert_to_llm_ai_with_context(
     out
 }
 
-/// The chars/4 estimate of one rendered wire message: exactly what the model
-/// reads for this row, placeholders included. Mirrors
-/// [`crate::session_engine::compaction::estimate_tokens`] on the wire types.
+/// The token estimate of one rendered wire message: exactly what the model
+/// reads for this row, placeholders included.
+///
+/// It goes through the ONE estimator ([`estimate_text_tokens`]: CJK 1:1, the
+/// rest chars/4, rounded once per message) instead of a second `chars/4` copy —
+/// a private copy is how the tag path stayed CJK-blind after the estimator was
+/// fixed, reporting `<acp … tokens=N>` at a quarter of the real usage.
 fn wire_message_tokens(message: &uh_types::ai::Message) -> u64 {
-    fn chars(text: &str) -> u64 {
-        u64::try_from(text.chars().count()).unwrap_or(u64::MAX)
-    }
-    fn div4(total: u64) -> u64 {
-        (total / 4).saturating_add(u64::from(!total.is_multiple_of(4)))
-    }
-    fn blocks(content: &[UserContentBlock]) -> u64 {
-        content.iter().fold(0u64, |total, block| {
-            total.saturating_add(match block {
-                UserContentBlock::Text(text) => chars(&text.text),
-                UserContentBlock::Image(_) => 4_800,
-                UserContentBlock::Raw(_) => 0,
-            })
-        })
-    }
+    use crate::session_engine::compaction::TokenCount;
+    let mut counts = TokenCount::new();
+    let blocks = |counts: &mut TokenCount, content: &[UserContentBlock]| {
+        for block in content {
+            match block {
+                UserContentBlock::Text(text) => counts.add(&text.text),
+                UserContentBlock::Image(_) => counts.add_image(),
+                UserContentBlock::Raw(_) => {}
+            }
+        }
+    };
     match message {
         uh_types::ai::Message::User(user) => match &user.content {
-            UserContent::Text(text) => div4(chars(text)),
-            UserContent::Blocks(content) => div4(blocks(content)),
+            UserContent::Text(text) => counts.add(text),
+            UserContent::Blocks(content) => blocks(&mut counts, content),
         },
         uh_types::ai::Message::Assistant(assistant) => {
-            let mut total = 0u64;
             for block in &assistant.content {
-                total = total.saturating_add(match block {
-                    uh_types::ai::AssistantContentBlock::Text(text) => chars(&text.text),
+                match block {
+                    uh_types::ai::AssistantContentBlock::Text(text) => counts.add(&text.text),
                     uh_types::ai::AssistantContentBlock::Thinking(thinking) => {
-                        chars(&thinking.thinking)
+                        counts.add(&thinking.thinking);
                     }
-                    uh_types::ai::AssistantContentBlock::ToolCall(call) => chars(&call.name)
-                        .saturating_add(
-                            serde_json::to_string(&call.arguments).map_or(0, |json| chars(&json)),
-                        ),
-                    uh_types::ai::AssistantContentBlock::Raw(_) => 0,
-                });
+                    uh_types::ai::AssistantContentBlock::ToolCall(call) => {
+                        counts.add(&call.name);
+                        if let Ok(json) = serde_json::to_string(&call.arguments) {
+                            counts.add(&json);
+                        }
+                    }
+                    uh_types::ai::AssistantContentBlock::Raw(_) => {}
+                }
             }
-            div4(total)
         }
-        uh_types::ai::Message::ToolResult(result) => div4(blocks(&result.content)),
+        uh_types::ai::Message::ToolResult(result) => blocks(&mut counts, &result.content),
         // An un-modeled row is served verbatim; its JSON bytes are what the
         // model reads.
         uh_types::ai::Message::Raw(value) => {
-            div4(serde_json::to_string(value).map_or(0, |json| chars(&json)))
+            if let Ok(json) = serde_json::to_string(value) {
+                counts.add(&json);
+            }
         }
     }
+    counts.tokens()
 }
 
 /// The identity of one conversation row, shared by the served row's session

@@ -42,32 +42,37 @@ pub fn search_hits(docs: &[SearchDoc], query: &str, opts: Options) -> Vec<Hit> {
             .unwrap_or(std::cmp::Ordering::Equal)
             .then(left.order.cmp(&right.order))
     });
-    ranked.truncate(opts.limit.max(1));
+    // `truncate(0)` is safe and means "no hits": the reference's
+    // `.slice(0, 0)` answers the same, so a limit of 0 must not become 1.
+    ranked.truncate(opts.limit);
     ranked
 }
 
-/// A short window of `text` around the first query term it holds, or its head
-/// when no term appears. Character-safe: a window never splits a character.
+/// A short window of `text` around the FIRST query term it holds (in query
+/// order), or its head when no term appears. Character-safe: a window never
+/// splits a character.
 #[must_use]
 pub fn preview(text: &str, query: &str, max_chars: usize) -> String {
     let chars: Vec<char> = text.chars().collect();
     if chars.len() <= max_chars {
         return text.to_string();
     }
-    let lower: Vec<char> = text.to_lowercase().chars().collect();
-    let start = algorithms::terms(query)
-        .iter()
-        .filter_map(|term| {
-            let needle: Vec<char> = term.chars().collect();
-            if needle.is_empty() || needle.len() > lower.len() {
-                return None;
-            }
-            lower
-                .windows(needle.len())
-                .position(|window| window == needle.as_slice())
-        })
-        .min()
-        .map_or(0, |at| at.saturating_sub(max_chars / 4));
+    // The match is located on the ORIGINAL characters, compared case-folded.
+    // Searching a `to_lowercase()` copy instead and reusing its index drifts:
+    // `İ` lowers to two characters, so the index can land past the end of the
+    // original and the window comes back EMPTY for a doc that does contain the
+    // term (`snippet_around` in `acp.rs` maps offsets for the same reason).
+    let mut start = 0;
+    for term in algorithms::terms(query) {
+        let needle: Vec<char> = term.chars().collect();
+        if needle.len() < 2 {
+            continue;
+        }
+        if let Some(found) = find_folded(&chars, &needle) {
+            start = found.saturating_sub(max_chars / 4);
+            break;
+        }
+    }
     chars
         .iter()
         .skip(start)
@@ -75,6 +80,22 @@ pub fn preview(text: &str, query: &str, max_chars: usize) -> String {
         .collect::<String>()
         .trim()
         .to_string()
+}
+
+/// The first index where `needle` occurs in `haystack`, comparing characters
+/// through their lowercase form (one character at a time, so offsets cannot
+/// drift).
+fn find_folded(haystack: &[char], needle: &[char]) -> Option<usize> {
+    if needle.len() > haystack.len() {
+        return None;
+    }
+    (0..=haystack.len() - needle.len()).find(|&at| {
+        needle.iter().enumerate().all(|(offset, wanted)| {
+            haystack[at + offset]
+                .to_lowercase()
+                .eq(wanted.to_lowercase())
+        })
+    })
 }
 
 #[cfg(test)]

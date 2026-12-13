@@ -165,8 +165,10 @@ pub const RECENT_MESSAGES: usize = 3;
 /// How many trailing tokens the recent zone protects (decision D7).
 pub const RECENT_TOKENS: u32 = 5_000;
 
-/// The ACP tools whose exchanges are load-bearing metadata (protected while
-/// recent, and exempt from tool-pair widening).
+/// The ACP tool-pair set: the tools whose exchanges are recognised as ACP
+/// exchanges at all (their failed receipts, and the `compress`-only decision
+/// that a call does not drag its result — see `widen`). It is NOT the
+/// protection set any more; that is [`METADATA_TOOLS`].
 pub const ACP_TOOLS: [&str; 2] = ["compress", "decompress"];
 
 /// The ACP tools whose NEWEST exchanges stay visible as metadata.
@@ -260,18 +262,15 @@ pub struct ServedEntry<'a> {
 }
 
 impl ServedEntry<'_> {
-    /// True when this is the call half of a `compress`/`decompress` exchange.
-    fn is_acp_call(&self) -> bool {
-        self.role == Role::ToolCall && self.tool_name.is_some_and(is_acp_tool)
-    }
-
     /// True when this is the call half of a [`METADATA_TOOLS`] exchange — the
     /// one set that buys its exchange residency.
     fn is_metadata_call(&self) -> bool {
         self.role == Role::ToolCall
-            && self
-                .tool_name
-                .is_some_and(|name| METADATA_TOOLS.iter().any(|tool| tool.eq_ignore_ascii_case(name)))
+            && self.tool_name.is_some_and(|name| {
+                METADATA_TOOLS
+                    .iter()
+                    .any(|tool| tool.eq_ignore_ascii_case(name))
+            })
     }
 }
 
@@ -454,37 +453,67 @@ fn push_run(
     mates: &HashMap<&str, Vec<usize>>,
     runs: &mut Vec<FoldableRun>,
 ) {
-    let (mut start, mut end) = (start, end);
-    loop {
+    // A segment is trimmed at both EDGES, then SPLIT at any interior row whose
+    // mate lies outside it. Trimming the edges alone was not enough: the
+    // planner refuses a range that splits a pair at ANY row
+    // ([`super::plan`]'s `PairStraddlesProtection`), so an interior half-pair
+    // made the readout advertise a range `compress` then refused — the one
+    // disagreement rule C5 exists to forbid. Splitting keeps both sides, and
+    // the model can fold them as two ranges in one call.
+    //
+    // A worklist, not recursion: a branch of interleaved pairs nests as deep as
+    // it has pairs.
+    let mut pending: std::collections::VecDeque<(usize, usize)> = std::collections::VecDeque::new();
+    pending.push_back((start, end));
+    while let Some((mut start, mut end)) = pending.pop_front() {
+        loop {
+            if start > end {
+                break;
+            }
+            if mates
+                .get(branch[start].tool_call_id.unwrap_or_default())
+                .is_some_and(|positions| positions.iter().any(|at| *at < start || *at > end))
+            {
+                start += 1;
+                continue;
+            }
+            if mates
+                .get(branch[end].tool_call_id.unwrap_or_default())
+                .is_some_and(|positions| positions.iter().any(|at| *at < start || *at > end))
+            {
+                end -= 1;
+                continue;
+            }
+            break;
+        }
         if start > end {
-            return;
-        }
-        if mates
-            .get(branch[start].tool_call_id.unwrap_or_default())
-            .is_some_and(|positions| positions.iter().any(|at| *at < start || *at > end))
-        {
-            start += 1;
             continue;
         }
-        if mates
-            .get(branch[end].tool_call_id.unwrap_or_default())
-            .is_some_and(|positions| positions.iter().any(|at| *at < start || *at > end))
-        {
-            end -= 1;
+        let interior = (start..=end).find(|at| {
+            mates
+                .get(branch[*at].tool_call_id.unwrap_or_default())
+                .is_some_and(|positions| positions.iter().any(|mate| *mate < start || *mate > end))
+        });
+        if let Some(at) = interior {
+            if at > start {
+                pending.push_back((start, at - 1));
+            }
+            if at < end {
+                pending.push_back((at + 1, end));
+            }
             continue;
         }
-        break;
+        let tokens: u64 = branch[start..=end]
+            .iter()
+            .map(|entry| u64::from(entry.tokens))
+            .sum();
+        runs.push(FoldableRun {
+            start_ref: branch[start].id.to_string(),
+            end_ref: branch[end].id.to_string(),
+            msgs: end - start + 1,
+            tokens,
+        });
     }
-    let tokens: u64 = branch[start..=end]
-        .iter()
-        .map(|entry| u64::from(entry.tokens))
-        .sum();
-    runs.push(FoldableRun {
-        start_ref: branch[start].id.to_string(),
-        end_ref: branch[end].id.to_string(),
-        msgs: end - start + 1,
-        tokens,
-    });
 }
 
 /// How many times [`mates_by_exchange`] ran on this thread, so a test can pin
@@ -631,11 +660,6 @@ fn image_path(rest: &uh_types::JsonMap) -> Option<String> {
             .filter(|value| !value.is_empty())
             .map(str::to_string)
     })
-}
-
-/// Case-insensitive ACP tool name match (hosts disagree on casing).
-fn is_acp_tool(name: &str) -> bool {
-    ACP_TOOLS.iter().any(|tool| name.eq_ignore_ascii_case(tool))
 }
 
 // ---------------------------------------------------------------------
@@ -799,12 +823,13 @@ impl Adjustment {
             ),
             Self::TrimmedIntent { range, references } => format!(
                 "Range {range}: {} stays visible outside the block (the session's first user \
-                 message is the task statement and is never folded). Do not target it again.",
+                 message is the task statement, and its NEWEST one is the request the current \
+                 turn answers; neither is ever folded). Do not target them again.",
                 quoted(references)
             ),
             Self::TrimmedExchange { range, references } => format!(
-                "Range {range}: {} stays visible outside the block (a compress/decompress \
-                 exchange is load-bearing metadata while it is recent). Do not target it again.",
+                "Range {range}: {} stays visible outside the block (a compress exchange is \
+                 load-bearing metadata while it is recent). Do not target it again.",
                 quoted(references)
             ),
             Self::PairStraddlesProtection { range, reference } => format!(
@@ -1257,7 +1282,30 @@ fn leaves_foldable_after(
     // The defensive case: a branch with nothing foldable has nothing to leave
     // behind. `plan` cannot reach it with a non-empty coverage (the coverage
     // floor would have refused first), so this is a contract, not a path.
-    let newest = runs.last()?.end_ref.clone();
+    // The newest run that ends on a row the planner would actually fold: an
+    // exempt `decompress`/`search_context` body is now foldable but is not
+    // what the note should ASK for (folding it costs a summary plus a re-bill
+    // of the suffix — the price the note exists to avoid).
+    let newest = runs
+        .iter()
+        .rev()
+        .find(|run| {
+            !branch.iter().any(|entry| {
+                entry.id == run.end_ref
+                    && entry.tool_call_id.is_some_and(|id| {
+                        branch.iter().any(|other| {
+                            other.tool_call_id == Some(id)
+                                && other.tool_name.is_some_and(|name| {
+                                    NEVER_PRESERVE_RECENT_TOOLS
+                                        .iter()
+                                        .any(|tool| tool.eq_ignore_ascii_case(name))
+                                })
+                        })
+                    })
+            })
+        })?
+        .end_ref
+        .clone();
     let last = covered.iter().copied().max()?;
     let mut tokens = 0u64;
     for run in &runs {
@@ -1410,12 +1458,19 @@ fn protected_tail(branch: &[ServedEntry<'_>]) -> HashSet<usize> {
     tail
 }
 
-/// The exchange ids of [`NEVER_PRESERVE_RECENT_TOOLS`], keyed by their CALL
-/// half (a result half carries no tool name of its own).
+/// The exchange ids of [`NEVER_PRESERVE_RECENT_TOOLS`].
+///
+/// Both halves are read, not just the call: in this fork a tool-result row
+/// ALWAYS carries its `tool_name` (the product writes it, and
+/// [`acp_exchange_failed`] already reads it), and an assistant row that issues
+/// several parallel calls records only the FIRST call's id in [`ServedEntry`].
+/// Keying off call halves alone therefore missed (a) every parallel
+/// `decompress`/`search_context` issued as the 2nd+ call of a batch and (b) an
+/// orphan result whose call row left the branch — the two shapes the exemption
+/// exists for.
 fn never_preserved_exchanges<'a>(branch: &[ServedEntry<'a>]) -> HashSet<&'a str> {
     branch
         .iter()
-        .filter(|entry| entry.role == Role::ToolCall)
         .filter(|entry| {
             entry.tool_name.is_some_and(|name| {
                 NEVER_PRESERVE_RECENT_TOOLS
@@ -1442,11 +1497,19 @@ fn never_preserved_exchanges<'a>(branch: &[ServedEntry<'a>]) -> HashSet<&'a str>
 /// not two.
 fn protected_intent(branch: &[ServedEntry<'_>]) -> HashSet<usize> {
     let mut intent = HashSet::new();
-    if let Some(at) = branch.iter().position(|entry| entry.user_authored) {
-        intent.insert(at);
-    }
-    if let Some(at) = branch.iter().rposition(|entry| entry.user_authored) {
-        intent.insert(at);
+    // The reference's `lastUserAnchor` skips a message an active block already
+    // covers (`protected.ts:339`): pinning a covered row protects nothing (the
+    // foldable predicate rejects it anyway) while hiding the newest VISIBLE ask
+    // from the zone that should hold it.
+    let positions: Vec<usize> = branch
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| entry.user_authored && entry.covered_by.is_none())
+        .map(|(at, _)| at)
+        .collect();
+    if let (Some(first), Some(last)) = (positions.first(), positions.last()) {
+        intent.insert(*first);
+        intent.insert(*last);
     }
     intent
 }
@@ -1587,9 +1650,14 @@ fn widen(branch: &[ServedEntry<'_>], start: usize, end: usize) -> Widened {
         while at <= end && at < branch.len() {
             let entry = &branch[at];
             if let Some(id) = entry.tool_call_id {
-                if entry.is_acp_call() {
-                    // Decision F: a compress/decompress call never drags its
-                    // own result into a range.
+                if entry.is_metadata_call() {
+                    // Decision F: a `compress` CALL never drags its own result
+                    // into a range (the receipt the model just wrote is not
+                    // content). A `decompress`/`search_context` call now WIDENS
+                    // like any other tool: since (c) it is no longer protected,
+                    // so leaving decision F in place would let a call fold
+                    // alone and strand its `tool_result` — this fork repairs no
+                    // orphan after the fact (reference #2886 does).
                     settled.insert(id);
                 } else if !settled.contains(id) {
                     settled.insert(id);
@@ -1729,6 +1797,15 @@ mod tests {
         fn result(mut self, call_id: &str) -> Self {
             self.role = Role::ToolResult;
             self.call = Some(call_id.to_string());
+            self
+        }
+
+        /// A result half that names its tool: the shape this fork always
+        /// writes, and the one the never-preserve exemption has to read.
+        fn named_result(mut self, call_id: &str, name: &'static str) -> Self {
+            self.role = Role::ToolResult;
+            self.call = Some(call_id.to_string());
+            self.name = Some(name);
             self
         }
 
@@ -2224,6 +2301,73 @@ mod tests {
         );
     }
 
+    // 17e (review R3-F1): the readout never advertises a run the planner
+    // refuses. `push_run` trimmed a candidate only at its EDGES, so an
+    // INTERIOR row whose pair mate sat outside the run was advertised and then
+    // refused by `plan` (`PairStraddlesProtection`) — the readout and the tool
+    // disagreeing, which is the one thing `foldable_runs` exists to prevent
+    // (rule C5). Every run it now reports must fold.
+    #[test]
+    fn f17e_interior_half_pair_splits_the_advertised_run() {
+        let mut specs = plain(40, 300);
+        // A pair whose halves are far apart, with a self-contained pair in the
+        // middle: the candidate run spans both.
+        specs[5] = Spec::new("m00006", 300).call("c1", "ipython");
+        specs[20] = Spec::new("m00021", 300).result("c1");
+        specs[8] = Spec::new("m00009", 300).call("c2", "ipython");
+        specs[9] = Spec::new("m00010", 300).result("c2");
+        // One of the two ends is inside the recent tail, so the run cannot
+        // contain the pair: the readout has to split instead of offering it.
+        let runs = runs_of(&specs);
+        assert!(!runs.is_empty(), "something is still foldable");
+        for (start, end, _) in &runs {
+            let request = format!("{start}\u{2013}{end}");
+            let plan = fold(&specs, &request, 100);
+            assert!(
+                !plan.covered_ids.is_empty(),
+                "the readout advertised {request}, which folds nothing"
+            );
+        }
+    }
+
+    // 17f (review R3-F2): the never-preserve exemption reads the RESULT half.
+    // Keying off call halves only missed every parallel `decompress` issued as
+    // the 2nd+ call of a batch (one assistant row records only the first call
+    // id) and every orphan result whose call row left the branch.
+    #[test]
+    fn f17f_never_preserve_reads_the_result_half() {
+        let mut specs = plain(14, 3_000);
+        // An ORPHAN result: its call row left the branch (a resumed or trimmed
+        // slice), so only the result half can answer "which tool is this". It
+        // is the LAST row, i.e. inside the recent zone unless the exemption
+        // reads its own tool name — which is the whole point.
+        specs[13] = Spec::new("m00014", 3_000).named_result("d1", "decompress");
+        let plan = fold(&specs, "m00011\u{2013}m00014", 100);
+        let folded = ids(&plan);
+        assert!(
+            folded.contains(&"m00014"),
+            "an exempt result folds even as the newest row: {folded:?}"
+        );
+    }
+
+    // 17g (review R3-F5): a `decompress` call widens to its result. Decision F
+    // ("an ACP call never drags its result") stays for `compress`, whose result
+    // is a receipt about a fold; for `decompress` it folded the call alone and
+    // stranded a `tool_result` with no `tool_call`, which this fork has no
+    // repair pass for.
+    #[test]
+    fn f17g_decompress_call_widens_to_its_result() {
+        let mut specs = plain(30, 3_000);
+        specs[5] = Spec::new("m00006", 3_000).call("d1", "decompress");
+        specs[12] = Spec::new("m00013", 3_000).result("d1");
+        let plan = fold(&specs, "m00006", 400);
+        let folded = ids(&plan);
+        assert!(
+            folded.contains(&"m00006") && folded.contains(&"m00013"),
+            "the pair folds whole, never half: {folded:?}"
+        );
+    }
+
     // 18: a range that straddles an active block is refused with the block id.
     #[test]
     fn f18_already_folded_refusal_names_the_block() {
@@ -2570,9 +2714,17 @@ mod tests {
         // (h) a MIDDLE user turn is not an intent zone: it folds. Only the
         // session's first and its NEWEST user row are pinned (the reference's
         // Rule 3, `recommend.ts:139-155`), so the branch grows a later ask.
-        specs[50] = Spec::new("m00051", 300).user();
+        // The new row sits at index 40, OUTSIDE the 5 000-token tail (which
+        // reaches back to index 43 here): inside the tail the assertion would
+        // hold for the tail's reason and prove nothing about the intent zone.
+        specs[40] = Spec::new("m00041", 300).user();
         assert!(ids(&fold(&specs, "m00031\u{2013}m00040", 400)).contains(&"m00031"));
-        assert!(!ids(&fold(&specs, "m00020\u{2013}m00051", 400)).contains(&"m00051"));
+        let newest = fold(&specs, "m00035\u{2013}m00042", 400);
+        let folded = ids(&newest);
+        assert!(
+            !folded.contains(&"m00041"),
+            "the newest ask stays outside the tail and outside the fold: {folded:?}"
+        );
 
         // (c) the batch IS the intent: refused by name, never a no-op.
         assert_eq!(decide(&specs, "m00001", 20), Err(Refusal::FullyProtected));

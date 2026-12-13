@@ -68,13 +68,14 @@ pub enum Algorithm {
 }
 
 /// Options of one call. Defaults follow the reference:
-/// `DEFAULT_ALGORITHM = hybrid`, `limit 10`, `previewLength 200`,
-/// `minScore 0.01` (`kernel/src/search/types.ts:98-109`).
+/// `DEFAULT_ALGORITHM = hybrid`, `limit 10`, `minScore 0.01`
+/// (`kernel/src/search/types.ts:98-109`). The preview length is not an option
+/// here: [`super::preview`] takes it as an argument, so a field the engine
+/// never read would only invite the belief that it controls the snippet.
 #[derive(Clone, Copy, Debug)]
 pub struct Options {
     pub algorithm: Algorithm,
     pub limit: usize,
-    pub preview_len: usize,
     pub min_score: f64,
 }
 
@@ -83,7 +84,6 @@ impl Default for Options {
         Self {
             algorithm: Algorithm::Hybrid,
             limit: 10,
-            preview_len: 200,
             min_score: 0.01,
         }
     }
@@ -102,8 +102,11 @@ pub(crate) fn role_weight(doc: &SearchDoc) -> f64 {
         DocKind::Block => ROLE_WEIGHT_BLOCK,
         DocKind::Message => match doc.role {
             Some(DocRole::User) => ROLE_WEIGHT_USER,
-            Some(DocRole::Assistant) | None => ROLE_WEIGHT_ASSISTANT,
-            Some(DocRole::Tool) => ROLE_WEIGHT_TOOL,
+            Some(DocRole::Assistant) => ROLE_WEIGHT_ASSISTANT,
+            // The reference's chain sends every other role to `tool`
+            // (`index.ts:66-73`); an unknown role is a machine row, not an
+            // assistant statement.
+            _ => ROLE_WEIGHT_TOOL,
         },
     }
 }

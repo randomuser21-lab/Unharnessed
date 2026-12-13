@@ -333,16 +333,34 @@ pub fn execute(
     // receipt names both numbers so the model stops reading "saved" as the
     // whole story, and a fold that repaints most of the prefix is called out
     // (the reference logs `degenerate-fold` for the same shape).
-    let first_covered = entries
-        .iter()
-        .position(|entry| plan.covered_ids.iter().any(|reference| *reference == entry.id));
-    let (cached_prefix, repaint) = first_covered.map_or((0, 0), |at| {
+    // Only rows the request actually SERVES count. A row an earlier block
+    // already masks is not in the outbound bytes (its fold line is), and the
+    // rows this fold covers are removed rather than re-read — counting either
+    // overstated the repaint by the covered tokens plus every masked body, so
+    // the number the model read grew with the session instead of with the
+    // fold (review R4).
+    let covered_ids: HashSet<&str> = plan.covered_ids.iter().map(String::as_str).collect();
+    let served_only = |entry: &&OwnedEntry| entry.covered_by.is_none();
+    let first_covered = entries.iter().position(|entry| {
+        plan.covered_ids
+            .iter()
+            .any(|reference| *reference == entry.id)
+    });
+    let (cached_prefix, repaint) = first_covered.map_or((0, served_tokens), |at| {
         let prefix: u64 = entries[..at]
             .iter()
+            .filter(served_only)
             .map(|entry| u64::from(entry.tokens))
             .sum();
-        let total: u64 = entries.iter().map(|entry| u64::from(entry.tokens)).sum();
-        (prefix, total.saturating_sub(prefix))
+        let after: u64 = entries[at..]
+            .iter()
+            .filter(served_only)
+            .filter(|entry| !covered_ids.contains(entry.id.as_str()))
+            .map(|entry| u64::from(entry.tokens))
+            .sum();
+        // What the next request re-reads: the fold line it inserts, plus every
+        // served row after it.
+        (prefix, after.saturating_add(served_tokens))
     });
     session.append_compression_block(&block)?;
     // The fold LANDED: the window is refreshed, never spent — folding is what
@@ -562,9 +580,14 @@ fn fold_receipt(
     let _ = write!(
         text,
         "\nCache: ~{cached_prefix} token(s) before the fold stay cached; ~{repaint} token(s) after \
-         it are re-read at write price on the next request."
+         it (the fold line included) are re-read at write price on the next request."
     );
-    if repaint > saved.saturating_mul(4) && saved > 0 {
+    // Degenerate = the fold sits near the HEAD, so almost nothing of the
+    // prefix survives it. The ratio is prefix-vs-repaint (what the reference's
+    // `degenerate-fold` warning measures); comparing repaint to the fold's own
+    // savings instead fired on healthy tail folds, where the repaint is small
+    // but the saving is smaller.
+    if repaint > cached_prefix.saturating_mul(4) {
         text.push_str(
             " This fold repaints most of the prefix (a degenerate fold): folding a range nearer \
              the tail keeps far more of the cache — prefer the newest foldable run.",
@@ -709,6 +732,53 @@ mod tests {
         let mut session = new_session();
         let all = seed(&mut session, 13, 700);
         (session, all[1..].to_vec())
+    }
+
+    // 12b (review R4): the receipt prices the cache cost of the fold, and a
+    // fold near the head is called out while a fold near the tail is not.
+    #[test]
+    fn e12b_the_receipt_prices_the_cache_and_flags_a_degenerate_fold() {
+        let (mut session, refs) = foldable();
+        let head = fold(
+            &mut session,
+            "call-head",
+            &format!("{}–{}", refs[0], refs[1]),
+            "the opening rows, summarised",
+        );
+        assert!(head.applied, "{}", head.text);
+        assert!(
+            head.text
+                .contains("Cache: ~700 token(s) before the fold stay cached"),
+            "{}",
+            head.text
+        );
+        assert!(
+            head.text.contains("degenerate fold"),
+            "a fold at the head repaints the whole prefix: {}",
+            head.text
+        );
+
+        // The same arithmetic on a fold that leaves most of the prefix cached.
+        let mut session = new_session();
+        let all = seed(&mut session, 20, 2_000);
+        let tail = fold(
+            &mut session,
+            "call-tail",
+            &format!("{}–{}", all[12], all[13]),
+            "two rows near the middle, summarised",
+        );
+        assert!(tail.applied, "{}", tail.text);
+        assert!(
+            tail.text
+                .contains("Cache: ~24000 token(s) before the fold stay cached"),
+            "{}",
+            tail.text
+        );
+        assert!(
+            !tail.text.contains("degenerate fold"),
+            "most of the prefix survives this fold: {}",
+            tail.text
+        );
     }
 
     // 1: one row, its payload round-trips, coverage holds ENTRY ids.

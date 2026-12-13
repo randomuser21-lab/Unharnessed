@@ -719,7 +719,7 @@ fn search_context_matches_each_query_term_not_the_whole_phrase() {
         .find(|text| text.contains("search_context:"))
         .unwrap_or_else(|| panic!("a search answer: {results:?}"));
     assert!(
-        hit.contains("search_context: 2 match") ,
+        hit.contains("search_context: 2 match"),
         "both terms are hits, not a phrase miss: {hit}"
     );
     assert!(

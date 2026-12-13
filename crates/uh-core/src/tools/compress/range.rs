@@ -158,10 +158,16 @@ impl Branch {
     }
 }
 
-/// The numeric value of a `mNNNNN` ref, if it has that exact shape.
+/// The numeric value of a `mNNNNN` ref, if it has the width the parser
+/// accepts (5 to 7 digits — see [`Syntax::RefWidth`]).
+///
+/// This gate has to move with the parser: it stayed at exactly five digits
+/// while the parser learned six, so in a session past 99 999 rows (the case
+/// the wider width exists for) the "nearest visible ref" hint silently
+/// answered nothing and the refusal lost its suggestion.
 fn ref_value(id: &str) -> Option<u32> {
     let digits = id.strip_prefix('m')?;
-    if digits.len() != 5 || !digits.chars().all(|ch| ch.is_ascii_digit()) {
+    if !(5..=7).contains(&digits.len()) || !digits.chars().all(|ch| ch.is_ascii_digit()) {
         return None;
     }
     digits.parse().ok()

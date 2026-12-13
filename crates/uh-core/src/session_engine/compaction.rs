@@ -143,6 +143,7 @@ pub use estimate::{
 };
 pub use summarization::{build_summarization_prompt, TURN_PREFIX_SUMMARIZATION_PROMPT};
 pub use thresholds::{compaction_threshold, output_reserve, should_compact};
+pub(crate) use tokens::TokenCount;
 pub use tokens::{calculate_context_tokens, estimate_tokens, get_last_assistant_usage};
 
 #[cfg(test)]

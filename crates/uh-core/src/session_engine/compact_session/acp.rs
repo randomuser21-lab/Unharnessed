@@ -596,9 +596,12 @@ pub fn acp_search(session: &SessionManager, query: &str, limit: Option<usize>) -
         docs.push(SearchDoc {
             kind: DocKind::Block,
             reference: block.block.block_id.clone(),
-            // The topic is searched with the summary: the reference scores
-            // `topic + summary` for every block doc (`blockDocs`).
-            text: format!("{} {}", block.block.topic, block.block.summary),
+            // The summary alone. The reference scores `topic + summary`
+            // (`blockDocs`), but its summaries do not carry the header line;
+            // ours do (`content::header_line` stores it inside `summary`), so
+            // prefixing the topic doubled every topic word's score and made the
+            // snippet (built from the summary) disagree with what was searched.
+            text: block.block.summary.clone(),
             block_id: Some(block.block.block_id.clone()),
             role: None,
             tokens: 0,
@@ -641,7 +644,6 @@ pub fn acp_search(session: &SessionManager, query: &str, limit: Option<usize>) -
         Options {
             algorithm: Algorithm::Substring,
             limit: docs.len().max(1),
-            preview_len: 200,
             min_score: 1e-9,
         },
     );

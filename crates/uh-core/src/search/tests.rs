@@ -34,7 +34,6 @@ fn lookup(docs: &[SearchDoc], query: &str) -> Vec<String> {
         Options {
             algorithm: Algorithm::Substring,
             limit: 10,
-            preview_len: 200,
             min_score: 1e-9,
         },
     )
@@ -83,12 +82,18 @@ fn s05_ties_keep_insertion_order() {
 }
 
 // 6: a term present in every doc carries almost no IDF.
+//
+// The fixture is built so ONLY the IDF can decide the order: doc `b` holds the
+// universal term far more often than doc `a`, and the lengths are equal, so
+// with `idf == 1` (the no-IDF implementation) `b` wins on term frequency. It
+// is `a`'s discriminating term outranking `b`'s four repetitions that proves
+// the IDF is applied.
 #[test]
 fn s06_bm25_idf_downweights_a_universal_term() {
     let docs = [
-        doc(0, "a", "the the the the unique"),
-        doc(1, "b", "the the the the other"),
-        doc(2, "c", "the the the the nothing"),
+        doc(0, "a", "the unique"),
+        doc(1, "b", "the the the the the"),
+        doc(2, "c", "the other"),
     ];
     let hits = search_hits(
         &docs,
@@ -96,11 +101,11 @@ fn s06_bm25_idf_downweights_a_universal_term() {
         Options {
             algorithm: Algorithm::Bm25,
             limit: 10,
-            preview_len: 200,
             min_score: 0.0,
         },
     );
     assert_eq!(hits[0].reference, "a", "the discriminating term wins");
+    assert_eq!(hits[1].reference, "b", "{hits:?}");
 }
 
 // 7: length normalization: the shorter doc wins at equal frequency.
@@ -114,7 +119,6 @@ fn s07_bm25_length_normalization() {
         Options {
             algorithm: Algorithm::Bm25,
             limit: 10,
-            preview_len: 200,
             min_score: 0.0,
         },
     );
@@ -132,7 +136,6 @@ fn s08_fuzzy_matches_a_typo() {
         Options {
             algorithm: Algorithm::Fuzzy,
             limit: 10,
-            preview_len: 200,
             min_score: 0.0,
         },
     );
@@ -151,7 +154,6 @@ fn s09_fuzzy_gate_admits_short_cjk_only() {
             Options {
                 algorithm: Algorithm::Fuzzy,
                 limit: 10,
-                preview_len: 200,
                 min_score: 0.0,
             },
         )
@@ -159,7 +161,10 @@ fn s09_fuzzy_gate_admits_short_cjk_only() {
         .map(|hit| hit.score)
         .unwrap_or(0.0)
     };
-    assert!(fuzzy("缓存") > 0.0, "a two-character CJK term is a real term");
+    assert!(
+        fuzzy("缓存") > 0.0,
+        "a two-character CJK term is a real term"
+    );
     assert_eq!(fuzzy("to"), 0.0, "a two-character Latin term is noise");
 }
 
@@ -171,25 +176,26 @@ fn s10_hybrid_ranks_the_exact_match_first() {
         doc(1, "exact", "context compression block summary"),
         doc(2, "typo", "context compresion block"),
     ];
-    let hits = search_hits(
-        &docs,
-        "compression block",
-        Options::default(),
-    );
+    let hits = search_hits(&docs, "compression block", Options::default());
     assert_eq!(hits[0].reference, "exact");
 }
 
 // 11: a message hit names the block that folded it.
 #[test]
 fn s11_message_hit_names_its_block() {
-    let docs = [message(0, "m00012", "the auth token refresh", "b3", DocRole::Tool)];
+    let docs = [message(
+        0,
+        "m00012",
+        "the auth token refresh",
+        "b3",
+        DocRole::Tool,
+    )];
     let hits = search_hits(
         &docs,
         "token",
         Options {
             algorithm: Algorithm::Substring,
             limit: 5,
-            preview_len: 200,
             min_score: 1e-9,
         },
     );
@@ -207,7 +213,6 @@ fn s12_block_hit_names_itself() {
         Options {
             algorithm: Algorithm::Substring,
             limit: 5,
-            preview_len: 200,
             min_score: 1e-9,
         },
     );
@@ -225,7 +230,6 @@ fn s13_min_score_is_the_floor() {
             Options {
                 algorithm: Algorithm::Substring,
                 limit: 5,
-                preview_len: 200,
                 min_score,
             },
         )
@@ -249,7 +253,6 @@ fn s14_limit_cuts_the_list() {
         Options {
             algorithm: Algorithm::Substring,
             limit: 2,
-            preview_len: 200,
             min_score: 1e-9,
         },
     );
@@ -269,7 +272,6 @@ fn s15_role_weight_orders_user_over_tool() {
         Options {
             algorithm: Algorithm::Substring,
             limit: 5,
-            preview_len: 200,
             min_score: 1e-9,
         },
     );
@@ -277,10 +279,38 @@ fn s15_role_weight_orders_user_over_tool() {
 }
 
 // 16: a CJK query matches by bigram.
+//
+// Through BM25, so the TOKENIZER is what is exercised: the substring channel
+// would answer this with a literal `contains` and the tokenizer could be
+// deleted without failing. The second half pins the other direction — a doc
+// that shares no bigram must score zero, which the single-character fallback
+// used to break (验/证 matching 试验证明).
 #[test]
 fn s16_cjk_query_matches_by_bigram() {
-    let docs = [doc(0, "b1", "身份验证流程的说明")];
-    assert_eq!(lookup(&docs, "身份验证"), ["b1"]);
-    // A term the doc does not hold does not match.
-    assert!(lookup(&docs, "缓存失效").is_empty());
+    let docs = [
+        doc(0, "b1", "身份验证流程的说明"),
+        doc(1, "b2", "试验证明缓存失效"),
+    ];
+    let bm25 = |query: &str| {
+        search_hits(
+            &docs,
+            query,
+            Options {
+                algorithm: Algorithm::Bm25,
+                limit: 10,
+                min_score: 0.0,
+            },
+        )
+        .into_iter()
+        .filter(|hit| hit.score > 0.0)
+        .map(|hit| hit.reference)
+        .collect::<Vec<_>>()
+    };
+    assert_eq!(bm25("缓存失效"), ["b2"]);
+    // The cross-word bigram trap, stated as a rule: 验证 is also a bigram of
+    // 试验证明, so b2 may come back — but b1 holds two of the query's three
+    // bigrams and must rank first. Without a CJK dictionary the boundary
+    // bigram cannot be excluded, so the ORDER is the guarantee here.
+    let hits = bm25("身份验证");
+    assert_eq!(hits.first().map(String::as_str), Some("b1"), "{hits:?}");
 }

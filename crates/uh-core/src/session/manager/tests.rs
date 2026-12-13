@@ -805,9 +805,13 @@ fn the_end_of_the_ref_space_is_refused() {
     let error = manager
         .append_message(ref_user("one too many"))
         .expect_err("the ref space is spent");
+    // The exact ref, not a prefix of it: the ceiling moved from 99 999 to
+    // 999 999, and `contains("m99999")` kept passing against `m999999` — the
+    // assertion would have survived the change it exists to notice.
+    let last = format!("m{:05}", uh_types::session::MAX_ENTRY_SEQ);
     assert!(
-        error.to_string().contains("m99999"),
-        "the refusal names the last addressable ref: {error}"
+        error.to_string().contains(&last),
+        "the refusal names the last addressable ref ({last}): {error}"
     );
     let rows = manager.get_entries().len();
     let (id, retained_error) = manager.append_message_retained(ref_user("also too many"));
