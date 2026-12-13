@@ -2029,6 +2029,32 @@ class FinishRequestTest(unittest.TestCase):
         self.repl_module._sigint_target = None
         self.repl_module._active.update({"task": None, "rid": None, "interrupted": False})
 
+    def test_cpu_budget_handler_does_not_block_on_a_held_interrupt_lock(self):
+        # The CPU-budget handler runs in the main thread, which may already
+        # hold _interrupt_lock (_finish_request, _run_guarded, the request
+        # backstop): a blocking acquire there deadlocks the kernel.
+        repl = self.repl_module
+        repl._active.update({"task": None, "rid": "budget", "interrupted": False})
+        done = threading.Event()
+
+        def run_handler() -> None:
+            try:
+                repl._cpu_budget_handler(signal.SIGVTALRM, None)
+            finally:
+                done.set()
+
+        with mock.patch.object(repl, "_sigint_handler", mock.Mock()):
+            repl._interrupt_lock.acquire()
+            try:
+                thread = threading.Thread(target=run_handler)
+                thread.start()
+                self.assertTrue(done.wait(1), "the handler must not wait for a lock its thread may hold")
+            finally:
+                repl._interrupt_lock.release()
+                thread.join(5)
+        self.assertTrue(repl._active["interrupted"])
+        self.assertEqual(repl._sigint_target, "budget")
+
     def test_parked_any_survives_while_another_request_is_inflight(self):
         repl = self.repl_module
         repl._inflight.update({"a", "b"})
@@ -3235,6 +3261,52 @@ class ProtocolWriteTest(unittest.TestCase):
                 self.repl._write_frame(b"abcdefgh")
         self.assertEqual(b"".join(written), b"abcdefgh", "the started frame is completed before re-raising")
 
+    def test_keyboard_interrupt_after_a_partial_write_never_rewrites_the_frame(self):
+        # os.write wrote a prefix and THEN the interrupt landed, before the
+        # count could be assigned: the caller must not assume 0 and rewrite
+        # the frame from the start (that duplicated the prefix: abcdabcdefgh).
+        wire = bytearray()
+        calls: list[bytes] = []
+
+        def flaky_write(fd, view):
+            calls.append(bytes(view))
+            if len(calls) == 1:
+                wire.extend(bytes(view[:4]))
+                raise KeyboardInterrupt
+            wire.extend(bytes(view))
+            return len(view)
+
+        stderr = io.StringIO()
+        with mock.patch.object(self.repl, "_protocol_dead", False), mock.patch.object(
+            self.repl, "_real_stderr_fd", -1
+        ), mock.patch.object(self.repl.sys, "__stderr__", stderr), mock.patch.object(
+            self.repl.os, "write", side_effect=flaky_write
+        ):
+            with self.assertRaises(KeyboardInterrupt):
+                self.repl._write_frame(b"abcdefgh")
+            self.assertEqual(bytes(wire), b"abcd", "the unknown prefix is never duplicated")
+            self.assertTrue(self.repl._protocol_dead, "a possibly torn frame ends the protocol")
+        self.assertIn("frame torn by KeyboardInterrupt", stderr.getvalue())
+
+    def test_protocol_handlers_are_parked_and_redelivered(self):
+        # While a frame is written on the main thread, SIGINT must be recorded
+        # instead of raising into the middle of the frame, then re-delivered.
+        previous = signal.signal(signal.SIGINT, self.repl._sigint_handler)
+        self.addCleanup(signal.signal, signal.SIGINT, previous)
+        saved, recorded = self.repl._park_protocol_handlers()
+        try:
+            self.assertIn(signal.SIGINT, saved)
+            parked = signal.getsignal(signal.SIGINT)
+            self.assertIsNot(parked, self.repl._sigint_handler)
+            parked(signal.SIGINT, None)
+            parked(signal.SIGINT, None)  # standard signals coalesce
+            self.assertEqual(recorded, [signal.SIGINT])
+        finally:
+            with mock.patch.object(self.repl.signal, "raise_signal") as raise_signal:
+                self.repl._restore_protocol_handlers(saved, recorded)
+        raise_signal.assert_called_once_with(signal.SIGINT)
+        self.assertIs(signal.getsignal(signal.SIGINT), self.repl._sigint_handler)
+
     def test_partial_write_failure_marks_the_protocol_dead(self):
         calls: list[bytes] = []
 
@@ -3308,6 +3380,24 @@ class TaggedWriterTest(unittest.TestCase):
                 release.set()
                 thread.join(5)
         self.assertEqual(flushed, ["MainThread"])
+
+    def test_flush_holds_the_frame_lock_while_sending(self):
+        # flush() must not release _frame_lock between draining _pending and
+        # shipping it: another thread could interleave its own frame (done
+        # before the buffered stdout). Reentrancy is guarded per thread.
+        writer = self.repl._TaggedWriter("stdout", fallback_fd=-1)
+        writer._pending = [("cell-1", "hello")]
+        lock_free_during_send: list[bool] = []
+
+        def send(event):
+            acquired = writer._frame_lock.acquire(blocking=False)
+            lock_free_during_send.append(acquired)
+            if acquired:
+                writer._frame_lock.release()
+
+        with mock.patch.object(self.repl, "_send", side_effect=send):
+            writer.flush()
+        self.assertEqual(lock_free_during_send, [False], "flush keeps the frame lock through the send")
 
     def test_write_resets_flush_scheduled_when_call_soon_raises(self):
         writer = self.repl._TaggedWriter("stdout", fallback_fd=-1)
