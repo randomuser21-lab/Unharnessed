@@ -732,7 +732,6 @@ class BashHandle:
     def _pump(self) -> None:
         stdout = self._proc.stdout
         assert stdout is not None
-        fd = stdout.fileno()
         try:
             try:
                 fd = stdout.fileno()
