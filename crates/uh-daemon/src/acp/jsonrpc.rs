@@ -31,6 +31,38 @@ pub fn response(id: &Value, result: &Value) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "result": result })
 }
 
+/// The JSON-RPC `-32602` reply the ACP handlers share for a params detail:
+/// the detail rides under `data.details`.
+pub fn invalid_params(id: &Value, details: &str) -> Value {
+    error_response(
+        id,
+        INVALID_PARAMS,
+        "Invalid params",
+        Some(&json!({ "details": details })),
+    )
+}
+
+/// One non-empty string `params` field, else the `-32602` detail naming it.
+pub fn string_param(params: &Value, name: &str) -> Result<String, String> {
+    params
+        .get(name)
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| format!("{name} must be a non-empty string"))
+}
+
+/// The `-32602` reply whose detail rides under `data.reason` (a rejected
+/// parameter value, as opposed to a malformed request shape).
+pub fn invalid_params_reason(id: &Value, reason: &str) -> Value {
+    error_response(
+        id,
+        INVALID_PARAMS,
+        "Invalid params",
+        Some(&json!({ "reason": reason })),
+    )
+}
+
 /// An error response frame. `data` rides under the error object.
 pub fn error_response(id: &Value, code: i64, message: &str, data: Option<&Value>) -> Value {
     let error = match data {

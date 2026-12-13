@@ -230,7 +230,7 @@ def path_of(module, root):
     return None
 
 root = sys.argv[1]
-seed = ["rlm", "rlm.mcp", "rlm.bash", "rlm.repl"]
+seed = ["rlm", "rlm.bash", "rlm.repl"]
 closure = []
 pending = list(seed)
 violations = []
@@ -272,8 +272,7 @@ print(json.dumps({"closure": sorted(closure), "violations": violations}))
     // The seed set mirrors the RUNTIME_READY_CHECK's imports; if either
     // changes, this test is the tripwire.
     assert!(
-        report.closure.contains(&"rlm.mcp".to_string())
-            && report.closure.contains(&"rlm.bash".to_string())
+        report.closure.contains(&"rlm.bash".to_string())
             && report.closure.contains(&"rlm.repl".to_string()),
         "the frozen closure seed is wrong: {report:?}"
     );

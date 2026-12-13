@@ -173,7 +173,7 @@ class Agent:
         return self.answers[request_id]
 
     def new_session(self):
-        answer = self.request("session/new", {"cwd": str(self.work), "mcpServers": []})
+        answer = self.request("session/new", {"cwd": str(self.work)})
         self.session_id = answer["result"]["sessionId"]
         options = answer["result"]["configOptions"]
         return next(o for o in options if o["id"] == "model")["currentValue"]

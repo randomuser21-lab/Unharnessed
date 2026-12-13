@@ -82,7 +82,7 @@ fn initialize_params() -> Value {
 fn open_session(client: &mut AcpChild) -> String {
     let init = client.request("initialize", &initialize_params());
     let _ = client.wait_response(init, TIMEOUT);
-    let new = client.request("session/new", &json!({ "mcpServers": [] }));
+    let new = client.request("session/new", &json!({}));
     let (response, _) = client.wait_response(new, TIMEOUT);
     response["result"]["sessionId"]
         .as_str()

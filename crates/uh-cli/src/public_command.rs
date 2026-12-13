@@ -66,7 +66,7 @@ fn handle_public_command_inner(args: &[String]) -> PublicCommandResult {
     if let Some(path) = crate::args::help_request(args) {
         return print_requested_help(&path);
     }
-    // Every command clap owns (`mcp`, `model`) is parsed there; this layer
+    // Every command clap owns (`model`, `completions`, `man`) is parsed there; this layer
     // only routes help and hands everything else through unchanged (global
     // flags are clap's: it accepts them on either side of a subcommand).
     continue_with(args.to_vec())

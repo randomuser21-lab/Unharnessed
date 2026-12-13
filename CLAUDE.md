@@ -14,6 +14,6 @@
 - For tests and E2E, export a roomy `TMPDIR` (for example `~/.cache/uh-tmp`): a small `/tmp` fills up fast with the kernel's venvs.
 - A single `main` branch, a single worktree. Delete each worktree after integrating its commits.
 - Do not commit `.md` report files: replayable traces (command + output) go in the conversation and the git history.
-- Delivered surface: terminal only (TUI + ACP + MCP). Preserve `--model`, `--append-system-prompt`, `--session-dir` and `--continue`.
+- Delivered surface: terminal only (TUI + ACP). Preserve `--model`, `--append-system-prompt`, `--session-dir` and `--continue`.
 - For a fast, isolated correctness+complexity check of ONE function (no project rebuild), use the `isolated-proptest` skill: a standalone scratch crate (`uh-scratch/`, gitignored) with proptest; paste v1 (reference) + v2 (candidate) into `tests/diff.rs`, `cargo test` (~1s) returns equivalence + a complexity verdict.
 - Only OpenAI-compatible compatibility is kept (`openai-completions`): the proprietary providers and subscriptions (Claude Code, Antigravity, Codex, Copilot, Prime) are removed. The model catalog is kept.

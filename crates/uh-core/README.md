@@ -16,7 +16,7 @@ The session engine.
 - `kernel` — the persistent IPython kernel: venv bootstrap (`uv`, the
   `unharnessed-runtime` sidecar, the runtime-ready probe), spawn/execute/
   interrupt/teardown, the host-request bridge, the bootstrap code injected at
-  start (binds `bash`, `mcp`, pre-imports the Python skills), and the namespace
+  start (binds `bash`, pre-imports the Python skills), and the namespace
   snapshot (`state_snapshot`) that revives a resumed session.
 - `session` — append-only JSONL sessions: manager, windowed loading, leases'
   consumers, forks, git context, discovery.
@@ -24,13 +24,8 @@ The session engine.
   from the settings arrays, auto-discovery and the bundled `skills/`;
   `AGENTS.md`/`CLAUDE.md` discovery.
 - `prompts` — the system prompt: the `core.md` layer plus the model's
-  instructions (settings `modelInstructions`), then the dynamic tail (packages, project context, skills, MCP servers,
+  instructions (settings `modelInstructions`), then the dynamic tail (packages, project context, skills,
   environment). `prompt_guards` keeps `core.md` equal to the real surface.
-- `mcp` — the host side of MCP: the `mcpServers` setting, the connection
-  views for the declared servers, and the `mcp.*` host requests the
-  kernel's MCP client calls. (The external service catalog and the MCP
-  OAuth/paste-token flows were removed.) The MCP protocol itself runs
-  in the kernel.
 - `auth`, `models`, `settings`, `todos`, `ledger`, `platform` (process
   control, locks, permissions, shell selection, atomic rename), `tools`
   (`ipython` and the code previews).
@@ -46,7 +41,7 @@ telemetry, updates or package installs (removed, see `UNHARNESSED_PLAN.md`).
 `session_engine::engine::{create_session, SessionEngineConfig, SessionEngine}`
 and the session-engine types the transports drive; `kernel` (provisioner and
 manager), `session::manager::SessionManager`, `settings::SettingsManager`,
-`resources::load_resources`, `prompts`, `mcp::McpManager`, `auth`, `models`.
+`resources::load_resources`, `prompts`, `auth`, `models`.
 Subsystem internals are `pub(crate)`.
 
 ## Depends on

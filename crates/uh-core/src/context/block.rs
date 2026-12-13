@@ -434,10 +434,7 @@ impl Block {
                 continue;
             }
             out.push(id.as_str());
-            if let Some(child) = by_row
-                .get(id.as_str())
-                .filter(|child| child.is_active())
-            {
+            if let Some(child) = by_row.get(id.as_str()).filter(|child| child.is_active()) {
                 child.collect_effective(ids, by_row, seen, out);
             }
         }
@@ -640,11 +637,7 @@ impl BlockJournal {
     /// child must still lend its ranks to this invariant (§2.3).
     fn refuse_overlapping_coverage(&self, served: &HashSet<&str>) -> Result<(), BlockJournalError> {
         let mut covered: HashMap<&str, &str> = HashMap::new();
-        for block in self
-            .blocks
-            .iter()
-            .filter(|block| block.claims_on(served))
-        {
+        for block in self.blocks.iter().filter(|block| block.claims_on(served)) {
             for entry_id in block.masked_on(served) {
                 if let Some(other) = covered.insert(entry_id, &block.block.block_id) {
                     return Err(BlockJournalError::overlap(
@@ -1309,10 +1302,7 @@ mod tests {
         // The parent still masks the child's ROW (that is where the child's
         // summary used to sit); what the child's expansion changes is its own
         // ranks, which are served again and contribute nothing to the closure.
-        assert_eq!(
-            journal.covering_block("b1", &branch),
-            Some("b2")
-        );
+        assert_eq!(journal.covering_block("b1", &branch), Some("b2"));
     }
 
     /// The closure and the parent walk are judged on the BRANCH domain: a child
@@ -1323,7 +1313,10 @@ mod tests {
     fn an_off_branch_child_row_does_not_descend() {
         let journal = fold(&[block_row("b1", &["m1"]), block_row("b2", &["row-b1"])]);
         let branch = all(&["row-b2", "m1"]);
-        assert_eq!(journal.effective_coverage("b2", &branch), Vec::<&str>::new());
+        assert_eq!(
+            journal.effective_coverage("b2", &branch),
+            Vec::<&str>::new()
+        );
         assert_eq!(journal.covering_block("b1", &branch), None);
         assert_eq!(journal.root_block("b1", &branch), "b1");
     }
@@ -1376,10 +1369,7 @@ mod tests {
     /// masks; the file-wide journal still holds it.
     #[test]
     fn a_covered_block_is_held_but_not_served() {
-        let journal = fold(&[
-            block_row("b1", &["m1"]),
-            block_row("b2", &["row-b1", "m2"]),
-        ]);
+        let journal = fold(&[block_row("b1", &["m1"]), block_row("b2", &["row-b1", "m2"])]);
         let served = all(&["row-b1", "row-b2", "m1", "m2"]);
         let names: Vec<&str> = journal
             .serving_on(&served)

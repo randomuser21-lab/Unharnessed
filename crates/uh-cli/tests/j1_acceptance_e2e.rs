@@ -1216,7 +1216,7 @@ fn open_acp_session(client: &mut AcpChild) -> String {
         }),
     );
     let _ = client.wait_response(init, TIMEOUT);
-    let new = client.request("session/new", &json!({ "mcpServers": [] }));
+    let new = client.request("session/new", &json!({}));
     let (response, _) = client.wait_response(new, TIMEOUT);
     response["result"]["sessionId"]
         .as_str()

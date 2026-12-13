@@ -46,10 +46,6 @@ pub(super) struct Cli {
     )]
     mode: Option<String>,
     /// Use a specific working directory
-    // Not global: `mcp add` declares its own `--cwd` (the stdio server's
-    // working directory), and a propagated launch flag with the same long made
-    // `--cwd /var mcp add srv -- cmd` write the launch cwd into the server
-    // config.
     #[arg(long = "cwd", value_name = "dir", help_heading = "Run options")]
     cwd: Option<String>,
     /// With -p, wait up to <n> ms for pending background bash()/ipython wakes (default: 600000); at the limit, remaining work stops with the kernel
@@ -165,15 +161,6 @@ pub(super) struct Cli {
 /// too (there is no `help` verb; `--help` is the flag).
 #[derive(Debug, Clone, Subcommand)]
 pub(super) enum CliCommand {
-    /// Manage user MCP servers
-    #[command(
-        disable_help_flag = true,
-        disable_version_flag = true,
-        disable_help_subcommand = true,
-        subcommand_required = true,
-        arg_required_else_help = false
-    )]
-    Mcp(McpArgs),
     /// Inspect available models
     #[command(
         disable_help_flag = true,
@@ -198,54 +185,6 @@ pub(super) enum CliCommand {
     /// Declared here so the generated help, completions and man page list it;
     /// served before parsing by `completions::handle`.
     Man,
-}
-
-#[derive(Debug, Clone, ClapArgs)]
-pub(crate) struct McpArgs {
-    #[command(subcommand)]
-    pub(super) command: McpCommand,
-}
-
-#[derive(Debug, Clone, Subcommand)]
-pub(crate) enum McpCommand {
-    /// Add an HTTP or stdio MCP server
-    Add(McpAddArgs),
-    /// List user MCP servers
-    List,
-    /// Show a user MCP server
-    Get {
-        /// The server name
-        name: String,
-    },
-    /// Remove a user MCP server
-    Remove {
-        /// The server name
-        name: String,
-    },
-}
-
-#[derive(Debug, Clone, ClapArgs)]
-pub(crate) struct McpAddArgs {
-    /// The server name
-    pub(crate) name: String,
-    /// An HTTP endpoint (mutually exclusive with a stdio command)
-    #[arg(long, value_name = "url")]
-    pub(crate) url: Option<String>,
-    /// The env var holding the bearer token
-    #[arg(long = "bearer-token-env-var", value_name = "env")]
-    pub(crate) bearer_token_env_var: Option<String>,
-    /// Replace an existing server
-    #[arg(long)]
-    pub(crate) force: bool,
-    /// The stdio server's working directory
-    #[arg(long, value_name = "dir")]
-    pub(crate) cwd: Option<String>,
-    /// A child environment variable, as CHILD=SOURCE (repeatable)
-    #[arg(long = "env", value_name = "CHILD=SOURCE")]
-    pub(crate) env: Vec<String>,
-    /// The stdio command and its arguments, after `--`
-    #[arg(last = true, value_name = "command", allow_hyphen_values = true, num_args = 0..)]
-    pub(crate) command: Vec<String>,
 }
 
 #[derive(Debug, Clone, ClapArgs)]

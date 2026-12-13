@@ -127,7 +127,7 @@ def run_acp(name, responses, steps):
                 pass
 
     wait(send("initialize", {"protocolVersion": 1, "clientCapabilities": {}}))
-    session = wait(send("session/new", {"cwd": str(WORK), "mcpServers": []}))["result"]["sessionId"]
+    session = wait(send("session/new", {"cwd": str(WORK)}))["result"]["sessionId"]
     for step in steps:
         if "prompt" in step:
             wait(send("session/prompt", {"sessionId": session, "prompt": [{"type": "text", "text": step["prompt"]}]}))

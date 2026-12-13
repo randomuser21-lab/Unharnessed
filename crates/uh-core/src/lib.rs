@@ -24,7 +24,7 @@
 //! manager, session manager, settings.
 //!
 //! Public API (crate facade): the tool-definition contract for the
-//! model-facing surface, plus the subsystem modules (`auth`, `mcp`,
+//! model-facing surface, plus the subsystem modules (`auth`,
 //! `platform`, `prompts`, `session`, `settings`, ...) which
 //! are public facades in their own right - their items are consumed by the
 //! CLI/daemon layers, not only inside this crate. `SessionEngine`
@@ -61,7 +61,6 @@ pub use tools::compress::range::MIN_COVERAGE_TOKENS;
 pub mod auth;
 pub mod context;
 pub mod kernel;
-pub mod mcp;
 pub mod models;
 pub mod platform;
 pub mod prompts;

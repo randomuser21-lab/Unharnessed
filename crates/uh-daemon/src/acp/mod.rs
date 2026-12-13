@@ -42,7 +42,6 @@ mod history;
 mod in_process_config;
 mod jsonrpc;
 mod kernel;
-mod mcp;
 pub(crate) use uh_types::acp::{meta, types};
 mod producer;
 mod prompt;

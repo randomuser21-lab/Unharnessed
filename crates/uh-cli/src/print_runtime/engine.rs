@@ -200,28 +200,10 @@ async fn build_headless_engine_with(
     );
     let agent_model: AgentModel = uh_agent::types::Model::from(model.clone());
 
-    // TS `createAgentSessionServices` builds every CLI session — print
-    // included — on a manager whose `getUserServers` closure re-reads
-    // settings on every resolution (construction and each later
-    // `refresh()`). The session's `mcp.config` host handler keeps
-    // serving the registration-time integrations (the uh-core handler
-    // design, shared with the daemon worker). Auth construction blocks;
-    // run it off the async runtime like the engine's own gating does.
-    let mcp_manager = {
-        let cwd = launch.place.cwd.clone();
-        let agent_dir = launch.place.agent_dir.clone();
-        let manager = tokio::task::spawn_blocking(move || {
-            uh_core::mcp::McpManager::from_settings(&cwd, &agent_dir)
-        })
-        .await
-        .map_err(|error| format!("MCP manager construction failed: {error}"))?;
-        std::sync::Arc::new(std::sync::Mutex::new(manager))
-    };
     let engine = uh_core::session_engine::engine::create_session(
         uh_core::session_engine::engine::SessionEngineConfig {
             cwd: launch.place.cwd.clone(),
             agent_dir: launch.place.agent_dir.clone(),
-            mcp_manager: Some(mcp_manager),
             model: Some(agent_model),
             thinking_level: Some(resolve_thinking_level(launch, &model)),
             stream_fn: Some(stream_fn),

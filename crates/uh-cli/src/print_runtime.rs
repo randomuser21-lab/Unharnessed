@@ -18,7 +18,7 @@ pub(crate) fn faux_script_active() -> bool {
 // path (`print_runtime::HeadlessEngine` and friends).
 mod engine;
 
-// The image-router arm/settle contract and the print-mode MCP wiring. This
+// The image-router arm/settle contract and the print-mode session wiring. This
 // module was left out of the tree when `print_runtime` was split into
 // children, so its tests never ran and its call sites drifted from the
 // signatures they exercise.

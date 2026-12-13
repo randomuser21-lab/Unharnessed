@@ -85,8 +85,6 @@ pub struct BuildSystemPromptOptions<'a> {
     pub context_files: Vec<(String, String)>,
     /// Pre-loaded skills.
     pub skills: Vec<Skill>,
-    /// Enabled user-configured generic MCP servers.
-    pub generic_mcp_servers: Vec<String>,
 }
 
 /// Build the system prompt (assembled text only).
@@ -146,8 +144,8 @@ pub fn system_prompt_breakdown(options: &BuildSystemPromptOptions) -> SystemProm
         + 2 * segments.len().saturating_sub(1);
 
     // The dynamic tail, in fixed order: packages -> project context ->
-    // skills inventory -> MCP servers -> environment -> session role ->
-    // additional guidance.
+    // skills inventory -> environment -> session role -> additional
+    // guidance.
     let tools: Vec<&str> = options
         .selected_tools
         .clone()
@@ -187,17 +185,6 @@ pub fn system_prompt_breakdown(options: &BuildSystemPromptOptions) -> SystemProm
             "skill discovery",
             inventory,
         ));
-    }
-
-    if has_ipython {
-        let mcp = format_generic_mcp_guidance(&options.generic_mcp_servers);
-        if !mcp.is_empty() {
-            segments.push(PromptSegment::dynamic_segment(
-                "mcp-servers",
-                "generic MCP settings",
-                mcp,
-            ));
-        }
     }
 
     segments.push(PromptSegment::dynamic_segment(
@@ -437,39 +424,6 @@ fn format_prompt_guidelines(guidelines: &[String]) -> String {
     list.join("\n")
 }
 
-fn format_generic_mcp_guidance(servers: &[String]) -> String {
-    let mut enabled: Vec<&String> = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    for server in servers {
-        if seen.insert(server) {
-            enabled.push(server);
-        }
-    }
-    enabled.sort();
-    if enabled.is_empty() {
-        return String::new();
-    }
-    let mut lines = vec![
-        "# Generic MCP Connections".to_string(),
-        String::new(),
-        "Generic MCP connections are accessed through the pre-imported Python `mcp` object in the Python REPL, not as top-level native tool namespaces or installed Python skills.".to_string(),
-        format!(
-            "Enabled generic MCP servers: {}.",
-            enabled
-                .iter()
-                .map(|server| format!("`{server}`"))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
-    ];
-    for server in &enabled {
-        lines.push(format!(
-            "For `{server}`, first discover its tools with `await mcp.list_tools(\"{server}\")`, then call one with `await mcp.call_tool(\"{server}\", \"<tool>\", arguments)`."
-        ));
-    }
-    lines.join("\n")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -579,7 +533,6 @@ mod tests {
         let mut other = base_options();
         other.cwd = "/somewhere/else".to_string();
         other.messages_path = None;
-        other.generic_mcp_servers = vec!["slack".to_string()];
         other.context_files = vec![("AGENTS.md".to_string(), "Rule one.".to_string())];
         let left = system_prompt_breakdown(&base_options());
         let right = system_prompt_breakdown(&other);
@@ -591,7 +544,7 @@ mod tests {
         assert_eq!(left.cached_prefix_len, right.cached_prefix_len);
         // And the tails differ in the session-specific values.
         assert!(right.assembled[right.cached_prefix_len..]
-            .contains("Enabled generic MCP servers: `slack`"));
+            .contains("Working directory: /somewhere/else"));
     }
 
     #[test]
@@ -617,9 +570,8 @@ mod tests {
     }
 
     #[test]
-    fn mcp_and_guidelines_are_tail_segments() {
+    fn guidelines_are_a_tail_segment() {
         let mut options = base_options();
-        options.generic_mcp_servers = vec!["t".to_string(), "t".to_string()];
         options.prompt_guidelines = Some(vec!["be careful".to_string(), "be careful".to_string()]);
         let breakdown = system_prompt_breakdown(&options);
         let names: Vec<&str> = breakdown
@@ -627,12 +579,7 @@ mod tests {
             .iter()
             .map(|segment| segment.name)
             .collect();
-        assert!(names.contains(&"mcp-servers"));
         assert!(names.contains(&"additional-guidance"));
-        assert!(breakdown.assembled.contains("# Generic MCP Connections"));
-        assert!(breakdown
-            .assembled
-            .contains("Enabled generic MCP servers: `t`."));
         assert!(breakdown
             .assembled
             .contains("# Additional Guidance\n\n- be careful"));

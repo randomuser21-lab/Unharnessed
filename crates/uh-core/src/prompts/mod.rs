@@ -6,8 +6,8 @@
 //!   (`modelInstructions`). It never varies between sessions on the same
 //!   model and settings, so providers can cache it.
 //! - the **dynamic tail** carries everything session-specific (packages,
-//!   project context, skills inventory, MCP servers, environment, role) and
-//!   is appended after the static prefix, in that order.
+//!   project context, skills inventory, environment, role) and is appended
+//!   after the static prefix, in that order.
 //!
 //! `system_prompt_breakdown` exposes the per-layer segments so the CLI can
 //! dump exactly what the model sees; the cache-safety and tool-surface guard

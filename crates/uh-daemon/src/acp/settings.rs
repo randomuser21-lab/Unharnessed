@@ -6,11 +6,7 @@
 //!
 //! The view and the write are deliberately asymmetric: `values` is MERGED,
 //! `set` writes the whole value it is given into the global file. A client
-//! must never echo `values` back for a map-valued key. `mcpServers` is
-//! read-only here: `get` shows its effective value, and `set` refuses it
-//! (`-32602`) because a whole-map replace would copy project entries into
-//! global; manage those servers with the CLI (`unharnessed mcp add` /
-//! `unharnessed mcp remove`) or by editing `settings.json` directly.
+//! must never echo `values` back for a map-valued key.
 //!
 //! - `_unharnessed/settings/get` answers `{ values, defaults, restart,
 //!   errors }`: each key's effective value (`null` when unset or unusable),
@@ -20,9 +16,9 @@
 //!   other keys are read again each time they are used.
 //! - `_unharnessed/settings/set` `{ key, value }` writes one key into the
 //!   global file (never the project file), or removes it with `null` (its
-//!   default applies again), and answers like `get`. An unknown key, a value
-//!   of the wrong kind, or the read-only `mcpServers` key is refused with
-//!   `-32602` and `data.details`; nothing is written then.
+//!   default applies again), and answers like `get`. An unknown key or a
+//!   value of the wrong kind is refused with `-32602` and `data.details`;
+//!   nothing is written then.
 //!
 //! Keys are the file's dotted paths (`compaction.enabled`).
 
@@ -204,7 +200,7 @@ pub(super) async fn handle_request(
         SET => match parse_set(params) {
             Ok(write) => Some(write),
             Err(details) => {
-                let _ = tx.send(super::mcp::invalid_params(id, &details)).await;
+                let _ = tx.send(super::jsonrpc::invalid_params(id, &details)).await;
                 return true;
             }
         },
@@ -248,14 +244,6 @@ fn parse_set(params: &Value) -> Result<(&'static str, Option<Value>), String> {
         .get("key")
         .and_then(Value::as_str)
         .ok_or_else(|| "key must be a string".to_string())?;
-    // Read-only here: a whole-map replace would copy project entries into
-    // the global file. The CLI owns this key.
-    if name == "mcpServers" {
-        return Err(
-            "mcpServers is read-only here: use `unharnessed mcp add` / `unharnessed mcp remove`"
-                .to_string(),
-        );
-    }
     let key = KEYS
         .iter()
         .find(|key| key.name == name)
@@ -388,19 +376,11 @@ fn view(settings: &SettingsManager) -> Value {
             .unwrap_or(Value::Null);
         values.insert(key.name.to_string(), value);
     }
-    // Read-only here, but still shown: the CLI owns writes to it.
-    values.insert(
-        "mcpServers".to_string(),
-        effective.get("mcpServers").cloned().unwrap_or(Value::Null),
-    );
-    let mut restart: Vec<&str> = KEYS
+    let restart: Vec<&str> = KEYS
         .iter()
         .filter(|key| key.restart)
         .map(|key| key.name)
         .collect();
-    // Read-only through `set`, but the CLI changes it: the new server map
-    // applies when the agent next starts.
-    restart.push("mcpServers");
     // A scope that failed to parse left its typed settings at the defaults;
     // without this the page cannot be told from a fresh install. The load
     // detail is already in `errors()`, so pass it through verbatim.
@@ -446,7 +426,6 @@ fn defaults() -> Value {
         "images.autoResize": true,
         "images.blockImages": false,
         "modelInstructions": [],
-        "mcpServers": {},
     })
 }
 
@@ -567,20 +546,5 @@ input = ["text", "image"]
             }),
             "{answer}"
         );
-    }
-
-    /// `mcpServers` stays visible in `get` but `set` refuses it: a whole-map
-    /// write would copy project entries into the global file.
-    #[test]
-    fn set_refuses_mcp_servers_which_get_still_shows() {
-        let error = parse_set(&json!({
-            "key": "mcpServers",
-            "value": { "x": { "type": "stdio", "command": "run" } },
-        }))
-        .unwrap_err();
-        assert!(error.contains("unharnessed mcp add"), "{error}");
-        let storage = storage_with(r#"{ "mcpServers": {} }"#, None);
-        let answer = view(&SettingsManager::from_storage(storage));
-        assert_eq!(answer["values"]["mcpServers"], json!({}));
     }
 }

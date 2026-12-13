@@ -100,7 +100,5 @@ mod compaction;
 mod errors;
 #[path = "acp_mode_e2e/initialize.rs"]
 mod initialize;
-#[path = "acp_mode_e2e/mcp.rs"]
-mod mcp;
 #[path = "acp_mode_e2e/prompt.rs"]
 mod prompt;

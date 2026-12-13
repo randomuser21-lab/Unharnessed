@@ -122,7 +122,7 @@ def acp_part():
     init = client.request("initialize", {"protocolVersion": 1, "clientCapabilities": {},
                                          "clientInfo": {"name": "path-e2e", "title": "path", "version": "0"}})
     check("acp: the real binary initializes over stdio", init["result"]["protocolVersion"] == 1, init)
-    new = client.request("session/new", {"cwd": str(work), "mcpServers": []})
+    new = client.request("session/new", {"cwd": str(work)})
     session = new["result"]["sessionId"]
     answer = client.request("session/prompt", {"sessionId": session, "prompt": [
         {"type": "text", "text": "What is six times seven?"}]})

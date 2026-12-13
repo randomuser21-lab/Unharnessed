@@ -146,7 +146,7 @@ fn acp_in_process_config_option_advertises_and_applies() {
     );
     let init = client.request("initialize", &initialize_params());
     let _ = client.wait_response(init, TIMEOUT);
-    let new = client.request("session/new", &json!({ "mcpServers": [] }));
+    let new = client.request("session/new", &json!({}));
     let (new_response, _) = client.wait_response(new, TIMEOUT);
     let result = &new_response["result"];
     let session_id = result["sessionId"].as_str().unwrap().to_string();
@@ -408,7 +408,7 @@ fn acp_in_process_failed_settings_persist_keeps_the_session_coherent() {
     std::fs::create_dir_all(client.home().path().join("agent").join("settings.json")).unwrap();
     let init = client.request("initialize", &initialize_params());
     let _ = client.wait_response(init, TIMEOUT);
-    let new = client.request("session/new", &json!({ "mcpServers": [] }));
+    let new = client.request("session/new", &json!({}));
     let (new_response, _) = client.wait_response(new, TIMEOUT);
     let result = &new_response["result"];
     let session_id = result["sessionId"].as_str().unwrap().to_string();

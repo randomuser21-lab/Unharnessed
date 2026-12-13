@@ -33,7 +33,6 @@ pub(crate) mod file_processor;
 pub(crate) mod image_load;
 pub(crate) mod initial_message;
 pub(crate) mod list_models;
-pub(crate) mod mcp_command;
 pub(crate) mod mode;
 pub(crate) mod public_command;
 pub(crate) mod runtime;
@@ -175,20 +174,6 @@ fn main_impl(args: &[String]) -> Result<i32, String> {
             crate::stderr_line(&format!("Error: {}", diagnostic.message));
         }
         return Ok(1);
-    }
-
-    // A clap subcommand runs and exits before any session is assembled.
-    if let Some(invocation) = parsed.mcp.clone() {
-        return match invocation.run() {
-            Ok(message) => {
-                crate::stdout_line(&message);
-                Ok(0)
-            }
-            Err(error) => {
-                crate::stderr_line(&format!("Error: {error}"));
-                Ok(1)
-            }
-        };
     }
 
     // `completions <shell>` and `man`: clap matched the verb, so serve the

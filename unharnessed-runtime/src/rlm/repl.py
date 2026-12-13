@@ -89,7 +89,7 @@ def _resource_fields() -> dict[str, Any]:
 
 
 # Names the session bootstrap re-creates on every start; never snapshotted.
-_ALWAYS_SKIP = {"rlm", "mcp", "bash", "bg", "asyncio", "In", "Out", "get_ipython", "exit", "quit", "open"}
+_ALWAYS_SKIP = {"rlm", "bash", "bg", "asyncio", "In", "Out", "get_ipython", "exit", "quit", "open"}
 # IPython-injected names that may appear in a snapshot payload; never restored.
 _RESTORE_SKIP = {"In", "Out", "get_ipython"}
 # The target of the last successful snapshot, remembered so an EOF shutdown
@@ -1873,7 +1873,7 @@ def _restore_loaded(
         try:
             # Same filter as the snapshot writer: the injected surface and _-prefixed
             # names are never restored, so a crafted or legacy payload cannot mask
-            # open/bash/rlm/mcp or __builtins__. Legacy files also skip the
+            # open/bash/rlm or __builtins__. Legacy files also skip the
             # IPython-injected names.
             if isinstance(name, str) and (name.startswith("_") or name in _ALWAYS_SKIP):
                 continue
@@ -1958,7 +1958,7 @@ def _restore_loaded(
 
 
 # The runtime's own sources: its tasks, threads and callbacks (the request
-# reader, the pumps, bash(), MCP) never change the user namespace.
+# reader, the pumps, bash()) never change the user namespace.
 _RUNTIME_DIR = os.path.dirname(os.path.abspath(__file__)) + os.sep
 
 
@@ -2188,13 +2188,6 @@ async def _serve(queue: asyncio.Queue[dict[str, Any]], ns: dict[str, Any]) -> No
                 # Host stdin closed without a shutdown request: the host
                 # process is gone, so this is the last chance to persist.
                 _flush_final_snapshot(ns)
-            # MCP children must close before the loop dies; close() is internally bounded under the host's 5s deadline.
-            mcp_mod = sys.modules.get("rlm.mcp")
-            if mcp_mod is not None:
-                try:
-                    await mcp_mod.close()
-                except BaseException as exc:
-                    print(f"MCP shutdown failed: {type(exc).__name__}: {exc}", file=sys.stderr)
             # Kill live bash children now; atexit would wait on parked executor threads.
             _kill_live_handles()
             if isinstance(rid, str):
@@ -2478,12 +2471,10 @@ def _owner_watchdog(owner: int, initial_ppid: int) -> None:
     # Event-loop-independent by design: a synchronous cell monopolizes the
     # loop, so the queued EOF shutdown can never run; hard-exit from here.
     #
-    # _kill_live_handles covers only this kernel's bash() children. MCP
-    # server processes are spawned inside the mcp library's stdio transport
-    # and have no handle or journal here, so they are not reachable from this
-    # watchdog: the host reaps them by walking the kernel's process tree when
-    # it tears the kernel down. On this path the host is already gone, so
-    # nothing here can kill them without a pgid captured at spawn.
+    # _kill_live_handles covers only this kernel's bash() children: anything
+    # a cell spawned through another library has no handle and no journal
+    # here, so the host reaps it by walking the kernel's process tree when it
+    # tears the kernel down. On this path the host is already gone.
     try:
         _kill_live_handles()
     except BaseException:  # noqa: BLE001

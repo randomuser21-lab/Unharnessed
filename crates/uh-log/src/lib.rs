@@ -50,14 +50,15 @@
 //!
 //! - `UNHARNESSED_LOG`: `off` (or `none`), `error`, `warn`, `info` (default),
 //!   `debug`, `trace`, the numbers `0`..`5`, or a comma-separated directive
-//!   list (`info,uh_core::mcp=debug`); a bare level sets the default, the last
-//!   one in the list winning, and `target=level` overrides one target subtree
-//!   (longest prefix wins). A directive target is a `module_path`, so it uses
-//!   underscores, not the crate's Cargo name (`uh_core`, never `uh-core`), and
-//!   it covers a subtree on a `::` segment boundary (`uh_core::mcp` covers
-//!   `uh_core::mcp::manager`, not `uh_core::mcp2`). Unlike `EnvFilter`, a list
-//!   made only of directives still logs `info` everywhere else, a bare target
-//!   (`uh_core::mcp`) and an empty level (`uh_core::mcp=`) are not accepted,
+//!   list (`info,uh_core::kernel=debug`); a bare level sets the default, the
+//!   last one in the list winning, and `target=level` overrides one target
+//!   subtree (longest prefix wins). A directive target is a `module_path`, so
+//!   it uses underscores, not the crate's Cargo name (`uh_core`, never
+//!   `uh-core`), and it covers a subtree on a `::` segment boundary
+//!   (`uh_core::kernel` covers `uh_core::kernel::manager`, not
+//!   `uh_core::kernel2`). Unlike `EnvFilter`, a list made only of directives
+//!   still logs `info` everywhere else, a bare target (`uh_core::kernel`) and
+//!   an empty level (`uh_core::kernel=`) are not accepted,
 //!   and there is no span/field syntax. Anything the parser cannot use is
 //!   reported in the log itself as a `log_config_rejected` warning; a value
 //!   that is not valid UTF-8 falls back to `info` like an unset one.

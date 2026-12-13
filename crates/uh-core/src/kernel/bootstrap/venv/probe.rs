@@ -176,13 +176,6 @@ fn run_quiet(command: &str, args: &[&str]) -> bool {
 /// same statements as separate `python -c` calls and a failure names its own
 /// assertion. Both this path and the memoized managed-venv path share it.
 const RUNTIME_READY_CHECK: &str = r#"import rlm
-from rlm import McpIntegration
-import rlm.mcp as mcp
-_mcp_discovery_methods = ['list_connections', 'search_tools', 'describe_tool']
-assert callable(mcp.list_tools)
-assert callable(mcp.call_tool)
-assert all(callable(getattr(mcp, _m, None)) for _m in _mcp_discovery_methods), "rlm.mcp is missing MCP discovery methods (list_connections, search_tools, describe_tool); the kernel venv needs a current unharnessed-runtime"
-assert not hasattr(mcp, 'list_plugins')
 assert callable(rlm.host_request)
 assert not hasattr(rlm, 'background')
 from rlm.bash import BashHandle, BashResult
@@ -198,8 +191,7 @@ assert callable(_repl.host_request)
 assert callable(_repl.is_active)
 assert _repl.PROTOCOL_VERSION == 3
 assert callable(rlm.emit)
-assert not hasattr(rlm, 'HOST_COMM_TARGET')
-assert not hasattr(mcp, 'install_shutdown_hook')"#;
+assert not hasattr(rlm, 'HOST_COMM_TARGET')"#;
 
 /// The caller-owned override entry point: one interpreter for the runtime
 /// verdict and every import. Its result is unpacked by the caller-facing

@@ -1,4 +1,4 @@
-// --- print-mode MCP wiring (TS `createAgentSessionServices` parity) ---
+// --- print-mode session wiring ---
 
 /// The arm records the routed target it writes, so the settle
 /// restores the captured session target only while the slot still
@@ -109,102 +109,5 @@ models = [{ id = "session-model" }, { id = "image-model" }]
     assert_eq!(
         provider_target.read().unwrap().as_ref().unwrap().model.id,
         "switched-model"
-    );
-}
-
-/// The print session's MCP manager serves a settings-declared server
-/// through the `mcp.config` host request the kernel dispatches
-/// (`rlm/mcp.py` resolution), and keeps the settings SNAPSHOT it was built
-/// with: a mid-session settings rewrite is not re-resolved, and the
-/// registered `mcp.config` handler keeps its registration-time
-/// integrations (the uh-core handler design, shared with the daemon
-/// worker). Both are asserted here so the test states the real production
-/// behavior.
-#[tokio::test]
-async fn print_mode_mcp_manager_serves_the_construction_snapshot() {
-    let home = tempfile::TempDir::new().unwrap();
-    let cwd = home.path().to_path_buf();
-    let agent_dir = home.path().join("agent");
-    std::fs::create_dir_all(&agent_dir).unwrap();
-    std::fs::write(
-        agent_dir.join("settings.json"),
-        serde_json::json!({
-            "mcpServers": {
-                "fixture-echo": {
-                    "type": "stdio",
-                    "command": "python3",
-                    "args": ["echo.py"]
-                }
-            }
-        })
-        .to_string(),
-    )
-    .unwrap();
-    let built_manager = uh_core::mcp::McpManager::from_settings(&cwd, &agent_dir);
-    assert_eq!(
-        built_manager.get_enabled_persistent_generic_servers(),
-        vec!["fixture-echo".to_string()]
-    );
-    let manager = std::sync::Arc::new(std::sync::Mutex::new(built_manager));
-    // The kernel's config host request serves the declared server with
-    // the declared stdio config (registration-time integrations).
-    let mut handlers = uh_core::kernel::shared::HostRequestHandlers::default();
-    uh_core::mcp::McpManager::register_host_handlers(&manager, &mut handlers);
-    let config = handlers.get("mcp.config").unwrap().clone();
-    let result = config(uh_core::kernel::shared::HostRequestPayload {
-        data: serde_json::json!({ "server": "fixture-echo" }),
-        cell_source_code: None,
-    })
-    .await
-    .unwrap();
-    assert_eq!(result["type"], "stdio");
-    assert_eq!(result["command"], "python3");
-    assert_eq!(result["args"], serde_json::json!(["echo.py"]));
-    // A settings rewrite is NOT re-resolved: the manager snapshots the
-    // `mcpServers` setting at construction, so a change applies when the
-    // session restarts, not mid-session.
-    std::fs::write(
-        agent_dir.join("settings.json"),
-        serde_json::json!({
-            "mcpServers": {
-                "second-echo": {
-                    "type": "stdio",
-                    "command": "node",
-                    "args": ["echo.mjs"]
-                }
-            }
-        })
-        .to_string(),
-    )
-    .unwrap();
-    assert_eq!(
-        manager
-            .lock()
-            .unwrap()
-            .get_enabled_persistent_generic_servers(),
-        vec!["fixture-echo".to_string()],
-        "the built manager keeps its construction snapshot"
-    );
-    // The already-registered handler keeps its registration-time
-    // integrations — the registration shape a live session dispatches.
-    let result = config(uh_core::kernel::shared::HostRequestPayload {
-        data: serde_json::json!({ "server": "fixture-echo" }),
-        cell_source_code: None,
-    })
-    .await
-    .unwrap();
-    assert_eq!(
-        result["command"], "python3",
-        "the registered handler serves its registration-time integrations"
-    );
-    let missing = config(uh_core::kernel::shared::HostRequestPayload {
-        data: serde_json::json!({ "server": "second-echo" }),
-        cell_source_code: None,
-    })
-    .await
-    .unwrap();
-    assert!(
-        missing.as_object().unwrap().is_empty(),
-        "the registered handler does not know the new server"
     );
 }

@@ -55,7 +55,6 @@ impl Diagnostic {
 // and help grouping) lives in the child module; `parse_args` and
 // `declared_flags` reach it through the `Cli` alias below.
 pub(crate) mod cli;
-use clap::FromArgMatches as _;
 
 /// A document the argv asked for instead of a session.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -105,8 +104,6 @@ pub struct Args {
     /// Where the messages and `@file` arguments stand among the arguments
     /// parsed, and the `--` before them.
     pub diagnostics: Vec<Diagnostic>,
-    /// The `mcp` subcommand, when clap parsed one.
-    pub(crate) mcp: Option<crate::args::cli::McpCommand>,
     /// `completions`/`man` matched by the parser. The pre-parse fast path only
     /// sees them in first position, and a global flag may come first
     /// (`unharnessed -p completions bash`).
@@ -152,9 +149,9 @@ fn translate_error(error: &clap::Error) -> Diagnostic {
                 None => format!("Unknown command: {typed}"),
             }
         }
-        // A known command with no verb (`unharnessed mcp`): clap records the
-        // command's real children, so a parent with two verbs never answers
-        // with another command's list.
+        // A known command with no verb: clap records the command's real
+        // children, so a parent with two verbs never answers with another
+        // command's list.
         ErrorKind::MissingSubcommand => {
             let children = context_strings(error, ContextKind::ValidSubcommand);
             if children.is_empty() {
@@ -285,10 +282,6 @@ pub fn parse_args(args: &[String]) -> Args {
         // clap already built the typed subcommand: read it, do not re-read
         // the raw matches by flag name (a renamed flag would have silently
         // read as empty).
-        Some(("mcp", sub)) => match cli::McpArgs::from_arg_matches(sub) {
-            Ok(args) => result.mcp = Some(args.command),
-            Err(error) => result.diagnostics.push(translate_error(&error)),
-        },
         Some(("completions", sub)) => {
             result.document = Some(DocumentCommand::Completions {
                 shell: sub.get_one::<String>("shell").cloned(),
@@ -485,7 +478,7 @@ pub fn render_command_help(path: &[&str]) -> Option<String> {
         .get_subcommands()
         .find(|sub| sub.get_name() == *last)
         .cloned()?;
-    // A sub-page's usage line names the binary too (`Usage: unharnessed mcp
+    // A sub-page's usage line names the binary too (`Usage: unharnessed model
     // <COMMAND>`), instead of starting at the subcommand as if it were the
     // program.
     let bin = std::iter::once(APP_NAME)
@@ -505,7 +498,7 @@ pub(crate) fn help_request(args: &[String]) -> Option<Vec<String>> {
     // `-p` and `-h`, that `--` ends the flags, and which subcommand a page
     // belongs to. A probe parse keeps one tokenizer in the crate.
     // A page can be asked for a parent that has no verb yet
-    // (`unharnessed mcp --help`): the probe must not complain about the
+    // (`unharnessed model --help`): the probe must not complain about the
     // missing subcommand, only report where the flag sits.
     let mut command = relax_subcommand_requirements(command_tree());
     let probe: Vec<&str> = std::iter::once("unharnessed")

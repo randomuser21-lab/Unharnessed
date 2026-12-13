@@ -94,8 +94,8 @@ impl Filter {
     }
 
     /// The longest matching target prefix wins, so
-    /// `info,uh_core::mcp=debug` is `debug` under `uh_core::mcp` and `info`
-    /// everywhere else.
+    /// `info,uh_core::kernel=debug` is `debug` under `uh_core::kernel` and
+    /// `info` everywhere else.
     pub(crate) fn enabled(&self, metadata: &Metadata<'_>) -> bool {
         self.level_enabled(*metadata.level(), metadata.target())
     }
@@ -113,9 +113,9 @@ impl Filter {
 }
 
 /// Whether a directive target covers a callsite's module path: the path itself,
-/// or a prefix ending on a `::` segment boundary, so `uh_core::mcp` covers
-/// `uh_core::mcp::manager` but never `uh_core::mcp2` (`EnvFilter` matches that
-/// one, which silently widens a directive).
+/// or a prefix ending on a `::` segment boundary, so `uh_core::kernel` covers
+/// `uh_core::kernel::manager` but never `uh_core::kernel2` (`EnvFilter` matches
+/// that one, which silently widens a directive).
 fn matches_prefix(target: &str, prefix: &str) -> bool {
     target == prefix
         || (target.len() > prefix.len()

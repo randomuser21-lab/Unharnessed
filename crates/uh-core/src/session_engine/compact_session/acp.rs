@@ -569,7 +569,11 @@ pub fn acp_search(session: &SessionManager, query: &str, limit: Option<usize>) -
         // answers.
         let inside = journal
             .covering_block(&block.block.block_id, &branch_ids)
-            .map(|_| journal.root_block(&block.block.block_id, &branch_ids).to_string());
+            .map(|_| {
+                journal
+                    .root_block(&block.block.block_id, &branch_ids)
+                    .to_string()
+            });
         let state = match (&inside, block.retired, block.expanded) {
             (_, true, _) => "retired".to_string(),
             (_, _, true) => "expanded".to_string(),
@@ -582,11 +586,7 @@ pub fn acp_search(session: &SessionManager, query: &str, limit: Option<usize>) -
                     "block {} ({state}, {} covered entr{}, {} chars)",
                     block.block.block_id,
                     covered,
-                    if covered == 1 {
-                        "y"
-                    } else {
-                        "ies"
-                    },
+                    if covered == 1 { "y" } else { "ies" },
                     block.block.summary.chars().count()
                 ),
                 snippet,
@@ -752,8 +752,7 @@ fn chain_to_root(journal: &BlockJournal, block_id: &str, ids: &HashSet<&str>) ->
     let mut chain = vec![block_id.to_string()];
     let mut guard: HashSet<String> = HashSet::new();
     while guard.insert(chain.last().cloned().unwrap_or_default()) {
-        let Some(parent) = journal
-            .covering_block(chain.last().map_or("", String::as_str), ids)
+        let Some(parent) = journal.covering_block(chain.last().map_or("", String::as_str), ids)
         else {
             break;
         };
@@ -769,11 +768,7 @@ fn chain_to_root(journal: &BlockJournal, block_id: &str, ids: &HashSet<&str>) ->
 /// The blocks a `decompress` of `block_id` leaves folded: its direct coverage
 /// names their rows, so they were only there as a source and their own fold
 /// line comes back (§2.4 D1b) — unless the same call unfolds them too.
-fn stays_folded(
-    journal: &BlockJournal,
-    block_id: &str,
-    unfolding: &HashSet<&str>,
-) -> Vec<String> {
+fn stays_folded(journal: &BlockJournal, block_id: &str, unfolding: &HashSet<&str>) -> Vec<String> {
     let Some(block) = journal.get(block_id) else {
         return Vec::new();
     };
@@ -867,8 +862,7 @@ fn entry_text(message: &SessionAgentMessage) -> String {
                     "[tool call: {} {}] {}",
                     call.name,
                     call.id,
-                    serde_json::to_string(&call.arguments)
-                        .unwrap_or_else(|_| "{}".to_string())
+                    serde_json::to_string(&call.arguments).unwrap_or_else(|_| "{}".to_string())
                 )),
                 _ => None,
             })
@@ -1036,7 +1030,9 @@ pub async fn acp_decompress(
     // and the exact class the review reports as arch C2 / invariants C1.
     let requested: HashSet<&str> = block_ids.iter().map(String::as_str).collect();
     if let Some(covered) = block_ids.iter().find(|block_id| {
-        journal.get(block_id).is_some_and(crate::context::Block::is_active)
+        journal
+            .get(block_id)
+            .is_some_and(crate::context::Block::is_active)
             && !addressable(&journal, block_id, &requested, &branch_ids)
     }) {
         let chain = chain_to_root(&journal, covered, &branch_ids);
@@ -1223,11 +1219,7 @@ pub async fn acp_decompress(
                 if !through.is_empty() {
                     let reached: usize = through.iter().map(|(_, count)| count).sum();
                     let names: Vec<&str> = through.iter().map(|(id, _)| *id).collect();
-                    let _ = write!(
-                        receipt,
-                        " ({reached} of them through {})",
-                        names.join(", ")
-                    );
+                    let _ = write!(receipt, " ({reached} of them through {})", names.join(", "));
                 }
                 receipt.push('\n');
             } else {

@@ -19,7 +19,6 @@ const KNOWN_FIELDS: &[&str] = &[
     "maxParallelCells",
     "retry",
     "imageModel",
-    "mcpServers",
     "skills",
     "prompts",
     "enableSkillCommands",

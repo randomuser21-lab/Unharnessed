@@ -73,7 +73,7 @@ impl Providers {
         let _ = tx
             .send_response(match reply {
                 Ok(result) => jsonrpc::response(id, &result),
-                Err(details) => super::mcp::invalid_params(id, &details),
+                Err(details) => super::jsonrpc::invalid_params(id, &details),
             })
             .await;
         true

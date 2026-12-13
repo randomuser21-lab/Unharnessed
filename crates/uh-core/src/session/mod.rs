@@ -617,7 +617,9 @@ impl BlockMasks {
                     crate::context::fold_line(&header, &block.block.summary, true),
                 );
             }
-            let root = journal.root_block(&block.block.block_id, served).to_string();
+            let root = journal
+                .root_block(&block.block.block_id, served)
+                .to_string();
             for id in masked {
                 masks.covered.insert(id.to_string(), root.clone());
             }
@@ -1967,10 +1969,7 @@ mod rebuild_tests {
             "seq": 6, "type": "custom", "customType": "compression_block_state",
             "data": {"blockId": "b2", "retired": true},
         }));
-        assert_eq!(
-            blocks_stranded_by_cut(&file(&root_only_rows), "u2"),
-            ["b1"]
-        );
+        assert_eq!(blocks_stranded_by_cut(&file(&root_only_rows), "u2"), ["b1"]);
         // Both transitions in one pass leave nothing stranded.
         let mut retired_rows = root_only_rows;
         retired_rows.push(serde_json::json!({
@@ -2157,8 +2156,10 @@ mod validate_refs_tests {
     }
 
     fn header() -> FileEntry {
-        row("{\"type\":\"session\",\"version\":3,\"id\":\"s\",\"cwd\":\"/tmp\",\
-             \"timestamp\":\"2024-01-01T00:00:00.000Z\"}")
+        row(
+            "{\"type\":\"session\",\"version\":3,\"id\":\"s\",\"cwd\":\"/tmp\",\
+             \"timestamp\":\"2024-01-01T00:00:00.000Z\"}",
+        )
     }
 
     #[test]
@@ -2226,11 +2227,9 @@ mod validate_refs_tests {
 
     #[test]
     fn a_row_without_a_seq_is_still_refused() {
-        let bare = row(
-            "{\"type\":\"message\",\"id\":\"e1\",\"parentId\":null,\
+        let bare = row("{\"type\":\"message\",\"id\":\"e1\",\"parentId\":null,\
              \"timestamp\":\"2024-01-01T00:00:00.000Z\",\
-             \"message\":{\"role\":\"user\",\"content\":\"hi\",\"timestamp\":0}}",
-        );
+             \"message\":{\"role\":\"user\",\"content\":\"hi\",\"timestamp\":0}}");
         let error = validate_entry_refs(&[header(), bare]).expect_err("no seq");
         assert!(error.contains("entry e1 has no seq"), "{error}");
     }

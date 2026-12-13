@@ -13,17 +13,6 @@ use crate::session::manager::SessionManager;
 
 use super::{AgentSession, SessionEngine, SessionEngineConfig};
 
-/// Build the session's MCP manager from the settings snapshot: the manager
-/// admits the declared servers once, and its gating supplies the prompt's
-/// `mcp` guidance.
-fn mcp_gating(settings: &crate::settings::SettingsManager) -> crate::mcp::McpManager {
-    let user_servers =
-        crate::mcp::McpServerConfig::parse_server_entries(settings.settings().mcp_servers.as_ref())
-            .into_iter()
-            .collect::<std::collections::HashMap<String, crate::mcp::McpServerConfig>>();
-    crate::mcp::McpManager::new(user_servers)
-}
-
 /// Assemble a session: load resources, build the system prompt, and start the
 /// loop with persistence wiring.
 ///
@@ -32,9 +21,6 @@ fn mcp_gating(settings: &crate::settings::SettingsManager) -> crate::mcp::McpMan
 /// Returns an error when the session resources cannot be resolved or
 /// loaded, or when the runtime bootstrap fails.
 ///
-/// # Panics
-///
-/// Panics if an injected MCP manager's mutex is poisoned.
 pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<SessionEngine> {
     let cwd = config.cwd.clone();
     // Session persistence first: the conversation-log path and the resume
@@ -85,17 +71,6 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
     // `enableSkillCommands`: whether `/skill:<name>` expands (read once,
     // like the skills it expands against).
     let skill_commands = settings.get_enable_skill_commands();
-    // The prompt's MCP guidance comes from the SAME manager the session
-    // keeps for `mcp.*` host requests: an injected manager is served
-    // without a second settings read and a second snapshot.
-    let mcp_manager = match config.mcp_manager.take() {
-        Some(manager) => manager,
-        None => std::sync::Arc::new(std::sync::Mutex::new(mcp_gating(&settings))),
-    };
-    let generic_mcp_servers = mcp_manager
-        .lock()
-        .unwrap()
-        .get_enabled_persistent_generic_servers();
     let extra_builtin_skill_overrides = config.extra_builtin_skill_overrides.clone();
     let resources = load_resources(ResourceLoaderOptions {
         cwd: cwd.clone(),
@@ -138,11 +113,6 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
         crate::session_engine::runtime_wiring::kernel_python_skills(&resources.skills);
     let session_id = wiring.session.lock().await.get_session_id().to_string();
     let mut handlers = wiring.handlers.clone();
-    // The `mcp.*` host requests (config, list_connections) the kernel's
-    // generic MCP registry sends while listing or calling generic servers.
-    // The registration takes the shared manager: the
-    // inventory handler (list_connections) serves live views per request.
-    crate::mcp::McpManager::register_host_handlers(&mcp_manager, &mut handlers);
     // The turn-boundary surface: `model.info`.
     let turn_boundary = Arc::new(crate::session_engine::turn_boundary::TurnBoundaryRequests::new());
     turn_boundary.register_model_info_handler(&mut handlers, model_info.clone());
@@ -432,7 +402,6 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
                             .map(String::as_str)
                             .collect::<Vec<_>>(),
                     ),
-                    generic_mcp_servers: generic_mcp_servers.clone(),
                     prompt_guidelines: Some(prompt_guidelines.clone()),
                 },
             )
@@ -762,7 +731,6 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
         agents_files: resources.agents_files,
         system_prompt,
         todo_driver,
-        mcp_manager,
         provisioner,
         wakes,
         ipython_jobs,

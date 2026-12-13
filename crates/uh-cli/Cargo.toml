@@ -29,8 +29,6 @@ clap = { version = "4", features = ["derive"] }
 # clap tree (nothing is listed a second time by hand).
 clap_complete = "4"
 clap_mangen = "0.3"
-# MCP `add --url` validation/normalization goes through the `url` crate.
-url = "2"
 
 [[bin]]
 name = "unharnessed"

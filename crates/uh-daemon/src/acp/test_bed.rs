@@ -149,7 +149,6 @@ impl AcpBed {
                 image_model_router: None,
                 cwd: dir.path().to_path_buf(),
                 agent_dir: agent_dir.clone(),
-                mcp_manager: None,
                 model: Some(agent_model),
                 thinking_level: None,
                 stream_fn: Some(stream_fn),
@@ -208,9 +207,6 @@ impl AcpBed {
             agent_dir: std::sync::Arc::new(agent_dir),
             provider_target: std::sync::Arc::new(std::sync::RwLock::new(None)),
             service_tier: std::sync::Arc::new(Mutex::new(uh_types::ai::ServiceTier::Default)),
-            mcp: engine.mcp_manager.clone(),
-            mcp_owner_id: std::sync::Arc::new("acp-test-owner".to_string()),
-            mcp_server_names: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             session_lease: std::sync::Arc::new(std::sync::Mutex::new(
                 super::AcpSessionLease::default(),
             )),

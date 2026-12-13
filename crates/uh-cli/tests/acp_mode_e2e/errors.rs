@@ -27,7 +27,7 @@ fn acp_error_shapes_match_the_ts_goldens() {
         "Unknown ACP session: bogus-session"
     );
 
-    let new = client.request("session/new", &json!({ "mcpServers": [] }));
+    let new = client.request("session/new", &json!({}));
     let (new_response, _) = client.wait_response(new, TIMEOUT);
     let session_id = new_response["result"]["sessionId"]
         .as_str()
@@ -35,7 +35,7 @@ fn acp_error_shapes_match_the_ts_goldens() {
         .to_string();
 
     // Second session/new on a live connection (ts-errors.jsonl).
-    let again = client.request("session/new", &json!({ "mcpServers": [] }));
+    let again = client.request("session/new", &json!({}));
     let (response, _) = client.wait_response(again, TIMEOUT);
     assert_eq!(response["error"]["code"], -32603);
     assert_eq!(
@@ -64,7 +64,7 @@ fn acp_close_with_a_foreign_id_keeps_the_session() {
     let mut client = AcpChild::spawn(&["--mode", "acp", "--no-session"], &script);
     let init = client.request("initialize", &initialize_params());
     let _ = client.wait_response(init, TIMEOUT);
-    let new = client.request("session/new", &json!({ "mcpServers": [] }));
+    let new = client.request("session/new", &json!({}));
     let (new_response, _) = client.wait_response(new, TIMEOUT);
     let session_id = new_response["result"]["sessionId"]
         .as_str()
@@ -96,7 +96,7 @@ fn acp_image_block_without_mime_type_is_invalid_params() {
     let mut client = AcpChild::spawn(&["--mode", "acp", "--no-session"], &script);
     let init = client.request("initialize", &initialize_params());
     let _ = client.wait_response(init, TIMEOUT);
-    let new = client.request("session/new", &json!({ "mcpServers": [] }));
+    let new = client.request("session/new", &json!({}));
     let (new_response, _) = client.wait_response(new, TIMEOUT);
     let session_id = new_response["result"]["sessionId"]
         .as_str()
@@ -122,7 +122,7 @@ fn acp_cancel_without_an_active_turn_is_a_noop() {
     let mut client = AcpChild::spawn(&["--mode", "acp", "--no-session"], &script);
     let init = client.request("initialize", &initialize_params());
     let _ = client.wait_response(init, TIMEOUT);
-    let new = client.request("session/new", &json!({ "mcpServers": [] }));
+    let new = client.request("session/new", &json!({}));
     let (new_response, _) = client.wait_response(new, TIMEOUT);
     let session_id = new_response["result"]["sessionId"]
         .as_str()

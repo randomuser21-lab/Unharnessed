@@ -2614,7 +2614,6 @@ dependencies = [
  "uh-log",
  "uh-tui",
  "uh-types",
- "url",
 ]
 
 [[package]]

@@ -63,7 +63,10 @@ impl SettingsManager {
     ///
     /// Returns an error when the global settings file cannot be written.
     pub fn set_compaction_enabled(&mut self, enabled: bool) -> Result<()> {
-        self.write_global(&[(&["compaction", "enabled"], Some(&serde_json::json!(enabled)))])
+        self.write_global(&[(
+            &["compaction", "enabled"],
+            Some(&serde_json::json!(enabled)),
+        )])
     }
     /// Set one value at `path` (`["compaction", "enabled"]`) in the global
     /// settings file, or remove it with `None` (the key then reads its
@@ -109,7 +112,7 @@ impl SettingsManager {
     /// Apply `changes` (top-level path -> value, `None` removes) to the global
     /// document under the lock, then reload the manager. Only the named paths
     /// are touched: a key another process changed meanwhile (a concurrent
-    /// `mcp add` from the CLI) is kept as it is on disk, never re-applied from
+    /// write from the CLI) is kept as it is on disk, never re-applied from
     /// this instance's startup snapshot.
     ///
     /// # Errors

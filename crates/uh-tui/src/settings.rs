@@ -294,7 +294,7 @@ mod tests {
     fn told(values: &Value) -> Value {
         json!({ "jsonrpc": "2.0", "id": 1, "result": {
             "values": values,
-            "defaults": { "compaction.enabled": true, "retry.maxRetries": 3, "mcpServers": {} },
+            "defaults": { "compaction.enabled": true, "retry.maxRetries": 3, "cost": {} },
         } })
     }
 
@@ -304,13 +304,12 @@ mod tests {
     #[test]
     fn the_settings_are_read_as_listed() {
         let mut settings = Settings::default();
-        let unset =
-            json!({ "compaction.enabled": null, "retry.maxRetries": null, "mcpServers": null });
+        let unset = json!({ "compaction.enabled": null, "retry.maxRetries": null, "cost": null });
         assert!(settings.sent(1, GET, &json!({})));
         assert_eq!(settings.answered(1, &told(&unset)), Some(true));
         assert!(settings.on("compaction.enabled"));
         assert_eq!(settings.value("retry.maxRetries"), &json!(3));
-        assert_eq!(settings.value("mcpServers"), &json!({}));
+        assert_eq!(settings.value("cost"), &json!({}));
 
         let listed = json!({ "id": 2, "result": { "servers": [] } });
         assert_eq!(settings.answered(9, &listed), None);
@@ -347,14 +346,14 @@ mod tests {
     fn the_restart_keys_are_the_agents_own() {
         let answer = json!({ "jsonrpc": "2.0", "id": 1, "result": {
             "values": {}, "defaults": {},
-            "restart": ["compaction.enabled", "mcpServers", 7],
+            "restart": ["compaction.enabled", "cost", 7],
         } });
         let mut settings = Settings::default();
         assert!(settings.sent(1, GET, &json!({})));
         assert_eq!(settings.answered(1, &answer), Some(true));
         assert_eq!(
             settings.view.unwrap().restart,
-            ["compaction.enabled", "mcpServers"]
+            ["compaction.enabled", "cost"]
         );
     }
 }

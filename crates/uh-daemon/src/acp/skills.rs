@@ -67,7 +67,7 @@ pub(super) async fn handle_request(
 ) -> bool {
     let action = match method {
         LIST => Ok(Action::List),
-        SET => super::mcp::string_param(params, "path").and_then(|path| {
+        SET => super::jsonrpc::string_param(params, "path").and_then(|path| {
             let enabled = params
                 .get("enabled")
                 .and_then(Value::as_bool)
@@ -77,20 +77,20 @@ pub(super) async fn handle_request(
                 enabled,
             })
         }),
-        CREATE => super::mcp::string_param(params, "name").and_then(|name| {
+        CREATE => super::jsonrpc::string_param(params, "name").and_then(|name| {
             Ok(Action::Create {
                 name,
-                description: super::mcp::string_param(params, "description")?,
+                description: super::jsonrpc::string_param(params, "description")?,
             })
         }),
-        ADD_FOLDER => super::mcp::string_param(params, "path").map(Action::AddFolder),
-        REMOVE_FOLDER => super::mcp::string_param(params, "path").map(Action::RemoveFolder),
+        ADD_FOLDER => super::jsonrpc::string_param(params, "path").map(Action::AddFolder),
+        REMOVE_FOLDER => super::jsonrpc::string_param(params, "path").map(Action::RemoveFolder),
         _ => return false,
     };
     let action = match action {
         Ok(action) => action,
         Err(details) => {
-            let _ = tx.send(super::mcp::invalid_params(id, &details)).await;
+            let _ = tx.send(super::jsonrpc::invalid_params(id, &details)).await;
             return true;
         }
     };
@@ -112,7 +112,7 @@ pub(super) async fn handle_request(
     });
     let answer = match task.await {
         Ok(Ok(view)) => jsonrpc::response(id, &view),
-        Ok(Err(details)) => super::mcp::invalid_params(id, &details),
+        Ok(Err(details)) => super::jsonrpc::invalid_params(id, &details),
         Err(_) => jsonrpc::error_response(id, jsonrpc::INTERNAL_ERROR, "skills task failed", None),
     };
     let _ = tx.send(answer).await;

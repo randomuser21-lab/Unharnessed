@@ -20,9 +20,9 @@ fn filter_defaults_to_info_and_honours_off() {
 
 #[test]
 fn filter_longest_target_prefix_wins() {
-    let filter = Filter::parse("info,uh_core::mcp=debug");
-    assert!(filter.level_enabled(tracing::Level::DEBUG, "uh_core::mcp"));
-    assert!(filter.level_enabled(tracing::Level::DEBUG, "uh_core::mcp::manager"));
+    let filter = Filter::parse("info,uh_core::kernel=debug");
+    assert!(filter.level_enabled(tracing::Level::DEBUG, "uh_core::kernel"));
+    assert!(filter.level_enabled(tracing::Level::DEBUG, "uh_core::kernel::manager"));
     assert!(!filter.level_enabled(tracing::Level::DEBUG, "uh_core::session"));
     assert!(filter.level_enabled(tracing::Level::INFO, "uh_core::session"));
 }

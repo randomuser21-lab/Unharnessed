@@ -1,5 +1,5 @@
 //! The runtime bootstrap code injected into each kernel right after start or
-//! restore: binds the `bash` and MCP surfaces and pre-imports every
+//! restore: binds the `bash` surface and pre-imports every
 //! Python skill (from `core/tools/ipython.ts`'s `buildRlmBootstrapCode`).
 
 use super::KernelPythonSkill;
@@ -40,15 +40,15 @@ const RLM_BOOTSTRAP_HEADER_CODE: &str =
     "import asyncio\nimport os as _unharnessed_os\n\n_unharnessed_os.environ[\"NO_COLOR\"] = \"1\"";
 
 const RLM_BOOTSTRAP_RUNTIME_CODE: &str = r#"
-# The `bash` and `mcp` surfaces are bound lazily: importing `rlm` +
-# `rlm.mcp` eagerly here cost ~130 ms and ~12 MiB of fixed per-session
-# startup (the whole runtime import chain) before the model ran a single
-# cell. The stand-ins below defer that import to first use, so a session
-# that never touches `bash`/`mcp` never pays it, and one that does pays
-# it once (the import is cached in `sys.modules`). They are named
-# `_Unharnessed*` so the kernel's variable listing keeps treating them as
-# bootstrap stand-ins, never as agent-made globals (same convention as the
-# unavailable-skill stand-in below).
+# The `bash` surface is bound lazily: importing `rlm` eagerly here cost
+# ~130 ms and ~12 MiB of fixed per-session startup (the whole runtime
+# import chain) before the model ran a single cell. The stand-in below
+# defers that import to first use, so a session that never touches `bash`
+# never pays it, and one that does pays it once (the import is cached in
+# `sys.modules`). It is named `_Unharnessed*` so the kernel's variable
+# listing keeps treating it as a bootstrap stand-in, never as an
+# agent-made global (same convention as the unavailable-skill stand-in
+# below).
 class _UnharnessedBash:
     def __call__(self, *args, **kwargs):
         try:
@@ -63,13 +63,6 @@ class _UnharnessedBash:
         return _unharnessed_rlm_module.bash(*args, **kwargs)
 
 bash = _UnharnessedBash()
-
-class _UnharnessedMcp:
-    def __getattr__(self, name):
-        import rlm.mcp as mcp
-        return getattr(mcp, name)
-
-mcp = _UnharnessedMcp()
 
 # The `bg` manager: control detached background cells launched with
 # ipython(background=True). Every method is async because each one is a
@@ -102,7 +95,7 @@ bg = _UnharnessedBg()
 "#;
 
 /// The code the session injects right after kernel start/restore: binds the
-/// `bash` and MCP surfaces, imports every Python skill (wrapping
+/// `bash` surface, imports every Python skill (wrapping
 /// callable ones, replacing broken imports with a stub that raises), and —
 /// when any import failed — ends by printing
 /// [`PYTHON_SKILL_IMPORT_ERROR_REPORT_MARKER`] plus the errors as JSON so

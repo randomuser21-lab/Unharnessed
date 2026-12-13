@@ -67,7 +67,7 @@ def request(method: str, params: dict) -> dict:
 
 try:
     request("initialize", {"protocolVersion": 1, "clientCapabilities": {}})
-    session_id = request("session/new", {"cwd": cwd, "mcpServers": []})["sessionId"]
+    session_id = request("session/new", {"cwd": cwd})["sessionId"]
     request("session/prompt", {"sessionId": session_id, "prompt": [{"type": "text", "text": prompt}]})
     request("session/close", {"sessionId": session_id})
 finally:

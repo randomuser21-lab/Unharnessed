@@ -222,11 +222,11 @@ mod tests {
         );
         assert_eq!(auth.list(), Vec::<String>::new());
         auth.set(
-            "mcp:fixture-1_ok",
+            "legacy:fixture-1_ok",
             AuthCredential::ApiKey {
                 key: "sk".to_string(),
             },
         );
-        assert_eq!(auth.list(), vec!["mcp:fixture-1_ok".to_string()]);
+        assert_eq!(auth.list(), vec!["legacy:fixture-1_ok".to_string()]);
     }
 }

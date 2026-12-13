@@ -26,12 +26,12 @@
 </p>
 
 <p align="center">
-  <code>rust</code> · <code>python kernel</code> · <code>terminal</code> · <code>acp</code> · <code>mcp</code> · <code>open source</code>
+  <code>rust</code> · <code>python kernel</code> · <code>terminal</code> · <code>acp</code> · <code>open source</code>
 </p>
 
 ---
 
-Unharnessed is a coding agent harness built on one idea: **the model gets exactly one tool**, `ipython`, a persistent CPython REPL. There is no `read`, no `grep`, no `edit_file`, no `web_fetch`. Reading a file, searching a repository, patching forty call sites, starting a dev server or calling an MCP service: all of it is Python the model writes, in a kernel that stays alive for the whole session.
+Unharnessed is a coding agent harness built on one idea: **the model gets exactly one tool**, `ipython`, a persistent CPython REPL. There is no `read`, no `grep`, no `edit_file`, no `web_fetch`. Reading a file, searching a repository, patching forty call sites or starting a dev server: all of it is Python the model writes, in a kernel that stays alive for the whole session.
 
 The harness around it (Rust) does the rest of the job: the agent loop, compaction, provider retry and failover, sessions. It ships as a terminal app, a headless CLI and an [ACP](https://agentclientprotocol.com) agent. This fork is terminal-only: it has no IDE extension and no webview.
 
@@ -39,7 +39,7 @@ Run a one-shot prompt with `unharnessed -p "your prompt"` (globally installed bi
 
 Every tool execution is appended as one JSON line to `tool-usage.jsonl` in the agent directory (with arguments, duration, `ok`, error and a short output excerpt) so tool regressions can be inspected later.
 
-The harness's own lifecycle goes to `logs/harness.jsonl` in the agent directory: one JSON object per line (`ts`, `level`, `target`, `msg`, `pid`, `file`, `line`, plus the event's own fields such as `event`, `session_id`, `request_seq`, `tool`, `duration_ms`), rotated at 20 MiB to `harness.jsonl.1` … `harness.jsonl.5`. `UNHARNESSED_LOG` filters it (`off`, `error`, `warn`, `info` by default, `debug`, `trace`, or a directive list like `info,uh_core::mcp=debug`); `UNHARNESSED_LOG_DIR` writes it somewhere else. The log is file-only — the terminal UI owns the terminal — and never fatal: a read-only agent directory just leaves the harness unlogged.
+The harness's own lifecycle goes to `logs/harness.jsonl` in the agent directory: one JSON object per line (`ts`, `level`, `target`, `msg`, `pid`, `file`, `line`, plus the event's own fields such as `event`, `session_id`, `request_seq`, `tool`, `duration_ms`), rotated at 20 MiB to `harness.jsonl.1` … `harness.jsonl.5`. `UNHARNESSED_LOG` filters it (`off`, `error`, `warn`, `info` by default, `debug`, `trace`, or a directive list like `info,uh_core::session_engine=debug`); `UNHARNESSED_LOG_DIR` writes it somewhere else. The log is file-only — the terminal UI owns the terminal — and never fatal: a read-only agent directory just leaves the harness unlogged.
 
 Several `ipython` tool calls emitted in the same assistant message are coalesced into one concurrent REPL request; their outputs come back in source order as separate tool results.
 
@@ -62,7 +62,7 @@ Several `ipython` tool calls emitted in the same assistant message are coalesced
 - [Wake-ups](#wake-ups): the session starts its own turns
 - [Compaction](#compaction): the context is summarised, the kernel is not
 - [Sessions](#sessions): JSONL, resume, kernel snapshots
-- [Skills](#skills) · [`AGENTS.md`](#agentsmd--claudemd) · [MCP](#mcp-inside-the-kernel)
+- [Skills](#skills) · [`AGENTS.md`](#agentsmd--claudemd)
 - [Providers and failover](#providers-and-failover): OpenAI-compatible endpoints, API keys, local models
 - [What we left out](#what-we-left-out): no sub-agents, no memory, no permission prompts
 - [Surfaces](#surfaces): terminal, CLI, ACP
@@ -147,7 +147,7 @@ Pass `code` as a single string: one cell per call, run in the shared `__main__` 
 ```
 
 
-After it come only the dynamic parts: the pre-installed packages, the skills inventory, the MCP servers, the environment, and your `AGENTS.md`.
+After it come only the dynamic parts: the pre-installed packages, the skills inventory, the environment, and your `AGENTS.md`.
 
 ### `bash()`: async by default
 
@@ -260,13 +260,11 @@ Any single variable above 16 MiB is dropped at compaction, and the notice names 
 
 A skill is a folder with a `SKILL.md` (a name, a one-line description, then instructions). Only the name and description go into the system prompt; the model reads the file when the task matches it.
 
-**A skill with a `pyproject.toml` is a Python skill**: it's installed in the kernel venv and pre-imported, so the model calls it as a plain Python object, no tool schema involved. The four built-in skills are the kernel's API to the harness:
+**A skill with a `pyproject.toml` is a Python skill**: it's installed in the kernel venv and pre-imported, so the model calls it as a plain Python object, no tool schema involved. The two built-in skills are the kernel's API to the harness:
 
 | Skill | In the kernel | What it does |
 |---|---|---|
 | `todo` | `await todo.list()`, `.add(text)`, `.update(id, ...)`, `.complete(id)`, `.remove(id)`, `.clear()` | [Planning with a todo list](#planning-with-a-todo-list) |
-| `ledger` | `await ledger.add(kind, text)`, `.list()`, `.remove(id)` | the task ledger below |
-| `mcp` | `await mcp.search_tools(...)`, `.call_tool(...)`, ... | [MCP](#mcp-inside-the-kernel) |
 | `attach-image` | `await attach_image(*paths)` | puts images in the model's context |
 
 Skills are discovered from `~/.unharnessed/skills`, `<project>/.unharnessed/skills`, `.agents/skills` in the project and its parent directories, and the `skills` setting.
@@ -274,22 +272,6 @@ Skills are discovered from `~/.unharnessed/skills`, `<project>/.unharnessed/skil
 ### `AGENTS.md` / `CLAUDE.md`
 
 Both are discovered in the project and its parent directories and loaded into the system prompt. This is where what should always hold goes: your conventions, your commands, what to avoid. You write it, you can read it, you can delete it. 
-
-### MCP, inside the kernel
-
-MCP servers are **not** exposed as native tools: their tool schemas never fill the context. The model reaches them through the pre-imported `mcp` object, searches for the tool it needs, and gets results as Python values it can filter before reading.
-
-```python
-await mcp.search_tools("search documents")
-await mcp.call_tool("notion", "notion-search", {"query": "roadmap"})
-```
-
-```bash
-unharnessed mcp add docs --url https://example.com/mcp --bearer-token-env-var DOCS_TOKEN   # HTTP
-unharnessed mcp add fs -- npx -y @modelcontextprotocol/server-filesystem .  # stdio
-```
-
-MCP servers can also be configured in `~/.unharnessed/settings.json`.
 
 ---
 
@@ -306,9 +288,9 @@ provider-specific SDKs: the same one client speaks to every endpoint.
 The only models that exist are the ones you declare in
 `~/.unharnessed/models.toml` (parsed by `crates/uh-core/src/models/custom.rs`):
 there is no remote model catalog, no embedded model assets, no
-`models_generated.rs`, and no external MCP service catalog either: what
+`models_generated.rs`, and no external service catalog either: what
 `uh-models` used to fetch is gone. A local `~/.unharnessed/models.toml` is the
-only source of models, and the MCP servers are the ones you register.
+only source of models.
 
 ### When a provider fails
 
@@ -346,7 +328,7 @@ Every rule in a system prompt is a decision made for the model, and it sits in t
 
 ### Terminal
 
-`unharnessed`, run in a terminal with no `-p`, opens the panel full screen: the conversation with its thinking and its cells, the **kernel panel** (variables, running servers, a stop button), the model and effort menus, the saved conversations, the settings, MCP servers and skills. It is an ACP client of its own agent process. [Install](#install) it with one command.
+`unharnessed`, run in a terminal with no `-p`, opens the panel full screen: the conversation with its thinking and its cells, the **kernel panel** (variables, running servers, a stop button), the model and effort menus, the saved conversations, the settings and skills. It is an ACP client of its own agent process. [Install](#install) it with one command.
 
 ```bash
 unharnessed                       # a new conversation in this folder
@@ -403,7 +385,7 @@ They are verbs only as the first word: `unharnessed -p "my completions are broke
                                                                        │  NDJSON, stdin/stdout
                                                       ┌────────────────▼───────────────┐
                                                       │ Python kernel (uv venv)        │
-                                                      │ rlm.repl · bash · mcp · skills │
+                                                      │ rlm.repl · bash · skills       │
                                                       └────────────────────────────────┘
 ```
 
@@ -413,12 +395,12 @@ They are verbs only as the first word: `unharnessed -p "my completions are broke
 | [`crates/uh-log`](crates/uh-log) | the process-wide JSONL diagnostic sink (`<agentDir>/logs/harness.jsonl`) and the `tracing` subscriber behind it |
 | [`crates/uh-ai`](crates/uh-ai) | the OpenAI-compatible `openai-completions` client and a faux provider for tests, usage accounting, overflow detection |
 | [`crates/uh-agent`](crates/uh-agent) | the turn loop: provider stream, tool dispatch, aborts. Tool-agnostic |
-| [`crates/uh-core`](crates/uh-core) | the session engine: kernel, compaction, retry/failover, wakes, sessions, skills, MCP, system prompt |
+| [`crates/uh-core`](crates/uh-core) | the session engine: kernel, compaction, retry/failover, wakes, sessions, skills, system prompt |
 | [`crates/uh-daemon`](crates/uh-daemon) | the ACP transport and the session leases (no daemon, despite the name) |
 | [`crates/uh-tui`](crates/uh-tui) | the terminal UI: `unharnessed` in a terminal, an ACP client over its own agent process |
 | [`crates/uh-cli`](crates/uh-cli) | the `unharnessed` binary: flags, `-p` runtime, provider sign-ins |
-| [`unharnessed-runtime`](unharnessed-runtime) | the Python kernel: the REPL protocol, `bash()`, the MCP client, snapshots |
-| [`skills`](skills) | the built-in skills: `ledger`, `todo`, `mcp`, `attach-image` |
+| [`unharnessed-runtime`](unharnessed-runtime) | the Python kernel: the REPL protocol, `bash()`, snapshots |
+| [`skills`](skills) | the built-in skills: `todo`, `attach-image` |
 
 Dependencies go one way, from `uh-types` up to `uh-cli`. Each crate's README states its scope, its non-goals and its public API.
 

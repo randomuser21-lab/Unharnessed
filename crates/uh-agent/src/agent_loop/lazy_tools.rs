@@ -1,8 +1,9 @@
 //! Lazy tool schemas + `search_tools` (slice B2).
 //!
 //! Inlining every tool's full JSON Schema into each request is the dominant
-//! per-request token cost once a session wires MCP servers: a single tool
-//! schema runs ~129-356 tokens, and one server can expose dozens of tools.
+//! per-request token cost once a session wires external tool integrations: a
+//! single tool schema runs ~129-356 tokens, and one integration can expose
+//! dozens of tools.
 //! Most of those schemas are never exercised in a given turn, yet they are
 //! re-sent (and re-cached) on every call.
 //!

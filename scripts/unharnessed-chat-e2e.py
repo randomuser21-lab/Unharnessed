@@ -111,10 +111,10 @@ class Agent:
         self.initialized = self.request("initialize", {"protocolVersion": 1, "clientCapabilities": {}})
         self.session_id = None
         if load:
-            self.loaded = self.request("session/load", {"sessionId": load, "cwd": str(self.work), "mcpServers": []})
+            self.loaded = self.request("session/load", {"sessionId": load, "cwd": str(self.work)})
             self.session_id = load
         elif session:
-            answer = self.request("session/new", {"cwd": str(self.work), "mcpServers": []})
+            answer = self.request("session/new", {"cwd": str(self.work)})
             self.session_id = answer["result"]["sessionId"]
 
     def _log(self, arrow, frame):
@@ -575,7 +575,7 @@ def scenario_history():
           error_details(answer).startswith("This is the conversation in progress"), answer)
 
     third = Agent("history-third", [], home="history", session=False)
-    answer = third.request("session/load", {"sessionId": session_id, "cwd": str(third.work), "mcpServers": []})
+    answer = third.request("session/load", {"sessionId": session_id, "cwd": str(third.work)})
     check("load: only the session the process resumed", error_details(answer).startswith("This process holds"),
           answer)
     answer = third.request("_unharnessed/sessions/delete", {"sessionId": session_id})

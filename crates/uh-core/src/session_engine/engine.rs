@@ -38,8 +38,7 @@ pub struct SessionEngineConfig {
     pub additional_skill_paths: Vec<String>,
     /// Extra prompt-template paths.
     pub additional_prompt_paths: Vec<String>,
-    /// Force-exclude patterns for built-in skills (e.g. unauthenticated
-    /// integrations); the MCP manager seam.
+    /// Force-exclude patterns for built-in skills.
     pub extra_builtin_skill_overrides: Vec<String>,
     /// The full registry model (input modalities for `model.info`); the
     /// engine derives minimal facts from `model` when absent.
@@ -58,11 +57,6 @@ pub struct SessionEngineConfig {
     /// surface on the next `ensure()`), and the lazy first-call start
     /// stays intact.
     pub prewarm_ipython_kernel: Option<bool>,
-    /// An externally owned MCP manager (the daemon worker's session store):
-    /// the engine adopts it instead of building its own, so ACP-admitted
-    /// servers reach the prompt's MCP gating through the same store the
-    /// `replace_acp_mcp_servers` command writes.
-    pub mcp_manager: Option<std::sync::Arc<std::sync::Mutex<crate::mcp::McpManager>>>,
     /// The image-model routing host seam (TS agent-session's settings +
     /// registry reads at dispatch): the headless surfaces install theirs;
     /// the daemon worker stays `None` because its turn dispatch owns
@@ -85,12 +79,6 @@ pub struct SessionEngine {
     /// The same shared todo driver the kernel `todo.*` handlers reach, so
     /// rewinds can adopt the plan of the branch they switch to.
     pub todo_driver: std::sync::Arc<tokio::sync::Mutex<crate::todos::TodoDriver>>,
-    /// The session's MCP manager: host-side auth gating and the source the
-    /// `mcp.*` kernel host handlers (config/refresh) resolve against. The
-    /// daemon's `replace_acp_mcp_servers` wire command reaches it through
-    /// this field (shared handle: the daemon worker and the engine gate
-    /// prompts through one store).
-    pub mcp_manager: std::sync::Arc<std::sync::Mutex<crate::mcp::McpManager>>,
     /// The session's kernel provisioner. The engine is the STRONG owner on
     /// purpose: the `ipython` tool on the agent and the compaction
     /// kernel-state probe on the session hold weak references, because the

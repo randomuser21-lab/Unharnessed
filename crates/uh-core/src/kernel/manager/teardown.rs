@@ -33,8 +33,8 @@ impl Inner {
                 return false;
             }
         }
-        // Protocol shutdown first: the runtime closes MCP servers and kills
-        // live bash() process groups a bare hard-kill would leak.
+        // Protocol shutdown first: the runtime kills live bash() process
+        // groups a bare hard-kill would leak.
         let protocol_shutdown_available = lock(&self.guarded).state == KernelState::Running;
         {
             let mut g = lock(&self.guarded);
@@ -147,7 +147,7 @@ impl Inner {
                 *stdin = None;
             }
             let pid = child.pid;
-            // Detached descendants (MCP servers run in their own session)
+            // Detached descendants (a child in its own session)
             // leave the kernel's process group and are not journaled, so the
             // kernel's kill below would orphan them: reap them first.
             kill_descendants(pid);
@@ -178,7 +178,7 @@ fn kill_process(pid: i32, signal: Signal) -> bool {
 }
 
 /// Kill every live descendant of the kernel before the kernel itself is
-/// killed. A child that detached into its own session (an MCP server) is
+/// killed. A child that detached into its own session is
 /// outside the kernel's process group and not in the `bash()` orphan journal,
 /// so nothing else would reap it: it would outlive the kernel as an orphan.
 fn kill_descendants(root: i32) {

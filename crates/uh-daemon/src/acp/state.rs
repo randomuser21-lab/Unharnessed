@@ -57,15 +57,6 @@ pub(crate) struct AcpModeState {
     /// the settings default): the live target carries it clamped to the
     /// current model.
     pub(super) service_tier: Arc<Mutex<uh_types::ai::ServiceTier>>,
-    /// Session-scoped MCP servers live on the connection, exactly like the
-    /// TS process-lifetime manager: one owner id fences them and
-    /// `session/close` releases. Shared with the engine's prompt gating.
-    pub(super) mcp: Arc<std::sync::Mutex<uh_core::mcp::McpManager>>,
-    pub(super) mcp_owner_id: Arc<String>,
-    /// The names admitted on this connection. A std mutex: the lock is never
-    /// held across an await, so the release can run from a drop guard (an
-    /// async mutex could not be taken there).
-    pub(super) mcp_server_names: Arc<std::sync::Mutex<Vec<String>>>,
     /// The session file's runtime lease, released by `session/close` and
     /// re-taken before a replacement session is admitted.
     pub(super) session_lease: Arc<std::sync::Mutex<AcpSessionLease>>,

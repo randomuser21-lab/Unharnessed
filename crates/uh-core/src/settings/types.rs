@@ -203,7 +203,6 @@ pub struct Settings {
     /// input. Default: none - image turns on a text-only model fail with
     /// a configuration hint instead of silently dropping the images.
     pub image_model: Option<String>,
-    pub mcp_servers: Option<serde_json::Map<String, serde_json::Value>>,
     pub skills: Option<Vec<String>>,
     pub prompts: Option<Vec<String>>,
     pub enable_skill_commands: Option<bool>,

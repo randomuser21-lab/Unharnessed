@@ -29,7 +29,7 @@ fn acp_threshold_auto_compaction_publishes_the_compaction_meta() {
     );
     let init = client.request("initialize", &initialize_params());
     let _ = client.wait_response(init, TIMEOUT);
-    let new = client.request("session/new", &json!({ "mcpServers": [] }));
+    let new = client.request("session/new", &json!({}));
     let (new_response, _) = client.wait_response(new, TIMEOUT);
     let session_id = new_response["result"]["sessionId"]
         .as_str()
@@ -103,7 +103,7 @@ fn acp_overflow_recovery_compacts_and_retries_the_turn() {
         spawn_with_compaction_settings(&["--mode", "acp", "--no-session"], &script, 1, 10);
     let init = client.request("initialize", &initialize_params());
     let _ = client.wait_response(init, TIMEOUT);
-    let new = client.request("session/new", &json!({ "mcpServers": [] }));
+    let new = client.request("session/new", &json!({}));
     let (new_response, _) = client.wait_response(new, TIMEOUT);
     let session_id = new_response["result"]["sessionId"]
         .as_str()

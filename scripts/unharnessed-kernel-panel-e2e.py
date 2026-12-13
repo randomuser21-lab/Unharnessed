@@ -152,7 +152,7 @@ def until(predicate, seconds):
 script = json.dumps({"responses": RESPONSES})
 launch("kernel_panel", dict(ENV, UNHARNESSED_FAUX_SCRIPT=script), f"UNHARNESSED_FAUX_SCRIPT='{script}'")
 wait(send("initialize", {"protocolVersion": 1, "clientCapabilities": {}}))
-session = wait(send("session/new", {"cwd": str(WORK), "mcpServers": []}))["result"]["sessionId"]
+session = wait(send("session/new", {"cwd": str(WORK)}))["result"]["sessionId"]
 wait(send("session/prompt", {"sessionId": session, "prompt": [{"type": "text", "text": "go"}]}))
 
 # The variables, in the order the cell made them.
@@ -236,7 +236,7 @@ PREWARM_HOME = OUT / "home-prewarm"
 launch("kernel_panel_prewarm", dict(ENV, HOME=str(PREWARM_HOME), UNHARNESSED_AGENT_DIR=str(PREWARM_HOME / "agent"),
                                     UNHARNESSED_OFFLINE="1"), "UNHARNESSED_OFFLINE=1 (offline API key)")
 wait(send("initialize", {"protocolVersion": 1, "clientCapabilities": {}}))
-session = wait(send("session/new", {"cwd": str(WORK), "mcpServers": []}))["result"]["sessionId"]
+session = wait(send("session/new", {"cwd": str(WORK)}))["result"]["sessionId"]
 heard = until(lambda: changed("commands") or changed("variables"), 90)
 check("the panel hears a kernel that started before the session", heard,
       "no _unharnessed/kernel/changed within 90 s")

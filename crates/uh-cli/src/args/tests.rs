@@ -165,7 +165,7 @@ fn clap_value_forms_and_multi_char_shorts() {
     // A word where the command takes none is an argument, not an option:
     // "Unknown option: extra" sent the user looking for a flag nobody typed.
     assert_eq!(
-        last_error(&parse(&["mcp", "list", "extra"])),
+        last_error(&parse(&["man", "extra"])),
         "Unexpected argument: extra"
     );
 }

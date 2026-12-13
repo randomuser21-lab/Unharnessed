@@ -22,9 +22,6 @@ fn acp_initialize_matches_the_ts_golden() {
         capabilities["sessionCapabilities"],
         json!({ "close": {}, "list": {} })
     );
-    // ACP MCP server admission is served, so the TS `mcpCapabilities`
-    // flag (http support) is advertised.
-    assert_eq!(capabilities["mcpCapabilities"], json!({ "http": true }));
     let info = &result["agentInfo"];
     assert_eq!(info["name"], "unharnessed");
     assert_eq!(info["title"], "Unharnessed");
@@ -56,17 +53,5 @@ fn acp_initialize_with_string_protocol_version_is_invalid_params() {
     assert_eq!(
         response["error"]["data"]["protocolVersion"]["_errors"][0],
         "Invalid input: expected number, received string"
-    );
-}
-
-#[test]
-fn acp_initialize_advertises_mcp_capabilities() {
-    let script = json!({ "responses": ["unused"] });
-    let mut client = AcpChild::spawn(&["--mode", "acp", "--no-session"], &script);
-    let init = client.request("initialize", &initialize_params());
-    let (response, _) = client.wait_response(init, TIMEOUT);
-    assert_eq!(
-        response["result"]["agentCapabilities"]["mcpCapabilities"],
-        json!({ "http": true })
     );
 }

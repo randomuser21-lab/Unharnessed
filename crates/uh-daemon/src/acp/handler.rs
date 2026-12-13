@@ -25,8 +25,8 @@ use super::same_cwd;
 use super::session::AcpSession;
 use super::types::{initialize_result, session_id_params, AcpSessionUpdate, NewSessionParams};
 use super::{
-    commands, history, in_process_config, internal_error, jsonrpc, kernel, mcp, meta, producer,
-    prompt, providers, rewind, settings, skills, steer, AcpModeState, ConnectionState, SessionEntry,
+    commands, history, in_process_config, internal_error, jsonrpc, kernel, meta, producer, prompt,
+    providers, rewind, settings, skills, steer, AcpModeState, ConnectionState, SessionEntry,
 };
 
 /// The SDK dispatch handler: every incoming frame the official
@@ -484,28 +484,10 @@ async fn session_new(
     let params = match NewSessionParams::parse(&params) {
         Ok(params) => params,
         Err(details) => {
-            let _ = tx.send(mcp::invalid_params_reason(id, &details)).await;
+            let _ = tx.send(jsonrpc::invalid_params_reason(id, &details)).await;
             return Err(());
         }
     };
-    // MCP admission precedes everything else in the session identity: a
-    // rejected server list fails the request with the raw error payload.
-    // The zod-shaped filter drops schema-invalid entries silently (SDK
-    // `vecSkipError`); validation errors are `invalid params` with a
-    // `reason`, admission failures internal errors with `details`.
-    if let Err(mut response) = mcp::admit_session_servers(&params.mcp_servers, mode) {
-        if let Value::Object(_) = &response {
-            if let Some(id_slot) = response.get_mut("id") {
-                *id_slot = id.clone();
-            }
-        }
-        let _ = tx.send(response).await;
-        return Err(());
-    }
-    // Past admission, every failing exit (and a cancelled future) must
-    // release the servers: the guard is disarmed only once the session owns
-    // them.
-    let servers = mcp::SessionServersGuard::new(mode);
     // Before subscribing anything to the engine, take back the file lease
     // `session/close` released: this connection keeps the same backing
     // session and must not admit a second writer over a live foreign hold.
@@ -568,8 +550,6 @@ async fn session_new(
             ..Default::default()
         }),
     });
-    // The session owns the servers from here on.
-    servers.disarm();
     Ok((
         SessionEntry {
             session,
@@ -636,13 +616,6 @@ async fn handle_session_close(
         entry.session.abort_auto_compaction();
         entry.session.agent().abort();
         entry.session.agent().clear_all_queues();
-        // Release the session's MCP servers before the first await that can
-        // stall: the timeout path never reaches the rest of this block, so a
-        // release in the tail would leak the servers of a close that timed
-        // out. The abort above is only requested, not awaited: a call that
-        // already started keeps the config it captured, but the aborted
-        // agent starts no new MCP call past here.
-        mcp::release_session_servers(&mode);
         entry.session.agent().wait_for_idle().await;
         // The cancelled prompt resolves before the close response: the
         // turn task is awaited first and its frames already sit in the
@@ -768,21 +741,16 @@ mod tests {
             std::time::Duration::from_millis(50);
     }
 
-    fn stdio(name: &str) -> Value {
-        json!({ "name": name, "type": "stdio", "command": "cat", "args": [], "env": [] })
-    }
-
     fn faux_lock() -> std::sync::MutexGuard<'static, ()> {
         crate::FAUX_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Admission happens before the lease is taken back: a refused lease
-    /// must release the servers it admitted, not leave them configured on
-    /// the connection.
+    /// The lease is taken back before the session is assembled: a refused
+    /// reacquisition fails `session/new` instead of joining the live writer.
     #[tokio::test]
-    async fn a_failed_lease_reacquire_releases_the_admitted_mcp_servers() {
+    async fn a_failed_lease_reacquire_fails_the_session() {
         let _faux = faux_lock();
         let bed = AcpBed::new(
             json!({ "responses": [{ "text": "unused" }] }),
@@ -806,27 +774,14 @@ mod tests {
             held: None,
             ..Default::default()
         };
-        let result = session_new(
-            &json!(1),
-            json!({ "mcpServers": [stdio("capture")] }),
-            &mode,
-            bed.tx().clone(),
-            None,
-        )
-        .await;
-        assert!(result.is_err(), "the refused lease fails the admission");
-        assert!(
-            mode.mcp.lock().unwrap().get_acp_servers().is_empty(),
-            "a refused session releases its servers"
-        );
-        assert!(mode.mcp_server_names.lock().unwrap().is_empty());
+        let result = session_new(&json!(1), json!({}), &mode, bed.tx().clone(), None).await;
+        assert!(result.is_err(), "the refused lease fails the session");
     }
 
-    /// `session/close` releases the servers before the first await that can
-    /// stall, so a teardown that times out still releases them. Holds the
-    /// config queue to force the timeout (the bounded teardown).
+    /// `session/close` is bounded: a teardown that stalls must still answer.
+    /// Holds the config queue to force the timeout (the bounded teardown).
     #[tokio::test]
-    async fn a_timed_out_close_teardown_releases_the_mcp_servers() {
+    async fn a_timed_out_close_teardown_still_answers() {
         let _faux = faux_lock();
         let bed = AcpBed::new(
             json!({ "responses": [{ "text": "unused" }] }),
@@ -836,10 +791,8 @@ mod tests {
         )
         .await;
         let mode = bed.mode().clone();
-        super::super::mcp::admit_session_servers(&[stdio("capture")], &mode).unwrap();
-        assert_eq!(mode.mcp.lock().unwrap().get_acp_servers().len(), 1);
-        // Teardown reaches the config queue after the release: holding it
-        // pushes the bounded teardown past its deadline.
+        // Teardown reaches the config queue: holding it pushes the bounded
+        // teardown past its deadline.
         let config = mode.config_queue.lock().await;
         let start = std::time::Instant::now();
         handle_session_close(
@@ -857,10 +810,6 @@ mod tests {
             start.elapsed() >= TEARDOWN_TIMEOUT,
             "the teardown timeout was not taken: {:?}",
             start.elapsed()
-        );
-        assert!(
-            mode.mcp.lock().unwrap().get_acp_servers().is_empty(),
-            "a timed-out teardown releases the servers"
         );
         drop(config);
     }
@@ -939,14 +888,7 @@ mod tests {
         // A replacement session must not join the possibly-live writer under
         // the stale hold: the admission refuses it, naming the abandoned
         // writer.
-        let replacement = session_new(
-            &json!(100),
-            json!({ "mcpServers": [stdio("capture")] }),
-            &mode,
-            bed.tx().clone(),
-            None,
-        )
-        .await;
+        let replacement = session_new(&json!(100), json!({}), &mode, bed.tx().clone(), None).await;
         assert!(
             replacement.is_err(),
             "an abandoned lease refuses a replacement session"
@@ -968,38 +910,5 @@ mod tests {
         )
         .await
         .expect("the released run settles");
-    }
-
-    /// `SessionServersGuard` releases the servers it admitted when it drops,
-    /// and keeps them when the session was admitted (`disarm`): the two paths
-    /// the explicit error test does not exercise.
-    #[tokio::test]
-    async fn the_servers_guard_releases_on_drop_and_keeps_after_disarm() {
-        let _faux = faux_lock();
-        let bed = AcpBed::new(
-            json!({ "responses": [{ "text": "unused" }] }),
-            1,
-            10,
-            BedPersistence::None,
-        )
-        .await;
-        let mode = bed.mode().clone();
-        super::super::mcp::admit_session_servers(&[stdio("capture")], &mode).unwrap();
-        assert_eq!(mode.mcp.lock().unwrap().get_acp_servers().len(), 1);
-        drop(super::super::mcp::SessionServersGuard::new(&mode));
-        assert!(
-            mode.mcp.lock().unwrap().get_acp_servers().is_empty(),
-            "a dropped guard releases its servers"
-        );
-        assert!(mode.mcp_server_names.lock().unwrap().is_empty());
-
-        super::super::mcp::admit_session_servers(&[stdio("capture")], &mode).unwrap();
-        super::super::mcp::SessionServersGuard::new(&mode).disarm();
-        assert_eq!(
-            mode.mcp.lock().unwrap().get_acp_servers().len(),
-            1,
-            "a disarmed guard keeps the admitted servers"
-        );
-        super::super::mcp::release_session_servers(&mode);
     }
 }

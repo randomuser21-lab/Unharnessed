@@ -3,9 +3,8 @@
 use serde::{Deserialize, Serialize};
 
 /// The only credential shape this build issues or accepts: an API key
-/// (`openai-completions` configuration). The former `oauth` and
-/// `mcp_static_token` variants were removed (MCP OAuth removed; see
-/// `AuthStorageData::credential` for how legacy entries are handled).
+/// (`openai-completions` configuration). Every other variant was removed;
+/// see `AuthStorageData::credential` for how legacy entries are handled.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AuthCredential {
@@ -28,11 +27,11 @@ impl std::fmt::Debug for AuthCredential {
 
 /// In-memory credential snapshot: provider id -> credential. This is
 /// no longer read from any file (the `auth.json` store is deleted);
-/// entries that are not API-key credentials (legacy `oauth` /
-/// `mcp_static_token` shapes from earlier builds, or otherwise
-/// unrecognised) are ignored by [`AuthStorageData::credential`] with a
-/// one-time-per-provider warning, and removed credential shapes are
-/// never silently submitted as a credential.
+/// entries that are not API-key credentials (shapes from earlier builds,
+/// or otherwise unrecognised) are ignored by
+/// [`AuthStorageData::credential`] with a one-time-per-provider warning,
+/// and removed credential shapes are never silently submitted as a
+/// credential.
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct AuthStorageData(pub serde_json::Map<String, serde_json::Value>);
 
@@ -56,8 +55,7 @@ impl AuthStorageData {
     #[must_use]
     pub fn credential(&self, provider: &str) -> Option<AuthCredential> {
         // Warn once per provider per process: a legacy snapshot full of
-        // removed `oauth` / `mcp_static_token` entries must not spam the log
-        // on every lookup.
+        // removed credential shapes must not spam the log on every lookup.
         static WARNED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
             std::sync::OnceLock::new();
         let value = self.0.get(provider)?;
@@ -73,7 +71,7 @@ impl AuthStorageData {
             tracing::warn!(
                 event = "auth_legacy_credential_ignored",
                 provider = provider,
-                "ignoring stored credential that is not an api_key (legacy oauth/mcp_static_token entries are no longer accepted)"
+                "ignoring stored credential that is not an api_key (legacy credential entries are no longer accepted)"
             );
         }
         None
@@ -133,7 +131,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_oauth_and_mcp_static_token_entries_are_ignored_not_accepted() {
+    fn legacy_non_api_key_entries_are_ignored_not_accepted() {
         // How it can fail: a legacy entry is silently accepted as a
         // credential (OAuth access token submitted as a key), or its
         // presence breaks startup instead of being skipped.
@@ -142,14 +140,14 @@ mod tests {
         )
         .is_err());
         assert!(serde_json::from_value::<AuthCredential>(
-            serde_json::json!({ "type": "mcp_static_token", "bearer": "tok" })
+            serde_json::json!({ "type": "static_token", "bearer": "tok" })
         )
         .is_err());
         let data = AuthStorageData(
             serde_json::json!({
                 "openai": { "type": "api_key", "key": "sk" },
                 "legacy": { "type": "oauth", "access": "a", "refresh": "r", "expires": 123 },
-                "mcp:fixture": { "type": "mcp_static_token", "bearer": "tok" }
+                "legacy:fixture": { "type": "static_token", "bearer": "tok" }
             })
             .as_object()
             .cloned()
@@ -160,7 +158,7 @@ mod tests {
             Some(AuthCredential::ApiKey { .. })
         ));
         assert_eq!(data.credential("legacy"), None);
-        assert_eq!(data.credential("mcp:fixture"), None);
+        assert_eq!(data.credential("legacy:fixture"), None);
         // The raw document still round-trips (the entries are skipped at
         // read time, not a load error).
         assert_eq!(data.keys().len(), 3);

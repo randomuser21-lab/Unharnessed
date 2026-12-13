@@ -130,7 +130,7 @@ def first(case, cell):
     work.mkdir(parents=True, exist_ok=True)
     agent = Agent(f"{case}-first", work, cell)
     agent.wait(agent.send("initialize", {"protocolVersion": 1, "clientCapabilities": {}}))
-    session = agent.wait(agent.send("session/new", {"cwd": str(work), "mcpServers": []}))["result"]["sessionId"]
+    session = agent.wait(agent.send("session/new", {"cwd": str(work)}))["result"]["sessionId"]
     agent.wait(agent.send("session/prompt", {"sessionId": session, "prompt": [{"type": "text", "text": "go"}]}))
     agent.close(session)
     check(f"{case}: a new session tells of no revive", agent.restored() == [], f"{agent.restored()}")
@@ -146,7 +146,7 @@ def resumed(case, work, session, wait_before_load=0.0):
     # The kernel revives at startup: given time, before the session opens.
     time.sleep(wait_before_load)
     agent.wait(agent.send("initialize", {"protocolVersion": 1, "clientCapabilities": {}}))
-    load = agent.send("session/load", {"sessionId": session, "cwd": str(work), "mcpServers": []})
+    load = agent.send("session/load", {"sessionId": session, "cwd": str(work)})
     answer = agent.wait(load)
     check(f"{case}: the session loads", "result" in answer, f"{answer}")
     agent.listen(90, until=agent.restored)

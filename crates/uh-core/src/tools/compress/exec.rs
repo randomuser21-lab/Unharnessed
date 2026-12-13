@@ -693,7 +693,10 @@ mod tests {
         assert_eq!(block.tier(), 0);
         assert_eq!(block.direct_coverage().len(), 2);
         assert!(
-            block.direct_coverage().iter().all(|id| !id.starts_with('m')),
+            block
+                .direct_coverage()
+                .iter()
+                .all(|id| !id.starts_with('m')),
             "entry ids, not refs: {:?}",
             block.direct_coverage()
         );

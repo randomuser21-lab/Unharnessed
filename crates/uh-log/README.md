@@ -15,7 +15,7 @@ The process-wide diagnostic log: one JSONL sink every crate writes to through
   `file`, `line`; the event's own fields follow. Span ends carry `ts`,
   `event: "span_end"`, `name`, `duration_ms` and the span's fields.
 - `UNHARNESSED_LOG`: `off`, `error`, `warn`, `info` (default), `debug`,
-  `trace`, or a directive list (`info,uh_core::mcp=debug`, longest target
+  `trace`, or a directive list (`info,uh_core::session_engine=debug`, longest target
   prefix wins, last directive for a target wins). A directive is rejected and
   reported in the log when it cannot be used. `UNHARNESSED_LOG_DIR`: the log
   directory instead of `<agentDir>/logs`.

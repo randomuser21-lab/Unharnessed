@@ -342,7 +342,7 @@ impl Session {
     }
 
     pub(super) fn open_session(&mut self, saved: Option<&str>) {
-        let mut params = json!({ "cwd": self.start.cwd, "mcpServers": [] });
+        let mut params = json!({ "cwd": self.start.cwd });
         let method = match saved {
             Some(id) => {
                 params["sessionId"] = json!(id);

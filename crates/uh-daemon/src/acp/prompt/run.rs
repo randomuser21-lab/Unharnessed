@@ -304,9 +304,7 @@ pub(super) async fn run_prompt_turn(
                     )
                     .await;
                     session.producer().finish_prompt(turn_id).await;
-                    answer
-                        .answer_with(|id| internal_error(id, &failure))
-                        .await;
+                    answer.answer_with(|id| internal_error(id, &failure)).await;
                     clear_prompt_slot(&state, &session, &session_id, generation).await;
                     return;
                 }
@@ -341,9 +339,7 @@ pub(super) async fn run_prompt_turn(
             )
             .await;
             session.producer().finish_prompt(turn_id).await;
-            answer
-                .answer_with(|id| internal_error(id, &failure))
-                .await;
+            answer.answer_with(|id| internal_error(id, &failure)).await;
             clear_prompt_slot(&state, &session, &session_id, generation).await;
             return;
         }

@@ -118,11 +118,11 @@ class Agent:
 
     def open(self, work):
         self.wait(self.send("initialize", {"protocolVersion": 1, "clientCapabilities": {}}))
-        return self.wait(self.send("session/new", {"cwd": str(work), "mcpServers": []}))
+        return self.wait(self.send("session/new", {"cwd": str(work)}))
 
     def load(self, work, session):
         self.wait(self.send("initialize", {"protocolVersion": 1, "clientCapabilities": {}}))
-        return self.wait(self.send("session/load", {"sessionId": session, "cwd": str(work), "mcpServers": []}))
+        return self.wait(self.send("session/load", {"sessionId": session, "cwd": str(work)}))
 
     def prompt(self, session, text="go", wait=True):
         request = self.send("session/prompt", {"sessionId": session, "prompt": [{"type": "text", "text": text}]})
@@ -232,7 +232,7 @@ def host_gone(name):
                 return frame
 
     ask(1, "initialize", {"protocolVersion": 1, "clientCapabilities": {}})
-    session = ask(2, "session/new", {"cwd": str(work), "mcpServers": []})["result"]["sessionId"]
+    session = ask(2, "session/new", {"cwd": str(work)})["result"]["sessionId"]
     ask(3, "session/prompt", {"sessionId": session, "prompt": [{"type": "text", "text": "go"}]})
     time.sleep(4)
     ask(4, "session/prompt", {"sessionId": session, "prompt": [{"type": "text", "text": "go"}]})

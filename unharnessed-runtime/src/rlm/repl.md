@@ -92,8 +92,8 @@ the runtime first flushes a final best-effort snapshot (see `Shutdown`).
   adds `saved`, `skipped`, `pruned`, `bytes`, and `background` (a task, loop
   callback or thread a cell started may still change the namespace, so the
   host must not reuse this snapshot later); a restore `done` adds `restored`,
-  `failed`; a `list_names` `done` adds `names`; an `mcp_status` `done` adds
-  `connections`; a failed snapshot/restore adds `reason`. An `execute` `done`
+  `failed`; a `list_names` `done` adds `names`; a failed snapshot/restore
+  adds `reason`. An `execute` `done`
   also carries an optional `resource` object when `UH_RESOURCE_STATS=1` (see
   the `Resource stats` section below).
   Bash activity `done` carries `activities` (list), or `activityId` plus `tail`
@@ -235,7 +235,7 @@ the same API.
 `snapshot` serializes the user namespace one name at a time with `dill`
 (recurse mode), or with `cloudpickle` for large builtin containers of atoms:
 `_`-prefixed names and
-`{rlm, mcp, bash, bg, asyncio, In, Out, get_ipython, exit, quit, open}` are
+`{rlm, bash, bg, asyncio, In, Out, get_ipython, exit, quit, open}` are
 always skipped; a name whose pickle exceeds `max_variable_bytes` or would push
 the total over `max_bytes` is skipped and reported (`skipped` rows are
 `{name, reason}`). With `prune_oversized`,
@@ -279,8 +279,7 @@ top-level names under the same filter the snapshot applies.
 
 ## Shutdown
 
-`shutdown` (or stdin EOF) closes MCP children, kills live `rlm.bash` child
-process groups, replies `done` (when the request carried an id), stops the
+`shutdown` (or stdin EOF) kills live `rlm.bash` child process groups, replies `done` (when the request carried an id), stops the
 loop, and exits 0. EOF additionally flushes the current namespace to the
 last committed snapshot target (best effort, atomically staged, and only when
 this process already committed a snapshot) so a host that died without a

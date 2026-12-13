@@ -124,7 +124,7 @@ fn man_command(rest: &[String]) -> Result<i32, String> {
 /// How to run a subcommand, in the man page's SUBCOMMANDS section.
 ///
 /// `clap_mangen` renders each entry as a reference to a manual page of its own
-/// (`unharnessed\-mcp(1)`), but this ships one page: `man unharnessed-mcp`
+/// (`unharnessed\-model(1)`), but this ships one page: `man unharnessed-model`
 /// finds nothing. Each such entry is rewritten to the command a reader can
 /// actually type, which is what the section means.
 fn typed_commands(page: &str) -> String {

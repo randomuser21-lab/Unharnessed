@@ -857,11 +857,11 @@ mod tests {
 
     /// A branch of `m00001..` entries, all `tokens` big, plus covered ids.
     /// A message target, for the grammar cases: the ids here are all refs.
-fn msg(value: u32) -> Target {
-    Target::Msg(MsgRef(value))
-}
+    fn msg(value: u32) -> Target {
+        Target::Msg(MsgRef(value))
+    }
 
-fn branch(count: u32, tokens: u32, covered: &[u32]) -> Branch {
+    fn branch(count: u32, tokens: u32, covered: &[u32]) -> Branch {
         let entries = (1..=count)
             .map(|value| BranchEntry {
                 id: format!("m{value:05}"),
@@ -1000,7 +1000,11 @@ fn branch(count: u32, tokens: u32, covered: &[u32]) -> Branch {
                 Err(PlanError::Syntax {
                     item: bad.to_string(),
                     detail: Syntax::BlockRef {
-                        found: bad.split(['\u{2013}', '-']).next().unwrap_or(bad).to_string()
+                        found: bad
+                            .split(['\u{2013}', '-'])
+                            .next()
+                            .unwrap_or(bad)
+                            .to_string()
                     },
                 }),
                 "request {bad:?}"

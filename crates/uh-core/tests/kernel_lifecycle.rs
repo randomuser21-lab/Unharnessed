@@ -221,7 +221,7 @@ async fn rlm_bootstrap_injects_the_kernel_surface() {
     };
     let manager = started_manager(options).await;
 
-    let result = execute(&manager, "callable(bash) and callable(mcp.call_tool)").await;
+    let result = execute(&manager, "callable(bash) and callable(bg.list)").await;
     assert_eq!(
         result.status,
         ExecuteStatus::Ok,
@@ -230,7 +230,7 @@ async fn rlm_bootstrap_injects_the_kernel_surface() {
     assert_eq!(
         result.result.as_deref(),
         Some("True"),
-        "bash/mcp must be usable"
+        "bash/bg must be usable"
     );
 
     manager

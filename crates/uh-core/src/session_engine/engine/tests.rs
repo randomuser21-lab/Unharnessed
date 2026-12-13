@@ -1,5 +1,5 @@
 //! The engine unit battery: the scripted tool loop,
-//! the MCP-gating unlock, and the ipython tool
+//! the tool-surface unlock, and the ipython tool
 //! registration.
 use super::*;
 use crate::session_engine::tool_bridge::{bridge_tool, ToolDefinitionBridge};
@@ -60,7 +60,6 @@ async fn engine_runs_tool_loop_and_persists() {
         image_model_router: None,
         cwd: cwd.clone(),
         agent_dir: tmp.path().join("agent"),
-        mcp_manager: None,
         model: Some(model),
         thinking_level: None,
         stream_fn: Some(provider.stream_fn()),

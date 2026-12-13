@@ -73,7 +73,6 @@ const DYNAMIC_ONLY_MARKERS: &[&str] = &[
     "Conversation log:",
     "Current date:",
     "<available_skills>",
-    "Enabled generic MCP servers:",
     "# Project Context",
     "# Additional Guidance",
     "Pre-installed Python packages:",
@@ -106,7 +105,6 @@ fn cached_prefix_is_stable_across_sessions() {
 
     options.cwd = "/completely/different".into();
     options.messages_path = None;
-    options.generic_mcp_servers = vec!["slack".into(), "github".into()];
     options.context_files = vec![("AGENTS.md".into(), "Never commit main.".into())];
     options.prompt_guidelines = Some(vec!["prefer tabs".into()]);
     let second = system_prompt_breakdown(&options);
@@ -131,7 +129,6 @@ fn cached_prefix_is_stable_across_sessions() {
     assert!(first_tail.contains("Pre-installed Python packages:"));
     let second_tail = &second.assembled[second.cached_prefix_len..];
     assert!(second_tail.contains("/completely/different"));
-    assert!(second_tail.contains("Enabled generic MCP servers: `github`, `slack`."));
     assert!(second_tail.contains("# Project Context"));
     assert!(second_tail.contains("# Additional Guidance"));
 
@@ -157,12 +154,7 @@ fn cached_prefix_is_stable_across_sessions() {
 /// Host-request types that are host-internal plumbing, not model-facing
 /// programmatic tools (the prompt must not document them). `bash.*` are the
 /// kernel's own detached-completion notices (`bash.py`).
-const INTERNAL_HOST_REQUESTS: &[&str] = &[
-    "model.info",
-    "mcp.config",
-    "bash.completed",
-    "bash.consumed",
-];
+const INTERNAL_HOST_REQUESTS: &[&str] = &["model.info", "bash.completed", "bash.consumed"];
 
 /// Map one registered host-request type to the prompt token that documents
 /// it. `None` when the request is host-internal.
@@ -172,16 +164,6 @@ fn prompt_token_for_host_request(request: &str) -> Option<String> {
     }
     Some(request.to_string())
 }
-
-/// Kernel-side programmatic tools implemented by the vendored
-/// `unharnessed-runtime` package (generic MCP calls). Update together with
-/// the runtime sidecar.
-const KERNEL_LOCAL_TOKENS: &[&str] = &[
-    "mcp.list_tools",
-    "mcp.call_tool",
-    "mcp.search_tools",
-    "mcp.describe_tool",
-];
 
 /// A host-request type literal: lowercase dotted name (`rlm.collect`).
 fn is_request_type_literal(literal: &str) -> bool {
@@ -268,8 +250,8 @@ fn all_string_literals(text: &str) -> Vec<String> {
     literals
 }
 
-/// Kernel-bound REPL names from the real bootstrap code (`rlm`, `bash`,
-/// `mcp`), derived from `build_rlm_bootstrap_code`.
+/// Kernel-bound REPL names from the real bootstrap code (`rlm`, `bash`),
+/// derived from `build_rlm_bootstrap_code`.
 fn kernel_bound_names() -> BTreeSet<String> {
     let code = uh_core::kernel::bootstrap::build_rlm_bootstrap_code(&[]);
     let mut names = BTreeSet::new();
@@ -280,9 +262,6 @@ fn kernel_bound_names() -> BTreeSet<String> {
         }
         if line.starts_with("bash = ") {
             names.insert("bash".to_string());
-        }
-        if let Some(rest) = line.strip_prefix("import rlm.mcp as ") {
-            names.insert(rest.trim().to_string());
         }
     }
     names
@@ -341,8 +320,7 @@ fn bundled_python_skills() -> Vec<(String, Vec<String>)> {
 }
 
 /// The surface tokens the prompt is allowed to document: kernel-bound names,
-/// registered host requests, bundled Python skills, and the runtime-package
-/// (harness + generic MCP) API.
+/// registered host requests and bundled Python skills.
 fn allowed_surface_tokens() -> BTreeSet<String> {
     let mut allowed = BTreeSet::new();
     allowed.extend(kernel_bound_names());
@@ -356,9 +334,6 @@ fn allowed_surface_tokens() -> BTreeSet<String> {
         for function in functions {
             allowed.insert(format!("{import}.{function}"));
         }
-    }
-    for token in KERNEL_LOCAL_TOKENS {
-        allowed.insert(token.to_string());
     }
     allowed
 }
@@ -381,9 +356,6 @@ fn required_surface_tokens() -> BTreeSet<String> {
             }
             required.insert(format!("{import}.{function}"));
         }
-    }
-    for token in KERNEL_LOCAL_TOKENS {
-        required.insert(token.to_string());
     }
     required
 }
@@ -444,12 +416,12 @@ fn core_layer_documents_the_real_tool_surface() {
 
     // Nothing phantom: every documented token exists on the real surface, by
     // its exact name. Two tolerant clauses used to sit here and both accepted
-    // every invented member of a known module — `allowed.contains(root)` (the
-    // root `mcp` is itself an allowed token) and `allowed.iter().any(|c|
-    // c.starts_with("{root}."))` — so a `- \`mcp.teleport(ship)\` — invented
-    // tool` bullet in the REPL section reached the model on every request and
-    // the guard whose whole reason to exist is "the core layer documents
-    // nothing phantom" stayed green. The tolerant direction is the OTHER loop
+    // every invented member of a known module — `allowed.contains(root)` (a
+    // module root is itself an allowed token) and `allowed.iter().any(|c|
+    // c.starts_with("{root}."))` — so an invented `- \`module.teleport(ship)\``
+    // bullet in the REPL section reached the model on every request and the
+    // guard whose whole reason to exist is "the core layer documents nothing
+    // phantom" stayed green. The tolerant direction is the OTHER loop
     // (surface -> prose, where a module's member counts as documented); here
     // the documented token must exist as itself.
     for token in &documented {
@@ -488,16 +460,13 @@ fn core_layer_documents_the_real_tool_surface() {
 // ---------------------------------------------------------------------
 
 /// The packaged skill set: the TS tip `f62dae4d0` set
-/// (`packages/coding-agent/skills/`) reduced to the three Unharnessed keeps,
-/// the kernel's API to the runtime (the generic `mcp` doc skill in, the
-/// per-service linear/notion pair out, `compact` out: the harness compacts
-/// on its own), plus the Unharnessed-only `todo` planning skill. Keep this
-/// inventory in sync when adding or removing a bundled skill.
-const TS_PACKAGED_SKILL_SET: &[&str] = &["attach-image", "mcp", "todo"];
+/// (`packages/coding-agent/skills/`) reduced to the Unharnessed keeps
+/// (`compact` out: the harness compacts on its own), plus the
+/// Unharnessed-only `todo` planning skill. Keep this inventory in sync when
+/// adding or removing a bundled skill.
+const TS_PACKAGED_SKILL_SET: &[&str] = &["attach-image", "todo"];
 
-/// The bundled skills directory matches the TS packaged set name-for-name:
-/// the generic `mcp` skill is present and markdown-only, and the retired
-/// per-service pair (linear/notion) is gone.
+/// The bundled skills directory matches the TS packaged set name-for-name.
 #[test]
 fn bundled_skills_match_the_ts_packaged_set() {
     let skills = sorted_bundled_skills();
@@ -508,67 +477,6 @@ fn bundled_skills_match_the_ts_packaged_set() {
         names, expected,
         "the packaged skill set must match the TS packaged set"
     );
-    assert!(
-        !names.contains(&"linear") && !names.contains(&"notion"),
-        "the per-service MCP skills retired with the generic mcp skill"
-    );
-    let mcp_skill = skills
-        .iter()
-        .find(|skill| skill.name == "mcp")
-        .expect("the generic mcp skill is packaged");
-    assert!(
-        mcp_skill.python.is_none(),
-        "the mcp skill is documentation for the pre-imported runtime module, not a Python package"
-    );
-    assert_eq!(
-        mcp_skill.description,
-        "Use this to call tools on the user's MCP servers."
-    );
-}
-
-/// The generic mcp skill loads through the normal markdown discovery and
-/// renders in the `<available_skills>` inventory exactly like any other
-/// markdown skill: the `[skill name location]`-style XML the TS
-/// `formatSkillsForPrompt` emits, without a `python_import` line.
-#[test]
-fn generic_mcp_skill_renders_in_the_prompt_inventory() {
-    let mut options = BuildSystemPromptOptions {
-        cwd: "/w".to_string(),
-        messages_path: Some("/log.jsonl".to_string()),
-        model: Some("mock/mock-1"),
-        skills: sorted_bundled_skills(),
-        selected_tools: Some(vec!["ipython"]),
-        ..Default::default()
-    };
-    let breakdown = system_prompt_breakdown(&options);
-    let inventory = breakdown
-        .segments
-        .iter()
-        .find(|segment| {
-            matches!(segment.kind, SegmentKind::Dynamic)
-                && segment.text.contains("<available_skills>")
-        })
-        .map(|segment| segment.text.clone())
-        .expect("the skills inventory segment renders");
-    assert!(inventory.contains("<name>mcp</name>"));
-    assert!(inventory.contains("<type>markdown</type>"));
-    let mcp_block_start = inventory
-        .find("<name>mcp</name>")
-        .expect("the mcp skill block");
-    let mcp_block_end = inventory[mcp_block_start..]
-        .find("</skill>")
-        .map_or(inventory.len(), |end| mcp_block_start + end);
-    let mcp_block = &inventory[mcp_block_start..mcp_block_end];
-    assert!(
-        !mcp_block.contains("python_import"),
-        "a markdown skill never carries a python_import line"
-    );
-    // The prompt documents the discovery surface the skill describes.
-    options.generic_mcp_servers = vec!["notion".into()];
-    let second = system_prompt_breakdown(&options);
-    assert!(second
-        .assembled
-        .contains("await mcp.list_tools(\"notion\")"));
 }
 
 // ---------------------------------------------------------------------

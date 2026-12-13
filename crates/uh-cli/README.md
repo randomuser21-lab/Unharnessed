@@ -6,8 +6,8 @@ The `unharnessed` binary and composition root.
 
 - Argument parsing, mode selection and exit codes. Modes: `-p` (print; text
   by default, `--mode json` for the event stream), `--mode acp`, and the
-  terminal UI when launched in a terminal without either. Commands: `mcp add|list|get|remove`,
-  `model list`, `completions`, `man`. Help is a flag, never a verb:
+  terminal UI when launched in a terminal without either. Commands: `model list`,
+  `completions`, `man`. Help is a flag, never a verb:
   `unharnessed --help` for the surface, `unharnessed <command> --help` for one
   command, and `unharnessed help` is a prompt like any other word. The daemon modes and their commands
   (`agents`, `attach`, `status`, `doctor`, `shutdown`, `update`, `schedule`,
@@ -65,7 +65,7 @@ their public APIs.
 `init_logging()`, the binary's one call before anything else, and
 `main_with_runtime(args)`, the whole argv-to-exit-code path; then the
 `print_runtime` module and its `run(&RunOptions)`. Everything else — `args`,
-`mode`, `public_command`, `mcp_command`, the surface renderers — is
+`mode`, `public_command`, the surface renderers — is
 `pub(crate)`: this crate is a composition root, not a library.
 
 ## Depends on

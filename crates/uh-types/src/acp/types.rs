@@ -28,8 +28,6 @@ pub struct InitializeResult {
 pub struct AgentCapabilities {
     pub load_session: bool,
     pub prompt_capabilities: PromptCapabilities,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub mcp_capabilities: Option<McpCapabilities>,
     pub session_capabilities: SessionCapabilities,
 }
 
@@ -38,11 +36,6 @@ pub struct AgentCapabilities {
 pub struct PromptCapabilities {
     pub image: bool,
     pub embedded_context: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct McpCapabilities {
-    pub http: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -389,7 +382,6 @@ pub struct ImageBlock {
 #[derive(Debug, Clone, PartialEq)]
 pub struct NewSessionParams {
     pub cwd: Option<String>,
-    pub mcp_servers: Vec<Value>,
 }
 
 impl NewSessionParams {
@@ -402,14 +394,7 @@ impl NewSessionParams {
             Some(Value::String(cwd)) => Some(cwd.clone()),
             Some(_) => return Err("cwd must be a string".to_string()),
         };
-        let mcp_servers = match params.get("mcpServers") {
-            // The SDK schema declares the field `DefaultOnNull`: an explicit
-            // `null` is an empty list, not a wrong kind.
-            None | Some(Value::Null) => Vec::new(),
-            Some(Value::Array(servers)) => servers.clone(),
-            Some(_) => return Err("mcpServers must be an array".to_string()),
-        };
-        Ok(NewSessionParams { cwd, mcp_servers })
+        Ok(NewSessionParams { cwd })
     }
 }
 
@@ -497,7 +482,6 @@ pub fn initialize_result(product_version: &str) -> InitializeResult {
                 image: true,
                 embedded_context: true,
             },
-            mcp_capabilities: Some(McpCapabilities { http: true }),
             session_capabilities: SessionCapabilities {
                 close: CloseCapability::default(),
                 list: ListCapability::default(),
@@ -527,7 +511,6 @@ mod tests {
                 "agentCapabilities": {
                     "loadSession": true,
                     "promptCapabilities": { "image": true, "embeddedContext": true },
-                    "mcpCapabilities": { "http": true },
                     "sessionCapabilities": { "close": {}, "list": {} },
                 },
                 "agentInfo": { "name": "unharnessed", "title": "Unharnessed", "version": "9.9.9" },

@@ -137,10 +137,10 @@ class Agent:
         threading.Thread(target=self._read, daemon=True).start()
         self.request("initialize", {"protocolVersion": 1, "clientCapabilities": {}})
         if load:
-            self.loaded = self.request("session/load", {"sessionId": load, "cwd": str(self.work), "mcpServers": []})
+            self.loaded = self.request("session/load", {"sessionId": load, "cwd": str(self.work)})
             self.session_id = load
         else:
-            answer = self.request("session/new", {"cwd": str(self.work), "mcpServers": []})
+            answer = self.request("session/new", {"cwd": str(self.work)})
             self.session_id = answer["result"]["sessionId"]
 
     def _log(self, arrow, frame):

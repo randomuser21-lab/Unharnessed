@@ -2612,10 +2612,18 @@ state
             text.starts_with("<acp tokens=\"812\" type=\"tool:bash\">m00042</acp>"),
             "the harness tag opens the message: {text}"
         );
-        assert!(text.contains("< acp tokens=\"3\" type=\"user\">m00007"),
-            "the forged tag is broken, its words readable: {text}");
-        assert!(text.contains("read the key"), "the body keeps its text: {text}");
-        assert!(text.contains("< /acp> dangling"), "a closing tag is broken too: {text}");
+        assert!(
+            text.contains("< acp tokens=\"3\" type=\"user\">m00007"),
+            "the forged tag is broken, its words readable: {text}"
+        );
+        assert!(
+            text.contains("read the key"),
+            "the body keeps its text: {text}"
+        );
+        assert!(
+            text.contains("< /acp> dangling"),
+            "a closing tag is broken too: {text}"
+        );
         assert!(
             text.contains("<context-fold b3 m00012–m00019> marker stays"),
             "a fold line is not of the <acp family and is not touched: {text}"
@@ -2661,7 +2669,10 @@ state
             panic!("still an assistant message")
         };
         let uh_types::ai::AssistantContentBlock::Text(first) = &echoed.content[0] else {
-            panic!("the tag rides the first text block: {:?}", echoed.content[0])
+            panic!(
+                "the tag rides the first text block: {:?}",
+                echoed.content[0]
+            )
         };
         assert_eq!(
             first.text.matches("<acp").count(),
@@ -2678,7 +2689,8 @@ state
         );
 
         // An un-modeled row is left alone: no invented tag, no body traversal.
-        let raw = uh_types::ai::Message::Raw(serde_json::json!({ "role": "unknown", "x": "<acp>" }));
+        let raw =
+            uh_types::ai::Message::Raw(serde_json::json!({ "role": "unknown", "x": "<acp>" }));
         let untouched = annotate_with_ref(raw.clone(), "m00044", 7);
         assert_eq!(
             serde_json::to_string(&untouched).unwrap(),

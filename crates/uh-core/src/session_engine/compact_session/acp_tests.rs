@@ -341,11 +341,7 @@ mod tests {
     }
 
     /// An assistant row that CALLS a tool.
-    fn tool_call_message(
-        call_id: &str,
-        name: &str,
-        arguments: serde_json::Value,
-    ) -> AgentMessage {
+    fn tool_call_message(call_id: &str, name: &str, arguments: serde_json::Value) -> AgentMessage {
         AgentMessage::Assistant(uh_types::ai::AssistantMessage {
             content: vec![uh_types::ai::AssistantContentBlock::ToolCall(
                 uh_types::ai::ToolCall {
@@ -1064,7 +1060,10 @@ mod tests {
                 "b1's rows are still folded: {served:?}"
             );
             assert!(
-                context.folded.iter().any(|row| row.entry_id == b1_row || row.block_id == "b1"),
+                context
+                    .folded
+                    .iter()
+                    .any(|row| row.entry_id == b1_row || row.block_id == "b1"),
                 "b1 masks its ranks again, at its own row"
             );
         }
@@ -1131,8 +1130,8 @@ mod tests {
         // labelled `inside b2`.
         {
             let session = rt.session.lock().await;
-            let journal = crate::context::BlockJournal::scan(session.retained_entries())
-                .expect("journal");
+            let journal =
+                crate::context::BlockJournal::scan(session.retained_entries()).expect("journal");
             let b1_summary = journal.get("b1").expect("b1").block.summary.clone();
             let hits = acp_search(&session, &b1_summary, None);
             assert!(
@@ -1219,13 +1218,9 @@ mod tests {
                 "b1 its own fold line\n{second}\n\n{} the row after it\n{second}",
                 refs[3]
             );
-            let receipt = crate::tools::compress::exec::execute(
-                &mut session,
-                "call-2",
-                &content,
-                &window,
-            )
-            .expect("executor");
+            let receipt =
+                crate::tools::compress::exec::execute(&mut session, "call-2", &content, &window)
+                    .expect("executor");
             assert!(receipt.applied, "{}", receipt.text);
             receipt.text
         };
@@ -1236,8 +1231,8 @@ mod tests {
              stood in for too), exactly as the next rebuild will: {receipt}"
         );
         {
-            let journal = crate::context::BlockJournal::scan(session.retained_entries())
-                .expect("journal");
+            let journal =
+                crate::context::BlockJournal::scan(session.retained_entries()).expect("journal");
             let b2 = journal.get("b2").expect("b2 exists");
             // (3) the depth is derived, not written as 0.
             assert_eq!(
@@ -1246,7 +1241,11 @@ mod tests {
                 "b2 stands in for a block; coverage={:?} b1row={b1_row} receipt={receipt}",
                 b2.block.direct_coverage()
             );
-            assert_eq!(journal.tier_mismatch(), None, "the journal agrees with itself");
+            assert_eq!(
+                journal.tier_mismatch(),
+                None,
+                "the journal agrees with itself"
+            );
             // The coverage names the block's ROW: that is what makes it a parent.
             assert!(
                 b2.block.direct_coverage().contains(&b1_row),
@@ -1349,7 +1348,11 @@ mod tests {
             written.contains("marker-0") && written.contains("marker-1"),
             "the subtree, not the direct list"
         );
-        assert_eq!(written.matches("marker-").count(), 2, "exactly the two rows");
+        assert_eq!(
+            written.matches("marker-").count(),
+            2,
+            "exactly the two rows"
+        );
         // (b) ... and the receipt says both planes.
         assert!(
             out.contains("- b2 written: its 2 covered entries (2 of them through b1)"),

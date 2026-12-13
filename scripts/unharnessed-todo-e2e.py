@@ -92,10 +92,10 @@ class Agent:
         self.initialized = self.request("initialize", {"protocolVersion": 1, "clientCapabilities": {}})
         self.session_id = None
         if load:
-            self.request("session/load", {"sessionId": load, "cwd": str(self.work), "mcpServers": []})
+            self.request("session/load", {"sessionId": load, "cwd": str(self.work)})
             self.session_id = load
         else:
-            answer = self.request("session/new", {"cwd": str(self.work), "mcpServers": []})
+            answer = self.request("session/new", {"cwd": str(self.work)})
             self.session_id = answer["result"]["sessionId"]
 
     def _read(self):

@@ -122,7 +122,7 @@ pub(crate) enum Ran {
     Python,
     /// A command in the shell: `bash`, whose ACP kind is `execute`.
     Command,
-    /// Another tool: a file read or written, an MCP server's own.
+    /// Another tool: a file read or written, an integration's own.
     Other,
 }
 

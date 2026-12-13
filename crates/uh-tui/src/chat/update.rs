@@ -10,7 +10,7 @@ impl Ran {
     /// What a call ran, from the wire's own fields: the daemon titles
     /// `ipython` a `Python cell` (its code is what ran), and gives every call
     /// its ACP `kind`, which is `execute` for a command (`bash`) and
-    /// something else for a file read or written, or an MCP tool.
+    /// something else for a file read or written, or any other tool.
     fn of(title: &str, kind: AcpToolKind) -> Ran {
         if title == "Python cell" {
             Ran::Python
