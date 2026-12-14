@@ -133,18 +133,29 @@ fn run_interactive(options: &RunOptions) -> i32 {
 /// platform's browser. Nothing is said when it cannot: the address is on
 /// the screen.
 fn open_page(url: &str) {
+    // A dash-leading address would be read as an option by the browser program.
+    if url.starts_with('-') {
+        return;
+    }
     let named = std::env::var("BROWSER").unwrap_or_default();
     let mut words = named.split_whitespace();
     let Some(program) = words.next() else {
         return uh_core::platform::browser::open_in_browser(url);
     };
-    let _ = std::process::Command::new(program)
+    if let Err(error) = std::process::Command::new(program)
         .args(words)
         .arg(url)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .spawn();
+        .spawn()
+    {
+        tracing::debug!(
+            target: "harness.cli",
+            event = "browser_spawn_failed",
+            error_kind = ?error.kind(),
+        );
+    }
 }
 
 /// The ACP headless mode: build the in-process session engine the same way

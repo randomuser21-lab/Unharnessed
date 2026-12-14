@@ -67,8 +67,10 @@ impl TurnBoundary {
     /// agent run — the admitted prompt — and every settled non-error
     /// assistant turn reset `_overflowRecovery`).
     pub(crate) fn reset(&mut self) {
+        // Overflow recovery only: threshold_failures is cumulative telemetry
+        // cleared by a successful threshold compaction, so the settled-boundary
+        // backstop warning reports the real unsuccessful count instead of 0.
         self.recovery = OverflowRecovery::Idle;
-        self.threshold_failures = 0;
     }
 
     /// The threshold arm (TS `_checkCompaction` Case 3, after Case 1 stayed
