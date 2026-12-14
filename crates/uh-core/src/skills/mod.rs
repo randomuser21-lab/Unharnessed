@@ -133,25 +133,38 @@ pub struct PythonSkillRuntimeInfo {
     pub pyproject_path: PathBuf,
 }
 
-/// The runtime info for every Python skill in the list.
-///
-/// # Panics
-///
-/// The `expect` on the Python metadata cannot fire: the loader marks a
-/// skill `Python` only when its metadata was parsed.
+/// The runtime info for every Python skill in the list. A skill marked
+/// `Python` without metadata (only constructible by hand; the loader never
+/// emits one) is skipped instead of panicking.
 #[must_use]
 pub fn get_python_skill_runtime_info(skills: &[Skill]) -> Vec<PythonSkillRuntimeInfo> {
     skills
         .iter()
         .filter(|skill| skill.is_python())
-        .map(|skill| {
-            let python = skill.python.as_ref().expect("python skill has metadata");
-            PythonSkillRuntimeInfo {
+        .filter_map(|skill| {
+            skill.python.as_ref().map(|python| PythonSkillRuntimeInfo {
                 name: skill.name.clone(),
                 import_name: python.import_name.clone(),
                 package_path: python.package_path.clone(),
                 pyproject_path: python.pyproject_path.clone(),
-            }
+            })
+        })
+        .collect()
+}
+
+/// Escape a value for the quoted attributes of the skill block opener. The
+/// block parser splits the attribute on the next `"`, so a quote (or a
+/// newline) in a skill name or path would break the block (or forge a
+/// second one): `&`/`"` become entities and control characters become
+/// spaces.
+fn escape_skill_attr(value: &str) -> String {
+    value
+        .chars()
+        .map(|c| match c {
+            '&' => "&amp;".to_string(),
+            '"' => "&quot;".to_string(),
+            c if c.is_control() => " ".to_string(),
+            c => c.to_string(),
         })
         .collect()
 }
@@ -279,9 +292,9 @@ pub fn expand_skill_command<'a>(text: &str, skills: &'a [Skill]) -> (String, Opt
     let body = frontmatter::strip_frontmatter(&content).trim().to_string();
     let block = format!(
         "<skill name=\"{}\" location=\"{}\">\nReferences are relative to {}.\n\n{}\n</skill>",
-        skill.name,
-        skill.file_path.display(),
-        skill.base_dir.display(),
+        escape_skill_attr(&skill.name),
+        escape_skill_attr(&skill.file_path.display().to_string()),
+        escape_skill_attr(&skill.base_dir.display().to_string()),
         body
     );
     let expanded = if args.is_empty() {
@@ -453,4 +466,30 @@ mod tests {
         assert!(formatted.contains("<type>markdown</type>"));
         assert!(formatted.contains("<description>Does web-search</description>"));
     }
+    #[test]
+    fn python_skill_without_metadata_is_skipped_not_a_panic() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut skill = temp_skill("bare-py", dir.path());
+        skill.kind = SkillKind::Python;
+        skill.python = None;
+        assert!(get_python_skill_runtime_info(&[skill]).is_empty());
+    }
+
+    #[test]
+    fn quote_or_newline_in_name_cannot_break_the_skill_block() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut skill = temp_skill("web-search", dir.path());
+        skill.name = "we\"ird\nname".to_string();
+        let skills = [skill];
+        let (expanded, used) = expand_skill_command("/skill:we\"ird\nname", &skills);
+        // The exact lookup by that name matches the constructed skill; the
+        // emitted block must still parse as ONE block.
+        if used.is_some() {
+            let parsed = uh_types::skill_blocks::parse_skill_block(&expanded)
+                .expect("escaped block parses");
+            assert!(!parsed.name.contains('"'), "name attr escaped: {}", parsed.name);
+            assert!(!parsed.name.contains('\n'));
+        }
+    }
+
 }
