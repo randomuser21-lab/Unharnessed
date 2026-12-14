@@ -112,12 +112,33 @@ pub enum ParseError {
     },
 }
 
-/// The chars/4 token estimate of a text, saturating (the counter the whole
-/// fold decision uses).
+/// Conservative token estimate of a text, saturating (the counter the whole
+/// fold decision uses). Plain chars/4 undercounts CJK roughly 4x (one
+/// Han/kana/hangul character is about one token, not a quarter), which let
+/// oversized summaries slip under `MAX_SUMMARY_TOKENS` and the net-shrink
+/// gate. Weight CJK/fullwidth characters at one token each and every other
+/// character at a quarter token, in quarter-token units: pure-ASCII results
+/// are identical to the old chars/4 estimate.
 #[must_use]
 pub fn tokens(text: &str) -> u32 {
-    let chars = u64::try_from(text.chars().count()).unwrap_or(u64::MAX);
-    u32::try_from(chars.div_ceil(4)).unwrap_or(u32::MAX)
+    let quarters = text
+        .chars()
+        .fold(0u64, |sum, c| sum.saturating_add(if is_cjk(c) { 4 } else { 1 }));
+    u32::try_from(quarters.div_ceil(4)).unwrap_or(u32::MAX)
+}
+
+/// Han, kana, hangul syllables/jamo and fullwidth forms: scripts whose
+/// characters cost roughly a token each in BPE tokenizers.
+fn is_cjk(c: char) -> bool {
+    matches!(c,
+        '\u{1100}'..='\u{11ff}'
+        | '\u{3040}'..='\u{30ff}'
+        | '\u{3400}'..='\u{4dbf}'
+        | '\u{4e00}'..='\u{9fff}'
+        | '\u{ac00}'..='\u{d7af}'
+        | '\u{f900}'..='\u{faff}'
+        | '\u{ff00}'..='\u{ff60}'
+    )
 }
 
 /// Read one `compress` `content` string into ranges, summary and topic.
@@ -401,7 +422,7 @@ fn is_ref_like(token: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse, ParseError, Request, CONTENT_HOW_TO};
+    use super::{parse, tokens, ParseError, Request, CONTENT_HOW_TO};
 
     fn request(content: &str) -> Request {
         parse(content).expect("content parses")
@@ -760,4 +781,17 @@ mod tests {
             ParseError::MissingSummary { .. }
         ));
     }
+    #[test]
+    fn tokens_counts_cjk_at_a_token_per_character() {
+        // ASCII keeps the old chars/4 estimate exactly.
+        assert_eq!(tokens("abcdefgh"), 2);
+        assert_eq!(tokens("abcde"), 2);
+        // CJK: ~1 token per character, not 1/4 (the 4x undercount).
+        assert_eq!(tokens("压缩压缩"), 4);
+        assert_eq!(tokens(&"压".repeat(100)), 100);
+        // Mixed: CJK at full weight + ASCII at quarter weight (ceil).
+        assert_eq!(tokens("压缩abcd"), 3);
+        assert_eq!(tokens(""), 0);
+    }
+
 }
