@@ -1,7 +1,7 @@
 # Releases the terminal's archives.
 #
 # A pushed tag v<version> builds unharnessed-<target>.tar.gz and its .sha256
-# for macOS, Linux and Windows (scripts/unharnessed-package.sh), attaches them
+# for macOS and Linux (scripts/unharnessed-package.sh), attaches them
 # to a GitHub release. There is no installer: download the archive for your
 # platform and unpack it next to the binary.
 #
@@ -50,9 +50,6 @@ jobs:
           - target: linux-arm64
             rust: aarch64-unknown-linux-musl
             runs-on: ubuntu-24.04-arm
-          - target: win32-x64
-            rust: x86_64-pc-windows-msvc
-            runs-on: windows-2022
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -75,7 +72,7 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y musl-tools
       # The binary is built here: the script archives it with what ships
-      # beside it (in Git Bash on Windows).
+      # beside it.
       - name: Build the terminal's archive
         shell: bash
         run: scripts/unharnessed-package.sh ${{ matrix.target }} terminal
@@ -85,8 +82,18 @@ jobs:
         shell: bash
         run: |
           version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
-          said=$(./terminal/unharnessed/unharnessed --version 2>/dev/null || true)
+          if ! said=$(./terminal/unharnessed/unharnessed --version); then
+            echo "::error::packaged binary does not run / report a version"
+            exit 1
+          fi
           echo "packaged: $said ; Cargo.toml: $version"
+          case "$said" in
+            *"$version"*) ;;
+            *)
+              echo "::error::packaged binary version '$said' does not name Cargo.toml version $version"
+              exit 1
+              ;;
+          esac
       - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:
           name: terminal-${{ matrix.target }}
