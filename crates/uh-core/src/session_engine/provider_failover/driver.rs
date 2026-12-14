@@ -44,8 +44,9 @@ use crate::session_engine::provider_retry::{
 /// # Errors
 ///
 /// Returns the final attempt's error when every candidate provider exhausts
-/// its retry budget, or the `emit`/`switch`/`restore` callbacks' errors as
-/// they surface. An `attempt` that errors outright (instead of returning an
+/// its retry budget, or the `emit`/`switch` callbacks' errors as they
+/// surface. `restore` is best-effort: its failure is logged and never
+/// discards the turn's message nor replaces the original error. An `attempt` that errors outright (instead of returning an
 /// error-stop message) propagates immediately, without spending any retry
 /// budget or invoking a callback — but if a switch already happened the
 /// primary is restored first, so a hard error never strands the session on
@@ -129,7 +130,15 @@ where
         };
         if message.stop_reason != StopReason::Error {
             if switched {
-                let restored_model = restore().await?;
+                // Best-effort restore: a restore failure must not discard
+                // the successful message the turn just produced.
+                let restored_model = match restore().await {
+                    Ok(restored) => restored,
+                    Err(restore_error) => {
+                        tracing::warn!("failover restore after success failed: {restore_error}");
+                        None
+                    }
+                };
                 emit(AutoRetryEvent::End {
                     success: true,
                     attempt: total_retries,
@@ -151,7 +160,9 @@ where
         }
         if aborted() {
             if switched {
-                let _ = restore().await?;
+                if let Err(restore_error) = restore().await {
+                    tracing::warn!("failover restore failed: {restore_error}");
+                }
             }
             return Ok(with_stop_reason_aborted(message));
         }
@@ -174,7 +185,9 @@ where
             );
         if non_retryable {
             if switched {
-                let _ = restore().await?;
+                if let Err(restore_error) = restore().await {
+                    tracing::warn!("failover restore failed: {restore_error}");
+                }
             }
             // SANCTIONED DIVERGENCE (the 402 diagnosis, operator ruling):
             // the outcome row is FAILURE-scoped — a first-attempt
@@ -204,7 +217,9 @@ where
         // operator ruled too many.
         if total_retries > MAX_TOTAL_PROVIDER_RETRIES {
             if switched {
-                let _ = restore().await?;
+                if let Err(restore_error) = restore().await {
+                    tracing::warn!("failover restore failed: {restore_error}");
+                }
             }
             emit(AutoRetryEvent::End {
                 success: false,
@@ -220,7 +235,9 @@ where
             // serving the same model, or surface the failure.
             let Some(next) = candidates.get(candidate_index) else {
                 if switched {
-                    let _ = restore().await?;
+                    if let Err(restore_error) = restore().await {
+                        tracing::warn!("failover restore failed: {restore_error}");
+                    }
                 }
                 emit(AutoRetryEvent::End {
                     success: false,
@@ -236,7 +253,9 @@ where
                 // or persist a `model_change` row, nor start a backup
                 // generation: bail out BEFORE the switch.
                 if switched {
-                    let _ = restore().await?;
+                    if let Err(restore_error) = restore().await {
+                        tracing::warn!("failover restore failed: {restore_error}");
+                    }
                 }
                 return Ok(with_stop_reason_aborted(message));
             }
@@ -247,7 +266,9 @@ where
                 // The switch may have rebound the provider target before it
                 // failed (auth resolution / model persistence): restore the
                 // primary so a failed switch never strands the session.
-                let _ = restore().await;
+                if let Err(restore_error) = restore().await {
+                    tracing::warn!("failover restore failed: {restore_error}");
+                }
                 return Err(error);
             }
             switched = true;
@@ -280,7 +301,9 @@ where
             if aborted() {
                 // The switch blocks on auth resolution: a cancel that raced
                 // it must still stop before the backup generation starts.
-                let _ = restore().await?;
+                if let Err(restore_error) = restore().await {
+                    tracing::warn!("failover restore failed: {restore_error}");
+                }
                 return Ok(with_stop_reason_aborted(message));
             }
             // The TS backup-model retry re-issues immediately on the backup
@@ -296,7 +319,9 @@ where
             })
             .await
             {
-                let _ = restore().await;
+                if let Err(restore_error) = restore().await {
+                    tracing::warn!("failover restore failed: {restore_error}");
+                }
                 return Err(error);
             }
             continue;
@@ -315,7 +340,9 @@ where
             ProviderRetryDelay::Wait { delay_ms } => delay_ms,
             ProviderRetryDelay::ExceedsCap { retry_after_ms } => {
                 if switched {
-                    let _ = restore().await?;
+                    if let Err(restore_error) = restore().await {
+                        tracing::warn!("failover restore failed: {restore_error}");
+                    }
                 }
                 // The give-up sentence of this arm is the park's abort
                 // message (the TS wait loop's `reset-too-far` analogue).
@@ -362,7 +389,9 @@ where
             && total_waited_ms.saturating_add(delay_ms) > quick_policy.max_total_retry_ms
         {
             if switched {
-                let _ = restore().await?;
+                if let Err(restore_error) = restore().await {
+                    tracing::warn!("failover restore failed: {restore_error}");
+                }
             }
             emit(AutoRetryEvent::End {
                 success: false,
@@ -384,7 +413,9 @@ where
         .await?;
         if !wait(std::time::Duration::from_millis(delay_ms)).await {
             if switched {
-                let _ = restore().await?;
+                if let Err(restore_error) = restore().await {
+                    tracing::warn!("failover restore failed: {restore_error}");
+                }
             }
             emit(AutoRetryEvent::End {
                 success: false,

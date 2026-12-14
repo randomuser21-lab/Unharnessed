@@ -331,16 +331,21 @@ fn bash_output_to_text(
     if output.is_empty() {
         text.push_str("(no output)");
     } else {
-        let longest = output
-            .match_indices('`')
-            .fold(0usize, |longest, (index, _)| {
-                let mut run = 0usize;
-                let mut chars = output[index..].chars();
-                while chars.next() == Some('`') {
+        // Single pass over the output: rescanning the run starting at
+        // every backtick is O(n^2) on a long backtick run.
+        let longest = {
+            let mut longest = 0usize;
+            let mut run = 0usize;
+            for ch in output.chars() {
+                if ch == '`' {
                     run += 1;
+                    longest = longest.max(run);
+                } else {
+                    run = 0;
                 }
-                run.max(longest)
-            });
+            }
+            longest
+        };
         let fence = "`".repeat(longest.max(2) + 1);
         text.push_str(&fence);
         text.push('\n');
@@ -467,7 +472,9 @@ fn large_tool_result_placeholder(
     match output_path {
         Some(path) => format!(
             "[tool result elided: {tool_name}{reference}, {chars} chars (~{tokens} tokens); \
-             full output at: {path} \u{2014} read it with: print(open('{path}', encoding='utf-8').read())]"
+             full output at: {path} \u{2014} read it with: print(open({}, encoding='utf-8').read())]"
+        ,
+            crate::session_engine::ipython_jobs::python_string_literal(path)
         ),
         None if middle_captured => format!(
             "[tool result elided: {tool_name}{reference}, {chars} chars (~{tokens} tokens); \
@@ -488,18 +495,21 @@ fn middle_was_dropped(texts: &[&str]) -> bool {
 }
 
 /// What one tool result weighs and what the elision decision may look at.
-struct ToolResultWeight {
+struct ToolResultWeight<'a> {
     /// Text plus the flat image weight: what the pointer reports as the size.
     chars: u64,
     /// Text chars only. An image block is never replaced by the pointer (its
     /// blocks are kept verbatim), so an image-only result has nothing to
     /// elide and must not claim an elision that did not happen.
     text_chars: u64,
-    texts: Vec<String>,
+    /// Borrowed text blocks (no per-request clone of every tool text).
+    texts: Vec<&'a str>,
 }
 
 /// The weight of a session tool result.
-fn session_tool_result_weight(result: &uh_types::ai::ToolResultMessage) -> ToolResultWeight {
+fn session_tool_result_weight<'a>(
+    result: &'a uh_types::ai::ToolResultMessage,
+) -> ToolResultWeight<'a> {
     let mut weight = ToolResultWeight {
         chars: 0,
         text_chars: 0,
@@ -511,7 +521,7 @@ fn session_tool_result_weight(result: &uh_types::ai::ToolResultMessage) -> ToolR
                 let chars = text.text.chars().count() as u64;
                 weight.chars = weight.chars.saturating_add(chars);
                 weight.text_chars = weight.text_chars.saturating_add(chars);
-                weight.texts.push(text.text.clone());
+                weight.texts.push(text.text.as_str());
             }
             UserContentBlock::Image(_) => {
                 weight.chars = weight.chars.saturating_add(IMAGE_ESTIMATE_CHARS);
@@ -523,7 +533,9 @@ fn session_tool_result_weight(result: &uh_types::ai::ToolResultMessage) -> ToolR
 }
 
 /// The weight of a loop-wire tool result.
-fn loop_tool_result_weight(result: &uh_agent::types::ToolResultMessage) -> ToolResultWeight {
+fn loop_tool_result_weight<'a>(
+    result: &'a uh_agent::types::ToolResultMessage,
+) -> ToolResultWeight<'a> {
     let mut weight = ToolResultWeight {
         chars: 0,
         text_chars: 0,
@@ -535,7 +547,7 @@ fn loop_tool_result_weight(result: &uh_agent::types::ToolResultMessage) -> ToolR
                 let chars = text.text.chars().count() as u64;
                 weight.chars = weight.chars.saturating_add(chars);
                 weight.text_chars = weight.text_chars.saturating_add(chars);
-                weight.texts.push(text.text.clone());
+                weight.texts.push(text.text.as_str());
             }
             uh_agent::types::ToolResultContent::Image(_) => {
                 weight.chars = weight.chars.saturating_add(IMAGE_ESTIMATE_CHARS);
@@ -544,12 +556,6 @@ fn loop_tool_result_weight(result: &uh_agent::types::ToolResultMessage) -> ToolR
         }
     }
     weight
-}
-
-/// Whether a session tool result is over [`LARGE_TOOL_RESULT_TOKENS`] in the
-/// text the pointer would actually replace.
-fn is_large_tool_result(result: &uh_types::ai::ToolResultMessage) -> bool {
-    session_tool_result_weight(result).text_chars.div_ceil(4) > LARGE_TOOL_RESULT_TOKENS
 }
 
 /// The same test for a loop-wire tool result.
@@ -703,9 +709,11 @@ pub fn convert_to_llm(messages: &[AgentMessage]) -> Vec<AgentMessage> {
                 rest: serde_json::Map::default(),
             }),
             AgentMessage::ToolResult(result) => {
-                if is_large_tool_result(result) {
-                    let weight = session_tool_result_weight(result);
-                    let texts: Vec<&str> = weight.texts.iter().map(String::as_str).collect();
+                // One weight pass: the large test and the placeholder
+                // share it (previously the weight was computed twice).
+                let weight = session_tool_result_weight(result);
+                if weight.text_chars.div_ceil(4) > LARGE_TOOL_RESULT_TOKENS {
+                    let texts: Vec<&str> = weight.texts.clone();
                     let path = named_output_path(result.details.as_ref(), &texts);
                     // The ref is named on the loop path
                     // ([`loop_convert_to_llm_ai_with_context`]), the one the
@@ -824,24 +832,29 @@ pub fn loop_convert_to_llm_ai_with_context(
                 // The live provider path is this one (the session rules above
                 // only run for custom rows), so the large-result placeholder
                 // is applied here too, on the same content-only test.
+                // One weight pass per result: the large test and the
+                // placeholder share it (no guard recomputation, no
+                // cloning of the tool texts).
                 let message = match message {
-                    uh_agent::types::Message::ToolResult(result)
-                        if is_large_loop_tool_result(&result) =>
-                    {
+                    uh_agent::types::Message::ToolResult(result) => {
                         let weight = loop_tool_result_weight(&result);
-                        let texts: Vec<&str> = weight.texts.iter().map(String::as_str).collect();
-                        let path = named_output_path(result.details.as_ref(), &texts);
-                        let placeholder = large_tool_result_placeholder(
-                            &result.tool_name,
-                            weight.chars,
-                            reference.as_deref(),
-                            path.as_deref(),
-                            !middle_was_dropped(&texts),
-                        );
-                        uh_agent::types::Message::ToolResult(loop_tool_result_with_placeholder(
-                            &result,
-                            &placeholder,
-                        ))
+                        if weight.text_chars.div_ceil(4) > LARGE_TOOL_RESULT_TOKENS {
+                            let texts: Vec<&str> = weight.texts.clone();
+                            let path = named_output_path(result.details.as_ref(), &texts);
+                            let placeholder = large_tool_result_placeholder(
+                                &result.tool_name,
+                                weight.chars,
+                                reference.as_deref(),
+                                path.as_deref(),
+                                !middle_was_dropped(&texts),
+                            );
+                            uh_agent::types::Message::ToolResult(loop_tool_result_with_placeholder(
+                                &result,
+                                &placeholder,
+                            ))
+                        } else {
+                            uh_agent::types::Message::ToolResult(result)
+                        }
                     }
                     other => other,
                 };
