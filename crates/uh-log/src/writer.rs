@@ -35,6 +35,17 @@ const ROTATE_BACKOFF: u32 = 64;
 // Sink
 // ---------------------------------------------------------------------------
 
+/// The outcome of one non-blocking lock attempt on the live file.
+enum LockOutcome {
+    /// Lock held and the descriptor is still the live path.
+    Locked,
+    /// A peer rotated the live file away from under our descriptor.
+    Rotated,
+    /// A peer holds the lock right now (or the lock call failed): the
+    /// caller drops the line instead of blocking.
+    Blocked,
+}
+
 /// What only the sink mutex may touch.
 struct Sink {
     /// The live file, `None` until the first append, after a write failure and
@@ -112,10 +123,19 @@ impl Writer {
             // The TUI and the ACP child it spawns are the same binary with the
             // same agent directory, so two processes append here: the lock
             // keeps their writes and their rotations apart.
-            if !self.lock_live(sink) {
-                // A peer rotated the file away from under our descriptor.
-                sink.live = None;
-                continue;
+            match self.lock_live(sink) {
+                LockOutcome::Locked => {}
+                LockOutcome::Rotated => {
+                    // A peer rotated the file away from under our descriptor.
+                    sink.live = None;
+                    continue;
+                }
+                LockOutcome::Blocked => {
+                    // A peer holds the lock (possibly stopped mid-append):
+                    // drop this line (counted as lost by `append`) instead
+                    // of blocking the emitting thread under the sink mutex.
+                    return false;
+                }
             }
             if self.over_cap(sink, line.len() as u64) {
                 if sink.rotate_backoff == 0 {
@@ -154,15 +174,30 @@ impl Writer {
         self.lost.load(Ordering::Relaxed)
     }
 
-    /// Take the exclusive advisory lock on the live file and confirm the
-    /// descriptor is still the path. `false` when a peer rotated the log since
-    /// we opened it (appending to the archive would hide the line from every
-    /// reader of the directory).
-    fn lock_live(&self, sink: &mut Sink) -> bool {
+    /// Try to take the exclusive advisory lock on the live file and confirm
+    /// the descriptor is still the path. Never blocks: a peer process stopped
+    /// mid-append (SIGSTOP) holds the flock indefinitely, and waiting on it
+    /// under the sink mutex would hang every tracing caller in this process,
+    /// including the agent loop. `Blocked` drops the line (counted lost);
+    /// `Rotated` means a peer moved the file since we opened it (appending
+    /// to the archive would hide the line from every reader of the
+    /// directory), so the caller reopens.
+    fn lock_live(&self, sink: &mut Sink) -> LockOutcome {
         let Some(live) = sink.live.as_ref() else {
-            return false;
+            return LockOutcome::Rotated;
         };
-        live.lock().is_ok() && is_live(&self.path, live)
+        match live.try_lock() {
+            Ok(()) => {
+                if is_live(&self.path, live) {
+                    LockOutcome::Locked
+                } else {
+                    let _ = live.unlock();
+                    LockOutcome::Rotated
+                }
+            }
+            Err(std::fs::TryLockError::WouldBlock) => LockOutcome::Blocked,
+            Err(std::fs::TryLockError::Error(_)) => LockOutcome::Blocked,
+        }
     }
 
     /// Whether `len` more bytes would pass the cap. The live file's own length
@@ -193,15 +228,39 @@ impl Writer {
                 return false;
             }
         }
+        // Refuse a pre-planted symlink (or non-regular file) at the live
+        // path: following it would append harness records to whatever it
+        // points at. `symlink_metadata` inspects the link itself instead
+        // of its target.
+        if let Ok(meta) = std::fs::symlink_metadata(&self.path) {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return false;
+            }
+        }
         let mut options = OpenOptions::new();
         options.create(true).append(true);
         // `mode` only applies to the creation; an existing file keeps its own.
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
         match options.open(&self.path) {
             Ok(file) => {
-                sink.live = Some(file);
-                self.purge();
-                true
+                // Confirm the descriptor we just opened is still the
+                // regular file the path names (not a symlink swapped in
+                // after the check above): dev+ino from `symlink_metadata`
+                // describe the path entry itself, never a link target.
+                let opened = file.metadata();
+                let current = std::fs::symlink_metadata(&self.path);
+                match (opened, current) {
+                    (Ok(opened), Ok(current))
+                        if opened.dev() == current.dev()
+                            && opened.ino() == current.ino()
+                            && current.is_file() =>
+                    {
+                        sink.live = Some(file);
+                        self.purge();
+                        true
+                    }
+                    _ => false,
+                }
             }
             Err(_) => false,
         }
@@ -276,7 +335,9 @@ impl Writer {
 
 /// Whether the open descriptor is still the file the path names.
 fn is_live(path: &Path, live: &File) -> bool {
-    let (Ok(opened), Ok(current)) = (live.metadata(), std::fs::metadata(path)) else {
+    // `symlink_metadata`, not `metadata`: a symlink planted at the path
+    // must not make some other file look like our live descriptor.
+    let (Ok(opened), Ok(current)) = (live.metadata(), std::fs::symlink_metadata(path)) else {
         return false;
     };
     opened.dev() == current.dev() && opened.ino() == current.ino()

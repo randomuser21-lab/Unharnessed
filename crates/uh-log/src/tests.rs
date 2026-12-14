@@ -265,3 +265,44 @@ fn the_archive_count_is_clamped() {
     assert_eq!(keep_from_env(u64::from(u32::MAX)), crate::MAX_KEEP);
     assert_eq!(keep_from_env(u64::MAX), 5, "an overflow is the default");
 }
+
+#[test]
+fn a_symlink_planted_at_the_live_path_is_refused() {
+    // Finding: open() followed a pre-planted symlink at harness.jsonl, so
+    // log records (with tool paths/arguments) landed in the link target.
+    let log = LogDir::new("symlink-refused");
+    let target = log.dir.join("target.txt");
+    std::fs::write(&target, "sentinel").expect("a writable target file");
+    std::os::unix::fs::symlink(&target, log.live()).expect("plant the symlink");
+    let writer = Writer::with_limits(log.live(), 100, 3);
+    writer.append(&line(0, 30));
+    assert_eq!(writer.lost_lines(), 1, "the refused line is counted lost");
+    assert_eq!(
+        std::fs::read_to_string(&target).expect("target still readable"),
+        "sentinel",
+        "nothing was appended through the symlink"
+    );
+}
+
+#[test]
+fn a_blocked_flock_drops_the_line_instead_of_hanging() {
+    // Finding: a peer stopped (SIGSTOP) mid-append held the flock forever
+    // and every tracing caller blocked on it under the sink mutex. The
+    // append now tries the lock once, drops and counts the line, and the
+    // next append after the peer releases goes through.
+    let log = LogDir::new("flock-blocked");
+    let writer = Writer::with_limits(log.live(), 1000, 3);
+    writer.append(&line(0, 30));
+    assert_eq!(writer.lost_lines(), 0);
+    let holder = std::fs::OpenOptions::new()
+        .write(true)
+        .open(log.live())
+        .expect("open the live file");
+    holder.lock().expect("take the flock as the peer");
+    writer.append(&line(1, 30));
+    assert_eq!(writer.lost_lines(), 1, "blocked append is dropped, not waited on");
+    holder.unlock().expect("release the flock");
+    writer.append(&line(2, 30));
+    assert_eq!(writer.lost_lines(), 1, "appending resumes after the release");
+    assert_eq!(LogDir::size(&log.live()), 60, "lines 0 and 2 landed");
+}
