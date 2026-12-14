@@ -238,6 +238,15 @@ impl Inner {
                     run_slot.finish(
                         (!ok).then(|| anyhow!("Kernel bootstrap failed after protocol repair")),
                     );
+                    // Purge the memo once settled: it describes THIS
+                    // discard's reprovision only. Keeping the done slot
+                    // would make a second discarded repair's fresh kernel
+                    // "rejoin" the finished task and run user requests on
+                    // an unbootstrapped kernel. Only evict our own slot.
+                    let mut memo = lock(&inner.rebootstrap_memo);
+                    if matches!(memo.as_ref(), Some(current) if Arc::ptr_eq(current, &run_slot)) {
+                        *memo = None;
+                    }
                 });
                 *memo = Some(slot.clone());
                 slot
