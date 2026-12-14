@@ -15,7 +15,7 @@ use std::sync::Arc;
 use serde_json::{json, Value};
 use tokio::sync::Mutex;
 
-use super::prompt::image_refusal;
+use super::prompt::image_refusal_async;
 use super::session::{prompt_block_error, AdmittedPrompt};
 use super::types::PromptParams;
 use super::{internal_error, jsonrpc, producer, AcpModeState, ConnectionState};
@@ -31,35 +31,9 @@ pub(super) async fn handle_steer(
 ) {
     let turn = params.get("turn").and_then(Value::as_u64);
     let params = PromptParams::parse(&params);
-    // Held while the message joins: the turn cannot end in between, its
-    // end drops what it did not take.
-    let state = state.lock().await;
-    let Some(entry) = state
-        .session
-        .as_ref()
-        .filter(|entry| entry.session.id == params.session_id)
-    else {
-        let _ = tx
-            .send_response(internal_error(
-                &id,
-                &format!("Unknown ACP session: {}", params.session_id),
-            ))
-            .await;
-        return;
-    };
-    if state.session_close_in_flight
-        || entry.prompt_task.is_none()
-        || entry.session.cancel_requested()
-        || turn != Some(entry.session.producer().active_prompt_turn().await)
-    {
-        let _ = tx
-            .send_response(internal_error(
-                &id,
-                "The turn is over: send it as a prompt.",
-            ))
-            .await;
-        return;
-    }
+    // Parse and the settings-backed image check happen BEFORE the state
+    // lock: neither may stall cancel/close. The refusal frame is built
+    // here and only sent (after the lock drops) when the steer is refused.
     let prompt = match AdmittedPrompt::parse(&params.prompt) {
         Ok(prompt) => prompt,
         Err(error) => {
@@ -67,6 +41,7 @@ pub(super) async fn handle_steer(
             return;
         }
     };
+    let image_refusal = image_refusal_async(&mode, &prompt.images).await;
     let refused = |details: String| {
         jsonrpc::error_response(
             &id,
@@ -75,37 +50,63 @@ pub(super) async fn handle_steer(
             Some(&json!({ "details": details })),
         )
     };
-    if let Some(refusal) = image_refusal(&mode, &prompt.images) {
-        let _ = tx.send(refused(refusal)).await;
-        return;
-    }
-    let images = prompt
-        .images
-        .into_iter()
-        .map(|image| uh_agent::types::ImageContent {
-            data: image.data,
-            mime_type: image.mime_type,
-            rest: uh_types::JsonMap::new(),
-        })
-        .collect();
-    match mode
-        .engine
+    // Held while the message joins: the turn cannot end in between, its
+    // end drops what it did not take. That atomicity is the lock's job;
+    // sending the answer is not, so frames go out after the drop.
+    let state = state.lock().await;
+    let frame: Value = if !state
         .session
-        .steer_message(&prompt.text, images)
-        .await
+        .as_ref()
+        .is_some_and(|entry| entry.session.id == params.session_id)
     {
-        Ok(message) => {
-            // Known before the agent can take it.
-            if let uh_agent::types::AgentMessage::Standard(uh_agent::types::Message::User(user)) =
-                &message
+        internal_error(&id, &format!("Unknown ACP session: {}", params.session_id))
+    } else if let Some(details) = image_refusal {
+        refused(details)
+    } else {
+        let entry = state.session.as_ref().expect("checked above");
+        if state.session_close_in_flight
+            || entry.prompt_task.is_none()
+            || entry.session.cancel_requested()
+            || turn != Some(entry.session.producer().active_prompt_turn().await)
+        {
+            internal_error(&id, "The turn is over: send it as a prompt.")
+        } else {
+            let images = prompt
+                .images
+                .iter()
+                .map(|image| uh_agent::types::ImageContent {
+                    data: image.data.clone(),
+                    mime_type: image.mime_type.clone(),
+                    rest: uh_types::JsonMap::new(),
+                })
+                .collect();
+            match mode
+                .engine
+                .session
+                .steer_message(&prompt.text, images)
+                .await
             {
-                entry.session.steered(user.timestamp);
+                Ok(message) => {
+                    // Known before the agent can take it.
+                    if let uh_agent::types::AgentMessage::Standard(
+                        uh_agent::types::Message::User(user),
+                    ) = &message
+                    {
+                        entry.session.steered(user.timestamp);
+                    }
+                    entry.session.agent().steer(message);
+                    jsonrpc::response(&id, &json!({}))
+                }
+                Err(error) => refused(format!("{error:#}")),
             }
-            entry.session.agent().steer(message);
-            let _ = tx.send_response(jsonrpc::response(&id, &json!({}))).await;
         }
-        Err(error) => {
-            let _ = tx.send(refused(format!("{error:#}"))).await;
-        }
-    }
+    };
+    drop(state);
+    // `tx.send` for the refusal frames and `send_response` for the two
+    // response-shaped frames both park by id when the frame is a response;
+    // `send` on a response frame would bypass the parked responder, so
+    // route every frame built here through `send_response` except the
+    // parse-error frames above (which used `tx.send` historically via
+    // prompt_block_error).
+    let _ = tx.send_response(frame).await;
 }

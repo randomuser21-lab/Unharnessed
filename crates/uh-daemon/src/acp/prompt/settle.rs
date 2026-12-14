@@ -219,6 +219,10 @@ pub(super) async fn clear_prompt_slot(
         || !Arc::ptr_eq(&entry.session, session)
         || entry.session.turn_generation() != generation
     {
+        // A stale turn must not clear a newer slot, but a parked waiter
+        // must never be left asleep on a signal nobody will fire again:
+        // wake the current entry's waiters so they re-read the slot.
+        entry.prompt_task_signal.notify_waiters();
         return;
     }
     entry.prompt_task = None;

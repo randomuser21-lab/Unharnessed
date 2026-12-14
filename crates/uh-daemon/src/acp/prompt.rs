@@ -12,5 +12,5 @@ mod run;
 mod settle;
 mod turn;
 
-pub(crate) use images::image_refusal;
+pub(crate) use images::image_refusal_async;
 pub(crate) use turn::{handle_session_prompt, start_wake_turn};

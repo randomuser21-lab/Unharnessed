@@ -15,7 +15,7 @@ use super::super::session::{self, AcpSession};
 use super::super::types::PromptParams;
 use super::super::{internal_error, jsonrpc, producer, stop_reason_response, AcpModeState};
 use super::super::{AcpStopReason, ConnectionState};
-use super::images::image_refusal;
+use super::images::image_refusal_async;
 use super::run::run_prompt_turn;
 use crate::acp::faux_script_active;
 
@@ -38,23 +38,26 @@ pub(crate) async fn handle_session_prompt(
         // idle session parked here does zero wake-ups per second (the previous
         // 50 ms sleep polled ~20 times a second for as long as the wake ran).
         loop {
-            let signal = {
+            // Register for the wake BEFORE deciding to park, under the
+            // same state lock that clears the slot: a `notify_waiters`
+            // landing between the state read and `notified().await`
+            // used to be lost, parking this prompt forever.
+            let (signal, wake_running) = {
                 let guard = state.lock().await;
-                guard
-                    .session
-                    .as_ref()
-                    .map(|entry| Arc::clone(&entry.prompt_task_signal))
+                let Some(entry) = guard.session.as_ref() else {
+                    // The session closed while we waited: nothing to admit into.
+                    return;
+                };
+                let signal = Arc::clone(&entry.prompt_task_signal);
+                let mut notified = Box::pin(signal.notified_owned());
+                notified.as_mut().enable();
+                let wake_running = entry.prompt_task.is_some() && entry.prompt_is_wake;
+                (notified, wake_running)
             };
-            let Some(signal) = signal else {
-                // The session closed while we waited: nothing to admit into.
-                return;
-            };
-            signal.notified().await;
-            if !wake_turn_running(&state).await
-                && admit_session_prompt(&id, &raw_params, &state, &mode, &tx).await
-            {
+            if !wake_running && admit_session_prompt(&id, &raw_params, &state, &mode, &tx).await {
                 break;
             }
+            signal.await;
         }
     });
 }
@@ -70,10 +73,18 @@ async fn admit_session_prompt(
     tx: &producer::FrameSink,
 ) -> bool {
     let params = PromptParams::parse(raw_params);
+    // The image refusal reads settings files: take it (on the blocking
+    // pool) BEFORE the state lock, so the lock is never held across
+    // file IO. Parse failure here is the in-lock parse's business.
+    let precomputed_refusal = match session::AdmittedPrompt::parse(&params.prompt) {
+        Ok(prompt) => image_refusal_async(mode, &prompt.images).await,
+        Err(_) => None,
+    };
     // Admission: one prompt turn at a time, behind any started cancellation.
     let mut guard = state.lock().await;
     let closing = guard.session_close_in_flight;
     let Some(entry) = guard.session.as_mut() else {
+        drop(guard);
         let _ = tx
             .send_response(internal_error(
                 id,
@@ -87,6 +98,7 @@ async fn admit_session_prompt(
     // on whichever session happens to be open (and stream under that id).
     // `session/close` and `session/cancel` apply the same admission rule.
     if entry.session.id != params.session_id {
+        drop(guard);
         let _ = tx
             .send_response(internal_error(
                 id,
@@ -96,6 +108,7 @@ async fn admit_session_prompt(
         return true;
     }
     if closing {
+        drop(guard);
         let _ = tx
             .send_response(internal_error(
                 id,
@@ -108,6 +121,7 @@ async fn admit_session_prompt(
         if entry.prompt_is_wake {
             return false;
         }
+        drop(guard);
         let _ = tx
             .send_response(internal_error(
                 id,
@@ -136,6 +150,7 @@ async fn admit_session_prompt(
         session.drop_steers();
         session.clear_cancel();
         session.poke_wakes();
+        drop(guard);
         let _ = tx
             .send_response(jsonrpc::response(
                 id,
@@ -149,12 +164,14 @@ async fn admit_session_prompt(
         Ok(prompt) => prompt,
         Err(error) => {
             session.producer().finish_prompt(turn_id).await;
+            drop(guard);
             let _ = tx.send(session::prompt_block_error(id, &error)).await;
             return true;
         }
     };
-    if let Some(refusal) = image_refusal(mode, &admitted_prompt.images) {
+    if let Some(refusal) = precomputed_refusal {
         session.producer().finish_prompt(turn_id).await;
+        drop(guard);
         let _ = tx
             .send_response(jsonrpc::error_response(
                 id,
@@ -185,15 +202,6 @@ async fn admit_session_prompt(
     )));
     entry.prompt_is_wake = false;
     true
-}
-
-async fn wake_turn_running(state: &Arc<Mutex<ConnectionState>>) -> bool {
-    state
-        .lock()
-        .await
-        .session
-        .as_ref()
-        .is_some_and(|entry| entry.prompt_task.is_some() && entry.prompt_is_wake)
 }
 
 /// What starts a prompt turn.
