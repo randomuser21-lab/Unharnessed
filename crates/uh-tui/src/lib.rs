@@ -13,6 +13,7 @@
 // The crate's surface is `live` (the terminal UI's entry points) and `agent`
 // (the process it drives), read by `crates/uh-cli`. Every other module is
 // private, and its `pub(crate)` items are the crate's own.
+mod acp;
 pub mod agent;
 mod canvas;
 mod cell;

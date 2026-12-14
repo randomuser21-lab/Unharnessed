@@ -7,6 +7,7 @@ use std::rc::Rc;
 
 use unicode_width::UnicodeWidthStr;
 
+use crate::acp;
 use crate::canvas::Canvas;
 use crate::cell::{python, summary};
 use crate::chat::{Chat, Item, Kind, Ran, Stream, Tone, ToolStatus, Turn, TurnState};
@@ -1038,12 +1039,27 @@ fn item_lines(
         }
         Kind::Text(stream) => {
             let streaming = running && at + 1 == turn.items.len();
-            let text = if streaming {
-                markdown::healed(&stream.text)
-            } else {
-                stream.text.as_str().into()
+            let healed = streaming.then(|| markdown::healed(&stream.text));
+            let source = healed.as_deref().unwrap_or(stream.text.as_str());
+            // A tag the harness put at the head of the message is its own row,
+            // drawn as a cell's; the message follows. A tag still streaming is
+            // held back whole rather than shown half written.
+            let (tag, body) = match acp::head(source) {
+                Some((tag, rest)) => (Some(tag), rest),
+                None => (None, source),
             };
-            Rc::new(markdown::render(&text, width, Ink::text()))
+            let body = if streaming {
+                acp::pending(body).map_or(body, |open| &body[..open])
+            } else {
+                body
+            };
+            let mut out = Vec::new();
+            if let Some(tag) = &tag {
+                out.push(tag_line(tag, item.at, now, width));
+            }
+            let body = acp::inline(body);
+            out.extend(markdown::render(&body, width, Ink::text()));
+            Rc::new(out)
         }
         // A cell is drawn by `run_lines`, which `pieces` gathers every one of
         // into a run: none reaches here. Spelled out rather than wildcarded, so
@@ -1303,6 +1319,24 @@ fn thought(
     }
     out.extend(under(rows));
     out
+}
+
+/// A message's ACP tag on a row of its own, in the grammar of a cell's line:
+/// its mark, what the line is, the ref it names, and what it carried.
+fn tag_line(tag: &acp::Tag, at: f64, now: f64, width: usize) -> Line {
+    let start = joined([lead(acp::role(tag).mark()), glyphs("Ref", Ink::muted(), 0)]);
+    let meta = glyphs(&format!(" · {}", acp::meta(tag)), Ink::faint(), 0);
+    let taken = self::width(&start) + 1 + self::width(&meta);
+    let head = joined([
+        start,
+        glyphs(" ", Ink::muted(), 0),
+        fit(
+            glyphs(acp::target(tag), Ink::of(INK, 0.82), 0),
+            width.saturating_sub(taken),
+        ),
+        meta,
+    ]);
+    Line::of(head).faded(progress(now, at, FADE_IN))
 }
 
 /// A cell the agent runs, as one line: its mark, what it does, the command
