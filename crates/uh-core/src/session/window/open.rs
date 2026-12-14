@@ -228,13 +228,24 @@ impl WindowedSessionStore {
             }
         }
         let Some(FileEntry::Header {
-            header: SessionHeader {
-                version: Some(3), ..
-            },
+            header:
+                SessionHeader {
+                    version: Some(3),
+                    id: header_id,
+                    ..
+                },
         }) = &header
         else {
             return Ok(None);
         };
+        // The header id names `session-artifacts/<id>/` for every artifact
+        // write, so a crafted `../../..` id must never be adopted on this
+        // path (the full open refuses it in `set_session_file`). Decline to
+        // that reader, which refuses loudly, instead of serving a window
+        // over a traversal id.
+        if crate::session::validate_session_id(header_id).is_err() {
+            return Ok(None);
+        }
         if expected.is_some() {
             return Ok(None);
         }
@@ -359,14 +370,30 @@ impl WindowedSessionStore {
         // original `file` is seeked to the retained suffix afterwards.
         let mut header = Vec::new();
         {
+            // Bounded: the header is one small row, and a file that grew a
+            // giant first line after the sidecar was certified must decline
+            // to the reverse-scan path instead of allocating it whole.
             let mut header_reader = std::io::BufReader::new(file.try_clone()?);
-            header_reader.read_until(b'\n', &mut header)?;
+            header_reader
+                .by_ref()
+                .take(MAX_WINDOW_BYTES + 1)
+                .read_until(b'\n', &mut header)?;
+            if header.len() as u64 > MAX_WINDOW_BYTES {
+                return Ok(None);
+            }
         }
         reads.jsonl_bytes += header.len() as u64;
         reads.jsonl_ranges.push((0, header.len() as u64));
         let Ok(canonical) = serde_json::from_slice::<FileEntry>(&header) else {
             return Ok(None);
         };
+        // Same adoption gate as the cold path: a snapshot over a crafted
+        // header id must decline to the full reader, never be served.
+        if let FileEntry::Header { header } = &canonical {
+            if crate::session::validate_session_id(&header.id).is_err() {
+                return Ok(None);
+            }
+        }
         let file_len = file.metadata()?.len();
         if serde_json::to_string(&canonical)? != snapshot.header
             || snapshot.start < header.len() as u64

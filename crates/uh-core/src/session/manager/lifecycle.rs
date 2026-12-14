@@ -326,7 +326,16 @@ impl SessionManager {
                 // that as an error instead of an empty session the operator
                 // would then append to. A file the loader admits (or an empty
                 // or missing one) opens normally here.
-                load_entries_from_file(&path, false)?;
+                let entries = load_entries_from_file(&path, false)?;
+                // Refuse a crafted header id here (as an error, not the
+                // panic `Self::open` would raise): it names the artifact
+                // directory every later write joins onto.
+                if let Some(id) = entries.iter().find_map(|entry| match entry {
+                    FileEntry::Header { header } => Some(header.id.as_str()),
+                    _ => None,
+                }) {
+                    validate_session_id(id).map_err(|error| anyhow::anyhow!("{error}"))?;
+                }
                 return Ok(Self::open(&cwd, &session_dir, &path));
             };
             let mut manager = Self::persisted(&cwd, &session_dir);
@@ -334,6 +343,9 @@ impl SessionManager {
                 Some(FileEntry::Header { header }) => header.id.clone(),
                 _ => unreachable!("window validates header"),
             };
+            if let Err(error) = validate_session_id(&manager.session_id) {
+                return Err(anyhow::anyhow!("{error}"));
+            }
             manager.session_file = Some(path);
             // The production adoption path: one-copy move (the test
             // constructor rides the same detach semantics the daemon's
@@ -356,7 +368,17 @@ impl SessionManager {
     /// straight to disk — never deferred behind the bootstrap rule, whose
     /// `flushed = false` would later send `flush_now` into the
     /// window-failing rewrite path.
+    /// # Panics
+    ///
+    /// Panics when the window's header id is not a plain directory name
+    /// (see [`validate_session_id`]): adopting it would let artifact writes
+    /// walk out of `session-artifacts/<id>/`.
     pub fn adopt_window(&mut self, mut window: super::window::WindowedSessionStore) {
+        if let Some(FileEntry::Header { header }) = window.entries().first() {
+            if let Err(error) = validate_session_id(&header.id) {
+                panic!("refusing to adopt windowed session: {error}");
+            }
+        }
         // One-copy adoption: the walk's parsed trees move in (no `to_vec`
         // clone), and the raw JSONL lines drop here — the file itself is the
         // durable raw copy, and a second resident typed copy plus the raw
@@ -490,6 +512,9 @@ impl SessionManager {
         let mut session_file: Option<PathBuf> = None;
         if self.persist {
             if options.id.is_some() {
+                if let Err(error) = validate_session_id(&session_id) {
+                    panic!("refusing to create session: {error}");
+                }
                 let candidate = get_session_file_path(&self.session_dir, &session_id);
                 assert!(
                     !candidate.exists(),

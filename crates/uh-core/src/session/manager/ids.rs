@@ -22,8 +22,18 @@ fn create_uuid_v7() -> String {
     uuid::Uuid::now_v7().to_string()
 }
 
+/// The session file for `session_id` under `session_dir`.
+///
+/// # Panics
+///
+/// Panics when `session_id` is not a plain directory-name component (see
+/// [`crate::session::validate_session_id`]): joining it unchecked would let an
+/// id such as `../../x` name a file outside `session_dir`.
 #[must_use]
 pub fn get_session_file_path(session_dir: &Path, session_id: &str) -> PathBuf {
+    if let Err(error) = crate::session::validate_session_id(session_id) {
+        panic!("refusing to build a session file path: {error}");
+    }
     session_dir.join(format!("{session_id}.jsonl"))
 }
 
