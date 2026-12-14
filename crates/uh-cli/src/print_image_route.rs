@@ -3,6 +3,22 @@
 //! per-process catalog memo (`ImageRouteCatalog`) the decision and the arm
 //! share. Split out of `print_runtime` (the headless print engine).
 
+/// The auth `decide()` accepted for one routed model, keyed by
+/// (provider, id): a concurrent decide() for model B overwriting the
+/// slot must never supply B's credentials to a swap for model A.
+type AcceptedAuth = (String, String, uh_core::models::ResolvedRequestAuth);
+
+fn accepted_auth_for(
+    accepted: &Option<AcceptedAuth>,
+    provider: &str,
+    id: &str,
+) -> Option<uh_core::models::ResolvedRequestAuth> {
+    accepted
+        .as_ref()
+        .filter(|(p, i, _)| p == provider && i == id)
+        .map(|(_, _, auth)| auth.clone())
+}
+
 /// The auth.json (and models.toml) stat identity the image-route catalog
 /// memo keys on: a change to either file's size, mtime or inode supersedes
 /// the cached set, so a credential write that rewrites auth.json (or a
@@ -249,9 +265,8 @@ pub(crate) fn headless_image_model_router(
     // a window where an auth.json write between the decision and the arm made
     // the pair unresolvable, and the arm then installed the route with empty
     // credentials.
-    let accepted_auth: std::sync::Arc<
-        parking_lot::Mutex<Option<uh_core::models::ResolvedRequestAuth>>,
-    > = std::sync::Arc::new(parking_lot::Mutex::new(None));
+    let accepted_auth: std::sync::Arc<parking_lot::Mutex<Option<AcceptedAuth>>> =
+        std::sync::Arc::new(parking_lot::Mutex::new(None));
     let decide_auth = std::sync::Arc::clone(&accepted_auth);
     let decide_provider_target = std::sync::Arc::clone(provider_target);
     let decide_armed_from = std::sync::Arc::clone(&armed_from);
@@ -330,13 +345,22 @@ pub(crate) fn headless_image_model_router(
                 .as_ref()
                 .ok()
                 .and_then(Option::as_ref)
-                .and_then(|resolved| image_route_resolved_auth(&decide_agent_dir, &resolved.model));
+                .and_then(|resolved| {
+                    image_route_resolved_auth(&decide_agent_dir, &resolved.model).map(|auth| {
+                        (
+                            resolved.model.provider.as_str().to_string(),
+                            resolved.model.id.clone(),
+                            auth,
+                        )
+                    })
+                });
             *decide_auth.lock() = accepted;
             decision
         },
     );
     let swap_target = {
         let provider_target = std::sync::Arc::clone(provider_target);
+        let accepted_auth = std::sync::Arc::clone(&accepted_auth);
         let arm_agent_dir = agent_dir;
         let armed_to = std::sync::Arc::clone(&armed_to);
         std::sync::Arc::new(move |route: Option<&uh_core::models::ResolvedImageModel>| {
@@ -345,7 +369,14 @@ pub(crate) fn headless_image_model_router(
                 // its own — a fresh resolution of the same memo. Either way a
                 // missing answer means the route cannot be served, and a turn
                 // without credentials must not leave the process.
-                let accepted = accepted_auth.lock().clone();
+                // Only the auth accepted for THIS (provider, id) may be
+                // installed; a mismatched/stale entry means a concurrent
+                // decide() replaced it, so resolve fresh for this model.
+                let accepted = accepted_auth_for(
+                    &accepted_auth.lock().clone(),
+                    resolved.model.provider.as_str(),
+                    &resolved.model.id,
+                );
                 let Some(resolved_auth) =
                     accepted.or_else(|| image_route_resolved_auth(&arm_agent_dir, &resolved.model))
                 else {
@@ -377,6 +408,7 @@ pub(crate) fn headless_image_model_router(
                 *armed_to.lock() = Some(target.clone());
                 crate::print_runtime::write_provider_target(&provider_target, Some(target));
             } else {
+                *accepted_auth.lock() = None;
                 // Restore the captured session target ONLY when the slot
                 // still holds the routed target the arm wrote: a mid-run
                 // `/model` switch rewrote the slot with the new session
@@ -409,5 +441,34 @@ pub(crate) fn headless_image_model_router(
     uh_core::session_engine::image_model_routing::ImageModelRouter {
         decide,
         swap_target,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn auth(key: &str) -> uh_core::models::ResolvedRequestAuth {
+        uh_core::models::ResolvedRequestAuth {
+            ok: true,
+            api_key: Some(key.to_string()),
+            headers: None,
+            error: None,
+        }
+    }
+
+    #[test]
+    fn accepted_auth_only_matches_its_own_provider_and_id() {
+        let slot = Some(("prov-b".to_string(), "model-a".to_string(), auth("b-key")));
+        // Same id, different provider: not a match (shared ids across providers).
+        assert!(accepted_auth_for(&slot, "prov-a", "model-a").is_none());
+        // Same provider, different id: not a match.
+        assert!(accepted_auth_for(&slot, "prov-b", "model-z").is_none());
+        // Exact (provider, id): the accepted auth.
+        assert_eq!(
+            accepted_auth_for(&slot, "prov-b", "model-a").map(|a| a.api_key),
+            Some(Some("b-key".to_string()))
+        );
+        assert!(accepted_auth_for(&None, "prov-b", "model-a").is_none());
     }
 }
