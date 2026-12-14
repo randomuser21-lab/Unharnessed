@@ -77,8 +77,29 @@ impl Scratchpad {
     /// operations still work within the run.
     #[must_use]
     pub fn under_session(session_dir: &Path) -> Self {
+        Self::under_session_for(session_dir, "")
+    }
+
+    /// [`Self::under_session`] with the session id: an empty `session_dir`
+    /// (in-memory session) falls back to a per-process, per-session temp
+    /// store (`<temp>/unharnessed-scratchpad/<pid>-<session digest>/`)
+    /// instead of ONE shared temp directory every in-memory session in
+    /// every process wrote the same keys (`b1`, `b2`, ...) into — cross-
+    /// session collisions served one session's bytes to another.
+    #[must_use]
+    pub fn under_session_for(session_dir: &Path, session_id: &str) -> Self {
         let base = if session_dir.as_os_str().is_empty() {
-            std::env::temp_dir().join("unharnessed-scratchpad")
+            let mut name = std::process::id().to_string();
+            if !session_id.is_empty() {
+                let digest = sha2::Sha256::digest(session_id.as_bytes());
+                let mut hex = String::with_capacity(16);
+                for byte in digest.iter().take(8) {
+                    let _ = write!(hex, "{byte:02x}");
+                }
+                name.push('-');
+                name.push_str(&hex);
+            }
+            std::env::temp_dir().join("unharnessed-scratchpad").join(name)
         } else {
             session_dir.to_path_buf()
         };
@@ -322,9 +343,59 @@ fn now_millis() -> u64 {
 /// parent-directory sync) answers both. The record is re-parsed on read, so a
 /// file torn by anything else is still refused there, not served.
 fn write_record_atomic(file: &Path, record: &StoredContext) -> anyhow::Result<()> {
+    // Publish-without-overwrite, NOT rename-replace: `atomic_write` renames
+    // onto the destination, so two concurrent puts of the same key both
+    // passed `put`'s exists() check and the SECOND rename silently replaced
+    // the bytes a tombstone already pointed at. Here the record is written
+    // to a private temp in the same directory, fsynced, then published with
+    // `hard_link`, which FAILS with AlreadyExists when the destination
+    // landed first — exactly one concurrent put wins, the loser is refused.
+    use std::io::Write as _;
     let json = serde_json::to_string(record)?;
-    crate::platform::atomic_write(file, &json, crate::platform::Durability::Fsync)?;
-    Ok(())
+    static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let mut temp_name = file.as_os_str().to_os_string();
+    temp_name.push(format!(
+        ".{}-{}.tmp",
+        std::process::id(),
+        TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let temp = PathBuf::from(temp_name);
+    let publish = |temp: &Path| -> anyhow::Result<()> {
+        let mut options = std::fs::OpenOptions::new();
+        options.create_new(true).write(true);
+        crate::platform::perms::set_private_mode(&mut options);
+        let mut handle = options.open(temp)?;
+        handle.write_all(json.as_bytes())?;
+        handle.sync_all()?;
+        drop(handle);
+        crate::platform::perms::restrict_file(temp)?;
+        match std::fs::hard_link(temp, file) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                anyhow::bail!(
+                    "scratchpad key {:?} is already stored: a tombstone in the transcript                      points at it, so it cannot be replaced",
+                    record.key
+                );
+            }
+            Err(error) => return Err(error.into()),
+        }
+        // The destination is durable by name now; sync the directory entry
+        // (a failed sync after the link is reported, like `atomic_write`).
+        #[cfg(unix)]
+        {
+            let parent = file.parent().unwrap_or_else(|| Path::new("."));
+            if let Err(error) = std::fs::File::open(parent).and_then(|dir| dir.sync_all()) {
+                return Err(error.into());
+            }
+        }
+        Ok(())
+    };
+    let result = publish(&temp);
+    // The temp name is ours alone: on success it is a second name for the
+    // published inode, on failure it holds unpublished bytes. Either way it
+    // never stays behind.
+    let _ = std::fs::remove_file(&temp);
+    result
 }
 
 /// Handle a `scratchpad.*` host request from the kernel REPL.
@@ -338,7 +409,8 @@ pub fn handle_scratchpad_host_request(
     payload: &serde_json::Value,
     session: &SessionManager,
 ) -> anyhow::Result<serde_json::Value> {
-    let scratchpad = Scratchpad::under_session(session.get_session_dir());
+    let scratchpad =
+        Scratchpad::under_session_for(session.get_session_dir(), session.get_session_id());
     let record = payload.as_object().cloned().unwrap_or_default();
     match request_type {
         "scratchpad.put" => {
@@ -455,6 +527,56 @@ mod tests {
         pad.put("b1", "verbatim conversation text").unwrap();
         let dir_mode = std::fs::metadata(&pad.dir).unwrap().permissions().mode() & 0o777;
         assert_eq!(dir_mode, 0o700, "an existing loose store must be tightened");
+    }
+
+    /// Two concurrent puts of one key: exactly one wins. The old
+    /// exists()-then-rename-replace published BOTH (the second rename
+    /// replaced the first), serving one put's bytes for the other's
+    /// tombstone.
+    #[test]
+    fn concurrent_puts_of_one_key_publish_exactly_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let pad = Scratchpad::new(dir.path().join("scratchpad"));
+        let mut handles = Vec::new();
+        for content in ["writer A's bytes", "writer B's bytes"] {
+            let pad = pad.clone();
+            handles.push(std::thread::spawn(move || pad.put("b1", content)));
+        }
+        let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let winners: Vec<_> = results.iter().filter(|r| r.is_ok()).collect();
+        assert_eq!(winners.len(), 1, "exactly one concurrent put may win: {results:?}");
+        let loser = results.iter().find(|r| r.is_err()).unwrap();
+        assert!(loser.as_ref().unwrap_err().to_string().contains("already stored"));
+        let served = pad.get("b1").unwrap().unwrap();
+        assert!(
+            ["writer A's bytes", "writer B's bytes"].contains(&served.content.as_str()),
+            "the stored bytes are the winner's, never a torn mix: {:?}",
+            served.content
+        );
+    }
+
+    /// An in-memory session's fallback store is isolated per session id:
+    /// two sessions writing `b1` into the shared temp fallback used to
+    /// collide (and leak each other's bytes).
+    #[test]
+    fn empty_session_dir_fallback_is_per_session() {
+        let uniqueness = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let one = Scratchpad::under_session_for(
+            Path::new(""),
+            &format!("session-one-{uniqueness}"),
+        );
+        let two = Scratchpad::under_session_for(
+            Path::new(""),
+            &format!("session-two-{uniqueness}"),
+        );
+        assert_ne!(one.dir, two.dir);
+        one.put("b1", "session one's bytes").unwrap();
+        assert!(two.get("b1").unwrap().is_none());
+        let served = one.get("b1").unwrap().unwrap();
+        assert_eq!(served.content, "session one's bytes");
     }
 
     #[test]
