@@ -276,7 +276,13 @@ fn serialize_tagged_block<T: Serialize, S: serde::Serializer>(
         "type".to_string(),
         serde_json::Value::String(tag.to_string()),
     );
-    map.extend(entries);
+    // Entries move in after the tag, but an entry carrying the tag key
+    // itself (a `rest` field named "type") must not overwrite it.
+    for (key, value) in entries {
+        if key != "type" {
+            map.insert(key, value);
+        }
+    }
     serde_json::Value::Object(map).serialize(serializer)
 }
 
@@ -703,12 +709,33 @@ pub trait AgentTool: Send + Sync + 'static {
         on_update: AgentToolUpdateCallback,
     ) -> BoxFut<'static, anyhow::Result<Vec<(String, AgentToolResult)>>> {
         Box::pin(async move {
+            // Per-call errors, like the single-call path: one failing call
+            // must not abort the remaining calls in the batch (the old `?`
+            // dropped every later result). An aborted signal short-circuits
+            // the rest without executing them.
             let mut results = Vec::with_capacity(calls.len());
             for (id, params) in calls {
-                let result = self
+                if signal.is_aborted() {
+                    results.push((id, AgentToolResult::error("Tool execution aborted")));
+                    continue;
+                }
+                let result = match self
                     .clone()
                     .execute(id.clone(), params, signal.clone(), on_update.clone())
-                    .await?;
+                    .await
+                {
+                    Ok(result) => result,
+                    Err(error) => {
+                        let text = if signal.is_aborted()
+                            && crate::abort::is_abort_error(&error)
+                        {
+                            "Tool execution aborted".to_string()
+                        } else {
+                            format!("{error:#}")
+                        };
+                        AgentToolResult::error(text)
+                    }
+                };
                 results.push((id, result));
             }
             Ok(results)

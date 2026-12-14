@@ -14,22 +14,13 @@ pub fn calculate_context_tokens(usage: &Value) -> u64 {
         .and_then(Value::as_u64)
         .filter(|total| *total > 0)
         .unwrap_or_else(|| {
-            usage
-                .get("input")
-                .and_then(Value::as_u64)
-                .unwrap_or_default()
-                + usage
-                    .get("output")
-                    .and_then(Value::as_u64)
-                    .unwrap_or_default()
-                + usage
-                    .get("cacheRead")
-                    .and_then(Value::as_u64)
-                    .unwrap_or_default()
-                + usage
-                    .get("cacheWrite")
-                    .and_then(Value::as_u64)
-                    .unwrap_or_default()
+            // Saturating: a crafted usage object with near-u64::MAX fields
+            // must clamp, not wrap to a tiny context estimate.
+            let field = |key: &str| usage.get(key).and_then(Value::as_u64).unwrap_or_default();
+            field("input")
+                .saturating_add(field("output"))
+                .saturating_add(field("cacheRead"))
+                .saturating_add(field("cacheWrite"))
         })
 }
 
@@ -101,6 +92,25 @@ mod tests {
                 &json!({ "totalTokens": 0, "input": 10, "output": 20, "cacheRead": 5, "cacheWrite": 7 })
             ),
             42
+        );
+    }
+
+    #[test]
+    fn context_token_sum_saturates_instead_of_wrapping() {
+        // Finding: the four-field sum used plain `+`, so a crafted usage
+        // near u64::MAX wrapped to a small (or debug-panicking) total.
+        let usage = json!({
+            "input": u64::MAX,
+            "output": u64::MAX,
+            "cacheRead": 5,
+            "cacheWrite": 7
+        });
+        assert_eq!(calculate_context_tokens(&usage), u64::MAX);
+        let usage = json!({ "input": u64::MAX - 3, "output": 10 });
+        assert_eq!(calculate_context_tokens(&usage), u64::MAX);
+        assert_eq!(
+            calculate_context_tokens(&json!({ "input": 1, "output": 2 })),
+            3
         );
     }
 

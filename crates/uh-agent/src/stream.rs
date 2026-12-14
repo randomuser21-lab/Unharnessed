@@ -249,6 +249,11 @@ struct SharedStreamState {
     result: std::sync::Mutex<Option<AssistantMessage>>,
     notify: Notify,
     closed: std::sync::Mutex<bool>,
+    /// Live producer handles (`AssistantMessageEventStreamHandle` clones).
+    /// Dropping the last one without `end()` closes the stream, so a
+    /// consumer awaiting `result()` gets the documented error instead of
+    /// hanging forever on a `Notify` nobody will ever fire.
+    producers: std::sync::atomic::AtomicUsize,
     /// Current-thread overflow drops from `block_send`, aggregated and
     /// logged once when the stream ends/closes (see `log_dropped_overflow`).
     dropped_overflow: std::sync::atomic::AtomicUsize,
@@ -272,7 +277,6 @@ impl SharedStreamState {
 
 /// Producer handle of an [`AssistantMessageEventStream`] (the TS
 /// `EventStream<AssistantMessageEvent, AssistantMessage>` shape).
-#[derive(Clone)]
 pub struct AssistantMessageEventStreamHandle {
     tx: mpsc::Sender<AssistantMessageEvent>,
     shared: Arc<SharedStreamState>,
@@ -297,6 +301,7 @@ pub fn event_stream() -> (
         result: std::sync::Mutex::new(None),
         notify: Notify::new(),
         closed: std::sync::Mutex::new(false),
+        producers: std::sync::atomic::AtomicUsize::new(1),
         dropped_overflow: std::sync::atomic::AtomicUsize::new(0),
     });
     (
@@ -306,6 +311,40 @@ pub fn event_stream() -> (
         },
         AssistantMessageEventStream { rx, shared },
     )
+}
+
+impl Clone for AssistantMessageEventStreamHandle {
+    fn clone(&self) -> Self {
+        self.shared
+            .producers
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self {
+            tx: self.tx.clone(),
+            shared: Arc::clone(&self.shared),
+        }
+    }
+}
+
+impl Drop for AssistantMessageEventStreamHandle {
+    fn drop(&mut self) {
+        // The last producer going away without `end()` (or a terminal push)
+        // must still settle the stream: mark it closed and wake any
+        // `result()`/`next_event()` waiter, which then surfaces the
+        // documented "ended without a terminal event" error. Poison is
+        // recovered here because `Drop` must never panic (a drop during
+        // unwinding would abort instead).
+        let last = self
+            .shared
+            .producers
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst)
+            == 1;
+        if last {
+            *self.shared.closed.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+                true;
+            self.shared.notify.notify_waiters();
+            self.shared.log_dropped_overflow();
+        }
+    }
 }
 
 impl AssistantMessageEventStreamHandle {
@@ -429,5 +468,53 @@ impl ModelStream for AssistantMessageEventStream {
         *self.shared.closed.lock().unwrap() = true;
         self.shared.notify.notify_waiters();
         self.shared.log_dropped_overflow();
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn result_errors_when_last_producer_drops_without_end() {
+        // Failure list: result() hung forever when the producer handle was
+        // dropped without end()/a terminal event (the channel closed but
+        // the Notify never fired).
+        let (handle, mut consumer) = event_stream();
+        drop(handle);
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            consumer.result(),
+        )
+        .await
+        .expect("result() must settle once the last producer is gone");
+        let error = outcome.expect_err("no terminal event was ever pushed");
+        assert!(
+            error.to_string().contains("without a terminal"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn result_waits_while_a_producer_clone_survives() {
+        // Clones count as producers: only the last drop closes the stream.
+        let (handle, mut consumer) = event_stream();
+        let surviving_clone = handle.clone();
+        drop(handle);
+        let pending = tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            consumer.result(),
+        )
+        .await;
+        assert!(pending.is_err(), "result() must wait on a live producer");
+        drop(surviving_clone);
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            consumer.result(),
+        )
+        .await
+        .expect("result() must settle after the last clone drops");
+        assert!(outcome.is_err(), "stream ended without a terminal event");
     }
 }
