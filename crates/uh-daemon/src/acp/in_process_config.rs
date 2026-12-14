@@ -324,7 +324,6 @@ async fn apply_in_process_model_switch(
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
-    let previous_target_for_rollback = previous_target.clone();
     let previous_model = mode.current_model().await;
     let previous_api_key = mode.current_api_key().await;
     // The service-tier preference survives the switch, passed through
@@ -406,18 +405,13 @@ async fn apply_in_process_model_switch(
         .map_err(|error| anyhow::anyhow!("the settings persist task failed: {error}"))?
     };
     if let Err(error) = persist {
-        // The live trio already swapped at this point: roll it back so
-        // the refusal does not report failure for a partly-applied
-        // switch. (The durable `model_change` row stays in the session
-        // file; the next successful switch supersedes it.)
-        roll_back_model(
-            session,
-            mode,
-            previous_model.as_ref(),
-            previous_target_for_rollback,
-            previous_api_key.clone(),
-        )
-        .await;
+        // No rollback here: TS `setModel` rejects a failed settings
+        // write with the switched session already applied (the live
+        // trio above AND the durable `model_change` row stay switched;
+        // only the next-session default is missing). Rolling back
+        // would split the session the effort gate answers for from the
+        // model the turns run on, and would re-admit levels the
+        // switched model does not support.
         anyhow::bail!(error);
     }
     // The thinking level follows the switch (TS
