@@ -84,7 +84,18 @@ impl Providers {
         let models_toml = self.agent_dir.join("models.toml");
         let servers = tokio::task::spawn_blocking(move || local::local_providers(&models_toml));
         let (rows, servers) = tokio::join!(self.catalog.rows(), servers);
-        let servers = servers.unwrap_or_default();
+        let servers = match servers {
+            Ok(servers) => servers,
+            Err(error) => {
+                // Degrade to the catalog rows, but loudly: a panicked
+                // local-servers task must not look like "no local servers".
+                tracing::warn!(
+                    event = "local_providers_failed",
+                    "local provider discovery failed: {error}"
+                );
+                Vec::new()
+            }
+        };
         rows.iter()
             .map(|row| {
                 let server = servers.iter().find(|server| server.id == row.id);
