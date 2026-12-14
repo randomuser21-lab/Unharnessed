@@ -230,6 +230,37 @@ fn resolves_symlinked_user_and_project_resources_once() {
     }
 }
 
+/// A symlink cycle inside a discovered directory (and a symlink back to an
+/// ancestor) terminates instead of recursing until the stack blows, and the
+/// real files are still found once.
+#[test]
+fn symlink_cycle_inside_discovered_dirs_terminates() {
+    use std::os::unix::fs::symlink;
+    let fixture = Fixture::new();
+    let prompts = fixture.agent_dir.join("prompts");
+    write(&prompts.join("hello.md"), "Hello prompt");
+    // Cycle: prompts/loop -> prompts; upward: prompts/up -> agent_dir.
+    symlink(&prompts, prompts.join("loop")).unwrap();
+    symlink(&fixture.agent_dir, prompts.join("up")).unwrap();
+    let skills = fixture.agent_dir.join("skills");
+    skill_md(&skills, "loopy", "Loopy skill");
+    symlink(&skills, skills.join("again")).unwrap();
+
+    let result = fixture.manager.resolve();
+    let hello: Vec<_> = result
+        .prompts
+        .iter()
+        .filter(|r| r.path == prompts.join("hello.md"))
+        .collect();
+    assert_eq!(hello.len(), 1, "prompt found once despite the cycle");
+    let loopy: Vec<_> = result
+        .skills
+        .iter()
+        .filter(|r| r.path == skills.join("loopy").join("SKILL.md"))
+        .collect();
+    assert_eq!(loopy.len(), 1, "skill found once despite the cycle");
+}
+
 // -- .agents/skills ancestor scan -----------------------------------------------
 
 #[test]

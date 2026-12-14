@@ -12,6 +12,48 @@ use super::super::source::path_relative;
 /// Ignore-file names consulted during resource discovery.
 const IGNORE_FILE_NAMES: [&str; 3] = [".gitignore", ".ignore", ".fdignore"];
 
+/// Maximum directory nesting explored during discovery. Guards against
+/// unbounded recursion (e.g. a symlink cycle, or a symlink to `/`) causing a
+/// stack overflow or a whole-filesystem walk.
+const MAX_DISCOVERY_DEPTH: usize = 64;
+
+/// Canonicalize `path`, falling back to the path itself when it cannot be
+/// read (an unreadable entry is never descended into anyway).
+fn canonical_or_self(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// The ancestor stack a walk seeds with: the canonical root and every
+/// ancestor of it. Seeding the ancestors too (not just the root) means a
+/// symlink pointing at `/`, the parent, or any higher directory is already
+/// an ancestor and is skipped instead of re-walking the filesystem from
+/// there; a symlink to a sibling directory outside the root is not an
+/// ancestor and still resolves (the shared-resources case).
+fn seed_ancestors(root: &Path) -> Vec<PathBuf> {
+    let mut ancestors = Vec::new();
+    let mut current = Some(canonical_or_self(root));
+    while let Some(dir) = current {
+        let parent = dir.parent().map(Path::to_path_buf);
+        ancestors.push(dir);
+        current = parent;
+    }
+    ancestors
+}
+
+/// The canonical path to descend into, or `None` when the descent must be
+/// cut: at/ past the depth bound, or back onto an ancestor directory (a
+/// symlink cycle).
+fn descend_guard(path: &Path, depth: usize, ancestors: &[PathBuf]) -> Option<PathBuf> {
+    if depth >= MAX_DISCOVERY_DEPTH {
+        return None;
+    }
+    let canonical = canonical_or_self(path);
+    if ancestors.contains(&canonical) {
+        return None;
+    }
+    Some(canonical)
+}
+
 /// Skill discovery styles: `pi` reads root markdown skills in addition to
 /// `SKILL.md` packages; `agents` only reads `SKILL.md` packages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -213,7 +255,8 @@ impl FileKind {
 /// skipping dotfiles and `node_modules`.
 pub(crate) fn collect_files(dir: &Path, kind: FileKind) -> Vec<PathBuf> {
     let mut matcher = IgnoreMatcher::new();
-    collect_files_inner(dir, kind, true, &mut matcher, dir)
+    let mut ancestors = seed_ancestors(dir);
+    collect_files_inner(dir, kind, true, &mut matcher, dir, 0, &mut ancestors)
 }
 
 fn collect_files_inner(
@@ -222,6 +265,8 @@ fn collect_files_inner(
     skip_node_modules: bool,
     matcher: &mut IgnoreMatcher,
     root: &Path,
+    depth: usize,
+    ancestors: &mut Vec<PathBuf>,
 ) -> Vec<PathBuf> {
     let mut files = Vec::new();
     if !dir.exists() {
@@ -241,13 +286,20 @@ fn collect_files_inner(
             continue;
         }
         if is_dir {
+            let Some(canonical) = descend_guard(&entry.path, depth, ancestors) else {
+                continue;
+            };
+            ancestors.push(canonical);
             files.extend(collect_files_inner(
                 &entry.path,
                 kind,
                 skip_node_modules,
                 matcher,
                 root,
+                depth + 1,
+                ancestors,
             ));
+            ancestors.pop();
         } else if is_file && kind.matches(&entry.name) {
             files.push(entry.path);
         }
@@ -259,7 +311,8 @@ fn collect_files_inner(
 /// the directory stops the scan there.
 pub(crate) fn collect_skill_entries(dir: &Path, mode: SkillDiscoveryMode) -> Vec<PathBuf> {
     let mut matcher = IgnoreMatcher::new();
-    collect_skill_entries_inner(dir, mode, &mut matcher, dir)
+    let mut ancestors = seed_ancestors(dir);
+    collect_skill_entries_inner(dir, mode, &mut matcher, dir, 0, &mut ancestors)
 }
 
 fn collect_skill_entries_inner(
@@ -267,6 +320,8 @@ fn collect_skill_entries_inner(
     mode: SkillDiscoveryMode,
     matcher: &mut IgnoreMatcher,
     root: &Path,
+    depth: usize,
+    ancestors: &mut Vec<PathBuf>,
 ) -> Vec<PathBuf> {
     let mut entries = Vec::new();
     if !dir.exists() {
@@ -310,12 +365,19 @@ fn collect_skill_entries_inner(
         if matcher.ignores(&rel_path, true) {
             continue;
         }
+        let Some(canonical) = descend_guard(&entry.path, depth, ancestors) else {
+            continue;
+        };
+        ancestors.push(canonical);
         entries.extend(collect_skill_entries_inner(
             &entry.path,
             mode,
             matcher,
             root,
+            depth + 1,
+            ancestors,
         ));
+        ancestors.pop();
     }
     entries
 }
