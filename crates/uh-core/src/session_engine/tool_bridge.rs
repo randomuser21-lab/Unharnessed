@@ -14,9 +14,6 @@ use uh_agent::types::{
 
 use crate::tools::tool_definition::{ExecutionMode, ToolDefinition, ToolExecutionResult};
 
-// Merged `ipython` batch execution lives in the child module.
-mod batch;
-
 /// Cancels the tool's token if the surrounding future is dropped after the
 /// loop signal aborted.
 ///
@@ -87,19 +84,54 @@ impl ToolDefinitionBridge {
     }
 }
 
+/// The capture file a tool result names in its details (`outputPath` and
+/// spelling variants), when it names one.
+fn capture_path_from_details(details: Option<&serde_json::Value>) -> Option<String> {
+    let details = details?;
+    [
+        "outputPath",
+        "fullOutputPath",
+        "full_output_path",
+        "output_path",
+    ]
+    .iter()
+    .find_map(|key| {
+        details
+            .get(*key)
+            .and_then(serde_json::Value::as_str)
+            .filter(|path| !path.is_empty())
+            .map(str::to_string)
+    })
+}
+
 fn convert_content_blocks(
     blocks: Vec<crate::tools::tool_definition::ToolContentBlock>,
+    tool_name: &str,
+    details: Option<&serde_json::Value>,
 ) -> Vec<ToolResultContent> {
-    // Truncate long text output at the source so a huge cell result cannot
-    // flood the model context; images pass through untouched.
+    // Only `ipython` output is truncated at the bridge: a huge cell result
+    // must not flood the model context. Every other tool owns its own
+    // truncation/capture (a `details` capture path included); truncating
+    // them here with no capture path permanently dropped their middle
+    // before persistence. When the tool names a real capture path, the
+    // truncation note points at it instead of dropping the middle.
+    // Images pass through untouched.
+    let capture_path = capture_path_from_details(details);
+    let capture = capture_path.as_deref().map(std::path::Path::new);
     blocks
         .into_iter()
         .map(|block| match block {
             crate::tools::tool_definition::ToolContentBlock::Text { text } => {
-                let total = text.len() as u64;
-                ToolResultContent::text(crate::session_engine::ipython_jobs::truncate_tool_output(
-                    &text, None, total,
-                ))
+                if tool_name == "ipython" {
+                    let total = text.len() as u64;
+                    ToolResultContent::text(
+                        crate::session_engine::ipython_jobs::truncate_tool_output(
+                            &text, capture, total,
+                        ),
+                    )
+                } else {
+                    ToolResultContent::text(text)
+                }
             }
             crate::tools::tool_definition::ToolContentBlock::Image { data, mime_type } => {
                 ToolResultContent::Image(uh_agent::types::ImageContent {
@@ -170,10 +202,16 @@ impl AgentTool for ToolDefinitionBridge {
             // (streaming cell/bash output, and the kernel-boot stage notes
             // the interactive loader mirrors). The loop's callback owns the
             // accepting/abort gating.
+            let update_tool_name = tool_name.clone();
             let tool_on_update: Option<crate::tools::tool_definition::OnUpdate> =
                 Some(Arc::new(move |update| {
+                    let update_details = update.details.clone();
                     on_update(AgentToolResult {
-                        content: convert_content_blocks(update.content),
+                        content: convert_content_blocks(
+                            update.content,
+                            &update_tool_name,
+                            update_details.as_ref(),
+                        ),
                         details: update.details.unwrap_or(serde_json::Value::Null),
                         terminate: None,
                         is_error: false,
@@ -279,7 +317,11 @@ impl AgentTool for ToolDefinitionBridge {
                         ok = !is_error,
                     );
                     Ok(AgentToolResult {
-                        content: convert_content_blocks(result.content),
+                        content: convert_content_blocks(
+                            result.content,
+                            &tool_name,
+                            result.details.as_ref(),
+                        ),
                         details,
                         terminate: None,
                         is_error,
@@ -316,41 +358,11 @@ impl AgentTool for ToolDefinitionBridge {
         })
     }
 
-    /// `ipython` no longer batches: the parallel array form was removed, so a
-    /// message's calls each run as their own single-cell request (still sharing
-    /// the one persistent kernel). Concurrency is explicit via `background` +
-    /// the `bg` manager, or `await asyncio.gather(...)` inside one cell.
-    fn supports_batch(&self) -> bool {
-        false
-    }
-
-    fn execute_batch(
-        self: Arc<Self>,
-        calls: Vec<(String, serde_json::Value)>,
-        signal: uh_agent::abort::AbortSignal,
-        _on_update: uh_agent::types::AgentToolUpdateCallback,
-    ) -> uh_agent::BoxFut<'static, anyhow::Result<Vec<(String, AgentToolResult)>>> {
-        // Clone only what the batch uses: the shared executor `Arc` and the
-        // name the usage log records. The full `ToolDefinition` stays put.
-        let execute_fn = self.definition.execute.clone();
-        let tool_name = self.definition.name.clone();
-        let log = self.log.clone();
-        let session_id = self.session_id.clone();
-        // One merged request is one tool call from the loop's side: the whole
-        // batch shares the request correlation.
-        let request_seq = self.request_seq.current();
-        let model = self.model.clone();
-        Box::pin(batch::run_batch(
-            execute_fn,
-            tool_name,
-            log,
-            session_id,
-            request_seq,
-            model,
-            calls,
-            signal,
-        ))
-    }
+    // No batch override: `supports_batch` stays at the trait default
+    // (`false`) and the dead merged-batch module was removed. Calls of one
+    // tool from a message each run as their own request; concurrency for
+    // `ipython` is explicit via `background` + the `bg` manager, or
+    // `await asyncio.gather(...)` inside one cell.
     fn execution_mode(&self) -> Option<LoopToolExecutionMode> {
         // The uh-core contract has no parallel variant; sequential tools
         // carry the only override.
