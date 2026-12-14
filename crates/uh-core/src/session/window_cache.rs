@@ -115,6 +115,11 @@ impl Generation {
 /// format does not read are ignored on load.
 pub(super) const SNAPSHOT_VERSION: u32 = 10;
 
+/// Upper bound on a sidecar this build will read into memory. A snapshot
+/// over the cap is declined (the cold walk rebuilds it), so a crafted or
+/// runaway sidecar cannot OOM the opener with one `fs::read`.
+const MAX_SIDECAR_BYTES: u64 = 16 * 1024 * 1024;
+
 #[derive(Clone, Serialize, Deserialize)]
 // The mirrored TS API shape is deliberate (the booleans are the
 // product's own surface, not a refactor target).
@@ -191,12 +196,21 @@ impl LiveSnapshots {
     }
 
     fn get_mut(&mut self, path: &Path) -> Option<&mut Snapshot> {
-        self.touch(path);
+        // Touch only on a hit: a miss must not leave a phantom order entry
+        // for a path the cache does not hold (it would grow the order
+        // without bound and evict real snapshots).
+        if self.map.contains_key(path) {
+            self.touch(path);
+        }
         self.map.get_mut(path)
     }
 
-    /// Mark `path` the newest, dropping the place it had.
+    /// Mark `path` the newest, dropping the place it had. A path the cache
+    /// does not hold is ignored, so a miss can never mint a phantom entry.
     fn touch(&mut self, path: &Path) {
+        if !self.map.contains_key(path) {
+            return;
+        }
         if let Some(at) = self.order.iter().position(|seen| seen == path) {
             self.order.remove(at);
         }
@@ -218,7 +232,16 @@ pub(super) fn load(path: &Path, file: &File, stats: &mut WindowReadStats) -> Opt
         }
         live_snapshots().lock().ok()?.remove(path);
     }
-    let data = std::fs::read(cache_path(path)).ok()?;
+    use std::io::Read;
+    let mut data = Vec::new();
+    std::fs::File::open(cache_path(path))
+        .ok()?
+        .take(MAX_SIDECAR_BYTES + 1)
+        .read_to_end(&mut data)
+        .ok()?;
+    if data.len() as u64 > MAX_SIDECAR_BYTES {
+        return None;
+    }
     stats.cache_bytes += data.len() as u64;
     let snapshot: Snapshot = serde_json::from_slice(&data).ok()?;
     if snapshot.version != SNAPSHOT_VERSION || !snapshot.generation.valid(file, path).ok()? {
@@ -238,10 +261,22 @@ pub(super) fn evict_live_snapshot(path: &Path) {
 pub(super) fn save(path: &Path, snapshot: &Snapshot) -> io::Result<()> {
     let temp = path.with_extension(format!("window-cache-{}.tmp", uuid::Uuid::new_v4()));
     let result = (|| {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        // The snapshot carries the first user message and todo state: the
+        // temp must be owner-only from creation (0600 before the rename),
+        // never world-readable under a permissive umask.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&temp)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
         serde_json::to_writer(&mut file, snapshot)?;
         file.flush()?;
         std::fs::rename(&temp, cache_path(path))
@@ -284,9 +319,13 @@ pub enum AppendOwnership {
 /// Session files whose rows are on disk (visible to every reader, so the
 /// generation check stays valid) but not yet synced. `sync_pending` folds
 /// all of a turn's rows into one `sync_data` at the turn boundary.
-fn unsynced() -> &'static Mutex<std::collections::HashSet<PathBuf>> {
-    static UNSYNCED: OnceLock<Mutex<std::collections::HashSet<PathBuf>>> = OnceLock::new();
-    UNSYNCED.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+fn unsynced() -> &'static Mutex<std::collections::HashMap<PathBuf, u64>> {
+    static UNSYNCED: OnceLock<Mutex<std::collections::HashMap<PathBuf, u64>>> = OnceLock::new();
+    UNSYNCED.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+fn poisoned_unsynced() -> io::Error {
+    io::Error::other("unsynced session lock poisoned")
 }
 
 #[cfg(test)]
@@ -324,21 +363,31 @@ fn note_sync(path: &Path) {
 /// Returns the open/sync error when the session file cannot be synced; the
 /// pending marker is cleared only after a successful sync.
 pub fn sync_pending(path: &Path) -> io::Result<()> {
-    if !unsynced()
-        .lock()
-        .map_err(|_| io::Error::other("unsynced session lock poisoned"))?
-        .contains(path)
-    {
+    // Snapshot the pending count, sync, then decrement ONLY that count: an
+    // append landing between the sync and the remove increments the count,
+    // and its marker must survive for the next sync instead of being
+    // cleared by a sync that never saw its row.
+    let synced = {
+        let pending = unsynced().lock().map_err(|_| poisoned_unsynced())?;
+        pending.get(path).copied().unwrap_or(0)
+    };
+    if synced == 0 {
         return Ok(());
     }
     let file = std::fs::OpenOptions::new().append(true).open(path)?;
     #[cfg(test)]
     note_sync(path);
     file.sync_data()?;
-    unsynced()
-        .lock()
-        .map_err(|_| io::Error::other("unsynced session lock poisoned"))?
-        .remove(path);
+    let mut pending = unsynced().lock().map_err(|_| poisoned_unsynced())?;
+    match pending.get_mut(path) {
+        Some(count) => {
+            *count = count.saturating_sub(synced);
+            if *count == 0 {
+                pending.remove(path);
+            }
+        }
+        None => {}
+    }
     Ok(())
 }
 
@@ -426,6 +475,12 @@ pub fn append_cached(path: &Path, bytes: &[u8], ownership: AppendOwnership) -> i
              skipped at load, and the rows above it lose their parent link)"
         );
     }
+    // Surface a poisoned pending lock BEFORE any byte is written, so the
+    // caller can refuse an append it will not be able to make durable
+    // instead of silently dropping the pending marker after the write.
+    {
+        drop(unsynced().lock().map_err(|_| poisoned_unsynced())?);
+    }
     // Never default this to 0 on a failed `metadata`: `offset` is what a failed
     // write truncates back to, and 0 would throw the whole journal away.
     let offset = file.metadata()?.len();
@@ -437,8 +492,15 @@ pub fn append_cached(path: &Path, bytes: &[u8], ownership: AppendOwnership) -> i
     }
     // Durability is batched: the row is readable now, the single fsync for
     // this turn happens at its boundary (see `sync_pending`).
-    if let Ok(mut pending) = unsynced().lock() {
-        pending.insert(path.to_owned());
+    // Count this row (recovering a lock poisoned by a panic in another
+    // thread's critical section, whose own increment may have been lost):
+    // the marker is what makes the turn-boundary sync happen, so it must
+    // never be dropped silently.
+    {
+        let mut pending = unsynced()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *pending.entry(path.to_owned()).or_insert(0) += 1;
     }
     if ownership != AppendOwnership::SessionLeaseHeld || !bytes.ends_with(b"\n") {
         if let Ok(mut snapshots) = live_snapshots().lock() {
