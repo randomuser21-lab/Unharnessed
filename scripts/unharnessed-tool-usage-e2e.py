@@ -185,11 +185,30 @@ if "shared-dir" in selected:
     # lock in ToolUsageLog::record must keep their appends from interleaving.
     proc_a = launch("shared-a", responses_a, WORK, ENV)
     proc_b = launch("shared-b", responses_b, WORK, ENV)
-    code_a = proc_a.wait(timeout=600)
-    code_b = proc_b.wait(timeout=600)
+    codes = {}
+    try:
+        for name, proc in (("shared-a", proc_a), ("shared-b", proc_b)):
+            try:
+                codes[name] = proc.wait(timeout=600)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                codes[name] = proc.wait(timeout=10)
+    finally:
+        for proc in (proc_a, proc_b):
+            if proc.poll() is None:
+                proc.kill()
+                try:
+                    proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    pass
+            for handle in proc.logs:
+                try:
+                    handle.close()
+                except Exception:  # noqa: BLE001
+                    pass
+    code_a = codes.get("shared-a", -1)
+    code_b = codes.get("shared-b", -1)
     for name, proc, code in (("shared-a", proc_a, code_a), ("shared-b", proc_b, code_b)):
-        proc.logs[0].close()
-        proc.logs[1].close()
         if code:
             print(f"# {name}: exit {code}\n{(OUT / f'{name}.err').read_text()}", flush=True)
     total_calls = len(ids_a) + len(ids_b)

@@ -76,6 +76,30 @@ def text_of(message):
     return "".join(block.get("text", "") for block in content or [])
 
 
+def _reap(child, out, err):
+    """Close stdin, wait briefly, then kill: a failed scenario must not
+    leak its daemon (and kernel child) into the next one."""
+    try:
+        if child.stdin and not child.stdin.closed:
+            child.stdin.close()
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        code = child.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        child.kill()
+        try:
+            code = child.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            code = -1
+    for handle in (out, err):
+        try:
+            handle.close()
+        except Exception:  # noqa: BLE001
+            pass
+    return code
+
+
 def run_acp(name, responses, steps):
     """Drive one ACP session; return the (seconds, frame) list."""
     script = json.dumps({"responses": responses})
@@ -84,73 +108,77 @@ def run_acp(name, responses, steps):
                              cwd=WORK, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                              stderr=err, text=True,
                              env=dict(ENV, UNHARNESSED_FAUX_SCRIPT=script))
-    start = time.time()
-    frames, inbox, answers = [], queue.Queue(), {}
-    out = open(OUT / f"{name}.out", "w")
-    out.write(f"$ UNHARNESSED_FAUX_SCRIPT='{script}' unharnessed --mode acp  <<< {json.dumps(steps)}\n")
+    out = None
+    try:
+        start = time.time()
+        frames, inbox, answers = [], queue.Queue(), {}
+        out = open(OUT / f"{name}.out", "w")
+        out.write(f"$ UNHARNESSED_FAUX_SCRIPT='{script}' unharnessed --mode acp  <<< {json.dumps(steps)}\n")
 
-    def read():
-        for line in child.stdout:
-            if line.strip():
-                frame = json.loads(line)
-                stamp = round(time.time() - start, 2)
-                out.write(json.dumps({"t": stamp, "frame": frame}) + "\n")
-                frames.append((stamp, frame))
-                inbox.put(frame)
+        def read():
+            for line in child.stdout:
+                if line.strip():
+                    frame = json.loads(line)
+                    stamp = round(time.time() - start, 2)
+                    out.write(json.dumps({"t": stamp, "frame": frame}) + "\n")
+                    frames.append((stamp, frame))
+                    inbox.put(frame)
 
-    threading.Thread(target=read, daemon=True).start()
-    ids = iter(range(1, 1000))
+        threading.Thread(target=read, daemon=True).start()
+        ids = iter(range(1, 1000))
 
-    def send(method, params):
-        request_id = next(ids)
-        child.stdin.write(json.dumps({"jsonrpc": "2.0", "id": request_id, "method": method, "params": params}) + "\n")
-        child.stdin.flush()
-        return request_id
+        def send(method, params):
+            request_id = next(ids)
+            child.stdin.write(json.dumps({"jsonrpc": "2.0", "id": request_id, "method": method, "params": params}) + "\n")
+            child.stdin.flush()
+            return request_id
 
-    def pump(timeout):
-        frame = inbox.get(timeout=timeout)
-        if "id" in frame and "method" not in frame:
-            answers[frame["id"]] = frame
+        def pump(timeout):
+            frame = inbox.get(timeout=timeout)
+            if "id" in frame and "method" not in frame:
+                answers[frame["id"]] = frame
 
-    def wait(request_id, timeout=120):
-        deadline = time.time() + timeout
-        while request_id not in answers:
-            pump(max(0.05, deadline - time.time()))
-        return answers[request_id]
+        def wait(request_id, timeout=120):
+            deadline = time.time() + timeout
+            while request_id not in answers:
+                pump(max(0.05, deadline - time.time()))
+            return answers[request_id]
 
-    def listen(seconds):
-        end = time.time() + seconds
-        while time.time() < end:
-            try:
-                pump(max(0.05, end - time.time()))
-            except queue.Empty:
-                pass
+        def listen(seconds):
+            end = time.time() + seconds
+            while time.time() < end:
+                try:
+                    pump(max(0.05, end - time.time()))
+                except queue.Empty:
+                    pass
 
-    wait(send("initialize", {"protocolVersion": 1, "clientCapabilities": {}}))
-    session = wait(send("session/new", {"cwd": str(WORK)}))["result"]["sessionId"]
-    for step in steps:
-        if "prompt" in step:
-            wait(send("session/prompt", {"sessionId": session, "prompt": [{"type": "text", "text": step["prompt"]}]}))
-        elif "listen" in step:
-            listen(step["listen"])
-        elif "kill" in step:
-            # The panel's stop: the first command row matching the text.
-            def row():
-                for _, frame in reversed(frames):
-                    if frame.get("method") == "_unharnessed/kernel/changed" and "commands" in frame["params"]:
-                        return next((c for c in frame["params"]["commands"] if step["kill"] in c["command"]), None)
-            end = time.time() + 10
-            while row() is None and time.time() < end:
-                listen(0.2)
-            wait(send("_unharnessed/kernel/kill", {"sessionId": session, "id": (row() or {}).get("id")}))
-    wait(send("session/close", {"sessionId": session}))
-    child.stdin.close()
-    code = child.wait(timeout=60)
-    out.close()
-    err.close()
-    if code:
-        print(f"# {name}: exit {code}\n{(OUT / f'{name}.err').read_text()}", flush=True)
-    return frames
+        wait(send("initialize", {"protocolVersion": 1, "clientCapabilities": {}}))
+        session = wait(send("session/new", {"cwd": str(WORK)}))["result"]["sessionId"]
+        for step in steps:
+            if "prompt" in step:
+                wait(send("session/prompt", {"sessionId": session, "prompt": [{"type": "text", "text": step["prompt"]}]}))
+            elif "listen" in step:
+                listen(step["listen"])
+            elif "kill" in step:
+                # The panel's stop: the first command row matching the text.
+                def row():
+                    for _, frame in reversed(frames):
+                        if frame.get("method") == "_unharnessed/kernel/changed" and "commands" in frame["params"]:
+                            return next((c for c in frame["params"]["commands"] if step["kill"] in c["command"]), None)
+                end = time.time() + 10
+                while row() is None and time.time() < end:
+                    listen(0.2)
+                wait(send("_unharnessed/kernel/kill", {"sessionId": session, "id": (row() or {}).get("id")}))
+        wait(send("session/close", {"sessionId": session}))
+        child.stdin.close()
+        code = child.wait(timeout=60)
+        out.close()
+        err.close()
+        if code:
+            print(f"# {name}: exit {code}\n{(OUT / f'{name}.err').read_text()}", flush=True)
+        return frames
+    finally:
+        _reap(child, out, err)
 
 
 def acp_texts(frames):
