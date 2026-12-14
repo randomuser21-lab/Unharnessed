@@ -1,82 +1,24 @@
-//! ACP addressability tags as the screen shows them: the harness writes
-//! `< acp tokens="88" type="assistant">m00012< /acp>` before a message, and a
-//! model may copy one into its answer. The tag is metadata, not prose: it is
-//! found here, then drawn as a line of its own (a mark, its ref, its kind and
-//! its size), or as a compact mark inside a sentence, instead of reaching the
-//! Markdown reader as raw text.
+//! ACP addressability tags: harness metadata the screen does not show.
+//! A tag may open a message or be copied into its prose; either way it is
+//! stripped before drawing, in both spellings the wire has used (with and
+//! without the space after the bracket), so no raw tag, no ref row and no
+//! compact mark of one ever reaches the screen. A fenced block keeps its
+//! text: what it quotes is data. A doubly-spaced tag is not a tag: it is a
+//! body quoting one, kept readable and left alone.
 
 use std::borrow::Cow;
 
-use crate::text::{glyphs, Glyph, Ink};
-use crate::theme::{ACCENT, PYTHON_BLUE};
-
-/// The tag the harness writes opens with `< acp ` and closes with `< /acp>`.
-const OPEN: &str = "< acp ";
-const CLOSE: &str = "< /acp>";
+/// The two spellings of a tag opener: the plain one the harness writes,
+/// and the spaced one a neutralised body carries. Both are stripped.
+const OPENS: [&str; 2] = ["<acp ", "< acp "];
+/// The two spellings of a tag closer, plain and spaced.
+const CLOSES: [&str; 2] = ["</acp>", "< /acp>"];
 
 /// One tag found in a text, in byte offsets.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Tag {
     pub start: usize,
     pub end: usize,
-    pub reference: String,
-    pub kind: String,
-    /// The size the tag carried, when it carried one.
-    pub tokens: Option<String>,
-}
-
-/// The mark a kind gets: the one a cell's line already carries.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Role {
-    User,
-    Assistant,
-    Bash,
-    Python,
-    Other,
-}
-
-impl Role {
-    fn of(kind: &str) -> Role {
-        match kind {
-            "user" => Role::User,
-            "assistant" | "thinking" => Role::Assistant,
-            "tool:bash" | "bash" | "execute" => Role::Bash,
-            "tool:ipython" | "ipython" | "python" => Role::Python,
-            _ => Role::Other,
-        }
-    }
-
-    /// The two cells a line spends on its mark, as text.
-    fn glyph(self) -> &'static str {
-        match self {
-            Role::User => "●",
-            Role::Assistant => "✦",
-            Role::Bash => ">_",
-            Role::Python => "py",
-            Role::Other => "··",
-        }
-    }
-
-    /// The mark, in the cells a cell's line spends on its own.
-    pub(crate) fn mark(self) -> Vec<Glyph> {
-        let ink = match self {
-            Role::User => Ink::of(ACCENT, 1.0),
-            Role::Assistant => Ink::text(),
-            Role::Bash => Ink::muted(),
-            Role::Python => Ink::of(PYTHON_BLUE, 1.0),
-            Role::Other => Ink::faint(),
-        };
-        glyphs(self.glyph(), ink, 0)
-    }
-
-    /// The kind as the line says it, the harness's `tool:` prefix gone.
-    fn label(self, kind: &str) -> &str {
-        match (self, kind) {
-            (Role::Bash, "tool:bash" | "bash" | "execute") => "bash",
-            (Role::Python, "tool:ipython" | "ipython" | "python") => "python",
-            _ => kind,
-        }
-    }
 }
 
 /// The tag `text` opens on, and what follows it: leading whitespace and the
@@ -95,8 +37,8 @@ pub(crate) fn head(text: &str) -> Option<(Tag, &str)> {
     ))
 }
 
-/// `text` with every tag but a leading one folded to its compact form. Tags
-/// in a fenced block are quoted data and stay as they are.
+/// `text` with every tag removed. Tags in a fenced block are quoted data
+/// and stay as they are.
 #[must_use]
 pub(crate) fn inline(text: &str) -> Cow<'_, str> {
     let tags = find(text);
@@ -107,16 +49,23 @@ pub(crate) fn inline(text: &str) -> Cow<'_, str> {
     let mut at = 0;
     for tag in tags {
         out.push_str(&text[at..tag.start]);
-        out.push_str(&compact(&tag));
         at = tag.end;
     }
     out.push_str(&text[at..]);
     Cow::Owned(out)
 }
 
+/// `text` as prose: a leading tag dropped and every other tag removed, so
+/// nothing of a tag is drawn wherever this is the text being shown.
+#[must_use]
+pub(crate) fn prose(text: &str) -> Cow<'_, str> {
+    let body = head(text).map_or(text, |(_, rest)| rest);
+    inline(body)
+}
+
 /// Where a tag a message is still streaming opens, so half of one does not
-/// flash as raw text: the last `< acp ` no `< /acp>` closes yet, outside a
-/// fenced block.
+/// show at all: the last opener no closer finishes yet, outside a fenced
+/// block.
 #[must_use]
 pub(crate) fn pending(text: &str) -> Option<usize> {
     let last = find(text).last().map(|tag| tag.start);
@@ -131,9 +80,12 @@ pub(crate) fn pending(text: &str) -> Option<usize> {
         }
         if !fenced {
             let mut from = 0;
-            while let Some(found) = line[from..].find(OPEN) {
-                open = Some(at + from + found);
-                from += found + OPEN.len();
+            while let Some(found) = line[from..].find('<') {
+                let at_open = from + found;
+                if OPENS.iter().any(|opener| line[at_open..].starts_with(opener)) {
+                    open = Some(at + at_open);
+                }
+                from = at_open + 1;
             }
         }
         at += line.len();
@@ -156,8 +108,8 @@ pub(crate) fn find(text: &str) -> Vec<Tag> {
         }
         if !fenced {
             let mut from = 0;
-            while let Some(open) = line[from..].find(OPEN) {
-                let open = from + open;
+            while let Some(found) = line[from..].find('<') {
+                let open = from + found;
                 match parse(text, at + open) {
                     Some(tag) => {
                         from = open + (tag.end - at - open);
@@ -174,7 +126,15 @@ pub(crate) fn find(text: &str) -> Vec<Tag> {
 
 /// The tag that opens at byte `at`, when it is whole.
 fn parse(text: &str, at: usize) -> Option<Tag> {
-    let rest = text.get(at..)?.strip_prefix(OPEN)?;
+    let after_open = text.get(at..)?;
+    let opener_len = if after_open.starts_with(OPENS[0]) {
+        OPENS[0].len()
+    } else if after_open.starts_with(OPENS[1]) {
+        OPENS[1].len()
+    } else {
+        return None;
+    };
+    let rest = &after_open[opener_len..];
     let gt = rest.find('>')?;
     let mut kind = None;
     let mut tokens = None;
@@ -191,61 +151,38 @@ fn parse(text: &str, at: usize) -> Option<Tag> {
     let after = &rest[gt + 1..];
     let len = after.find(|ch: char| ch.is_whitespace() || ch == '<')?;
     let reference = &after[..len];
-    if reference.is_empty() || !after[len..].starts_with(CLOSE) {
+    let closer_len = if after[len..].starts_with(CLOSES[0]) {
+        CLOSES[0].len()
+    } else if after[len..].starts_with(CLOSES[1]) {
+        CLOSES[1].len()
+    } else {
+        return None;
+    };
+    if reference.is_empty() {
         return None;
     }
+    let _ = kind;
+    let _ = tokens;
     Some(Tag {
         start: at,
-        end: at + OPEN.len() + gt + 1 + len + CLOSE.len(),
-        reference: reference.to_string(),
-        kind,
-        tokens: tokens.filter(|tokens| !tokens.is_empty()),
+        end: at + opener_len + gt + 1 + len + closer_len,
     })
-}
-
-/// The role a tag's kind names.
-#[must_use]
-pub(crate) fn role(tag: &Tag) -> Role {
-    Role::of(&tag.kind)
-}
-
-/// The tag as the line's target says it: its ref.
-#[must_use]
-pub(crate) fn target(tag: &Tag) -> &str {
-    &tag.reference
-}
-
-/// What the line says after its target: the kind, and the size it carried.
-#[must_use]
-pub(crate) fn meta(tag: &Tag) -> String {
-    let role = role(tag);
-    let kind = role.label(&tag.kind);
-    match &tag.tokens {
-        Some(tokens) => format!("{kind} \u{00b7} {tokens}t"),
-        None => kind.to_string(),
-    }
-}
-
-/// The tag where a sentence quotes it: its mark, its ref and what it is.
-#[must_use]
-fn compact(tag: &Tag) -> String {
-    format!("{} {} · {}", role(tag).glyph(), tag.reference, meta(tag))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const TAG: &str = "< acp tokens=\"88\" type=\"assistant\">m00012< /acp>";
+    const TAG: &str = "<acp tokens=\"88\" type=\"assistant\">m00012</acp>";
+    const TAG_SPACED: &str = "< acp tokens=\"88\" type=\"assistant\">m00012< /acp>";
 
     #[test]
     fn a_head_tag_glued_to_prose_is_split_off() {
         let text = format!("{TAG}Here is the answer.");
         let (tag, rest) = head(&text).expect("a head tag");
-        assert_eq!(tag.reference, "m00012");
-        assert_eq!(tag.kind, "assistant");
-        assert_eq!(tag.tokens.as_deref(), Some("88"));
+        assert_eq!(&text[tag.start..tag.end], TAG);
         assert_eq!(rest, "Here is the answer.");
+        assert_eq!(prose(&text).as_ref(), "Here is the answer.");
     }
 
     #[test]
@@ -257,14 +194,13 @@ mod tests {
     }
 
     #[test]
-    fn a_tag_inside_prose_is_compact() {
+    fn a_tag_inside_prose_is_removed() {
         let text = format!("See {TAG} again.");
         assert!(head(&text).is_none());
-        let out = inline(&text);
-        assert_eq!(
-            out.as_ref(),
-            "See \u{2726} m00012 \u{00b7} assistant \u{00b7} 88t again."
-        );
+        assert_eq!(inline(&text).as_ref(), "See  again.");
+        let spaced = format!("See {TAG_SPACED} again.");
+        assert_eq!(inline(&spaced).as_ref(), "See  again.");
+        assert_eq!(prose(&text).as_ref(), "See  again.");
     }
 
     #[test]
@@ -278,47 +214,36 @@ mod tests {
     fn a_neutralized_body_tag_is_not_a_tag() {
         let text = "<  acp tokens=\"3\" type=\"user\">m00007<  /acp>";
         assert!(find(text).is_empty());
+        assert_eq!(inline(text).as_ref(), text);
     }
 
     #[test]
     fn an_unclosed_tag_is_plain_text() {
-        let text = "< acp tokens=\"88\" type=\"assistant\">m00012";
+        let text = "<acp tokens=\"88\" type=\"assistant\">m00012";
         assert!(find(text).is_empty());
     }
 
     #[test]
     fn a_tag_without_a_kind_is_plain_text() {
-        let text = "< acp tokens=\"88\">m00012< /acp>";
+        let text = "<acp tokens=\"88\">m00012</acp>";
         assert!(find(text).is_empty());
     }
 
     #[test]
-    fn two_tags_are_both_found_and_folded() {
-        let other = "< acp tokens=\"2\" type=\"tool:bash\">m00031< /acp>";
+    fn two_tags_are_both_found_and_removed() {
+        let other = "<acp tokens=\"2\" type=\"tool:bash\">m00031</acp>";
         let text = format!("{TAG} then {other}.");
         assert_eq!(find(&text).len(), 2);
         let out = inline(&text);
-        assert!(out.contains("\u{2726} m00012"));
-        assert!(out.contains(">_ m00031 \u{00b7} bash \u{00b7} 2t"));
+        assert_eq!(out.as_ref(), " then .");
     }
 
     #[test]
     fn half_a_streamed_tag_is_held_back() {
-        let text = "< acp tokens=\"8";
-        assert_eq!(pending(text), Some(0));
+        let text = format!("{}tokens=\"8\"", OPENS[0]);
+        assert_eq!(pending(&text), Some(0));
+        assert_eq!(pending(&format!("{}tokens=\"8\"", OPENS[1])), Some(0));
         assert_eq!(pending(&format!("{TAG} done")), None);
     }
 
-    #[test]
-    fn the_kind_chooses_mark_and_label() {
-        let tag = Tag {
-            start: 0,
-            end: 0,
-            reference: "m00031".to_string(),
-            kind: "tool:ipython".to_string(),
-            tokens: None,
-        };
-        assert_eq!(role(&tag), Role::Python);
-        assert_eq!(meta(&tag), "python");
-    }
 }

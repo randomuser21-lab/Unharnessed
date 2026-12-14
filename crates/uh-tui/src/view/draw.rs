@@ -561,7 +561,8 @@ fn summary_fold(summary: &str, width: usize, open: f64) -> Vec<Line> {
     let face = RAISED;
     let pad = Line::surface(face, 0, width);
     let mut under = vec![Line::blank(), pad.clone()];
-    let rows = markdown::render(summary, width.saturating_sub(4), Ink::muted());
+    let shown = acp::prose(summary);
+    let rows = markdown::render(&shown, width.saturating_sub(4), Ink::muted());
     under.extend(rows.into_iter().map(|row| {
         let row = row.shifted(2);
         if row.fill.is_some() {
@@ -635,7 +636,7 @@ fn side(canvas: &mut Canvas, turn: &Turn, area: (u16, u16, u16, u16)) -> Option<
     let mut answer = String::new();
     for item in &turn.items {
         if let Kind::Text(stream) = &item.kind {
-            answer.push_str(&stream.text);
+            answer.push_str(&acp::prose(&stream.text));
         }
     }
     let answer = answer.trim();
@@ -1041,25 +1042,20 @@ fn item_lines(
             let streaming = running && at + 1 == turn.items.len();
             let healed = streaming.then(|| markdown::healed(&stream.text));
             let source = healed.as_deref().unwrap_or(stream.text.as_str());
-            // A tag the harness put at the head of the message is its own row,
-            // drawn as a cell's; the message follows. A tag still streaming is
-            // held back whole rather than shown half written.
-            let (tag, body) = match acp::head(source) {
-                Some((tag, rest)) => (Some(tag), rest),
-                None => (None, source),
+            // A tag at the head of the message is harness metadata, not
+            // prose: it is dropped. A tag still streaming is held back
+            // whole rather than shown half written.
+            let body = match acp::head(source) {
+                Some((_, rest)) => rest,
+                None => source,
             };
             let body = if streaming {
                 acp::pending(body).map_or(body, |open| &body[..open])
             } else {
                 body
             };
-            let mut out = Vec::new();
-            if let Some(tag) = &tag {
-                out.push(tag_line(tag, item.at, now, width));
-            }
             let body = acp::inline(body);
-            out.extend(markdown::render(&body, width, Ink::text()));
-            Rc::new(out)
+            Rc::new(markdown::render(&body, width, Ink::text()))
         }
         // A cell is drawn by `run_lines`, which `pieces` gathers every one of
         // into a run: none reaches here. Spelled out rather than wildcarded, so
@@ -1249,7 +1245,7 @@ fn thought(
     now: f64,
 ) -> Vec<Line> {
     let live = ended.is_none();
-    let text = stream.text.trim();
+    let text = acp::prose(stream.text.trim());
     let opens = !live && !text.is_empty();
     let head = if live {
         let seconds = started.map_or(0.0, |started| now - started);
@@ -1286,7 +1282,7 @@ fn thought(
         head = head.heads(fold).lifts(Lift::Words(words));
     }
     let mut out = vec![head];
-    let mut rows: Vec<Line> = wrap(glyphs(text, Ink::muted(), 0), width.saturating_sub(LEAD))
+    let mut rows: Vec<Line> = wrap(glyphs(&text, Ink::muted(), 0), width.saturating_sub(LEAD))
         .into_iter()
         .map(|row| Line::at(LEAD, row))
         .collect();
@@ -1319,24 +1315,6 @@ fn thought(
     }
     out.extend(under(rows));
     out
-}
-
-/// A message's ACP tag on a row of its own, in the grammar of a cell's line:
-/// its mark, what the line is, the ref it names, and what it carried.
-fn tag_line(tag: &acp::Tag, at: f64, now: f64, width: usize) -> Line {
-    let start = joined([lead(acp::role(tag).mark()), glyphs("Ref", Ink::muted(), 0)]);
-    let meta = glyphs(&format!(" · {}", acp::meta(tag)), Ink::faint(), 0);
-    let taken = self::width(&start) + 1 + self::width(&meta);
-    let head = joined([
-        start,
-        glyphs(" ", Ink::muted(), 0),
-        fit(
-            glyphs(acp::target(tag), Ink::of(INK, 0.82), 0),
-            width.saturating_sub(taken),
-        ),
-        meta,
-    ]);
-    Line::of(head).faded(progress(now, at, FADE_IN))
 }
 
 /// A cell the agent runs, as one line: its mark, what it does, the command
