@@ -118,7 +118,16 @@ pub fn select_headless_terminal_result(messages: &[AgentMessage]) -> HeadlessTer
                     );
                     index -= 1;
                 }
-                _ => break,
+                // Any other custom row is a notice/bookkeeping row
+                // (retry outcomes, wake/state notices, ...): it is never
+                // the terminal result, so skip it and keep walking
+                // toward the assistant / slash-command result before it.
+                // Breaking here used to lose the primary whenever a
+                // resumed session ended with such a disclosure.
+                SESSION_SLASH_COMMAND_RESULT_CUSTOM_TYPE => break,
+                _ => {
+                    index -= 1;
+                }
             },
             _ => break,
         }
@@ -315,5 +324,22 @@ mod tests {
         assert_eq!(result.compaction_outcomes.len(), 1);
         assert_eq!(result.compaction_outcomes[0].content, "later");
         assert!(result.primary.is_none());
+    }
+
+    #[test]
+    fn trailing_bookkeeping_customs_do_not_hide_the_primary() {
+        // Failure list: "headless selector casse sur customs internes" \u{2014}
+        // a resumed session can end with a retry-outcome (or any other
+        // internal custom) after its real assistant result.
+        let messages = vec![
+            text_assistant("answer", StopReason::Stop),
+            custom("provider_retry_outcome", "retry disclosed", None),
+            custom(COMPACTION_OUTCOME_CUSTOM_TYPE, "compacted", Some("success")),
+            custom("some_internal_notice", "bookkeeping", None),
+        ];
+        let result = select_headless_terminal_result(&messages);
+        assert_eq!(result.primary.unwrap().stdout_text(), "answer");
+        assert_eq!(result.compaction_outcomes.len(), 1);
+        assert_eq!(result.compaction_outcomes[0].content, "compacted");
     }
 }
