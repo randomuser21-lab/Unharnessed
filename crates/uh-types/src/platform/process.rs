@@ -52,6 +52,9 @@ fn ps_process_start_id(pid: u32) -> Option<String> {
         .env("TZ", "UTC")
         .output()
         .ok()?;
+    if !output.status.success() {
+        return None;
+    }
     let start_time = String::from_utf8_lossy(&output.stdout).trim().to_string();
     (!start_time.is_empty()).then(|| format!("ps:{start_time}"))
 }
@@ -149,14 +152,6 @@ pub fn process_executable_path(_pid: u32) -> Option<std::path::PathBuf> {
     None
 }
 
-// Suspend-to-background signal control (TS `handleCtrlZ`): the
-// interactive TUI stops its whole process group with SIGTSTP when the
-// user suspends it, with SIGINT ignored for the stopped window (a
-// Ctrl+C at the shell prompt must not kill the backgrounded process)
-// and restored on the SIGCONT resume. Lives here because pa-tui
-// depends on uh-types alone (the platform wall; pa-tui opts into the
-// workspace `unsafe_code` forbid).
-
 /// True only for a process that is actually running: zombies do not count
 /// (TS `isProcessAlive`). Errors when the platform cannot answer.
 ///
@@ -210,6 +205,12 @@ pub fn is_process_alive(pid: u32) -> anyhow::Result<bool> {
         let output = std::process::Command::new("ps")
             .args(["-p", &pid.to_string(), "-o", "stat="])
             .output()?;
+        if !output.status.success() {
+            // A failed probe (no ps on PATH is already an Err above; a
+            // non-zero exit means ps itself refused) must not read as
+            // "not a zombie": the platform could not answer.
+            anyhow::bail!("ps liveness probe failed with {}", output.status);
+        }
         String::from_utf8_lossy(&output.stdout)
             .trim_start()
             .starts_with('Z')
