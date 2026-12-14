@@ -412,21 +412,27 @@ impl ModelCatalogCache {
         }
     }
 
-    /// The available models, rediscovering only when the auth document or
-    /// `models.toml` changed (or when `force`, the post-catalog-refresh
-    /// path). A discovery failure keeps the last list, exactly like the
-    /// previous "a failed discovery keeps the last list" behaviour.
-    pub(crate) fn discover(&mut self, agent_dir: &Path, force: bool) -> anyhow::Result<&[Model]> {
+    /// The cached list when it is still fresh (auth document and
+    /// `models.toml` identities unchanged, and not `force`d). Discovery
+    /// itself ([`discover_available_models`]) builds a registry and
+    /// locks the auth store, so it must run on the blocking pool - the
+    /// async helper in `in_process_config` checks freshness here under
+    /// the lock, drops it, discovers off-worker, then [`Self::store`]s.
+    pub(crate) fn cached_if_fresh(&self, agent_dir: &Path, force: bool) -> Option<Vec<Model>> {
         let auth = file_identity(&agent_dir.join("auth.json"));
         let models_toml = file_identity(&agent_dir.join("models.toml"));
         if !force && self.auth == auth && self.models_toml == models_toml {
-            return Ok(&self.available);
+            Some(self.available.clone())
+        } else {
+            None
         }
-        let discovered = discover_available_models(agent_dir)?;
-        self.auth = auth;
-        self.models_toml = models_toml;
+    }
+
+    /// Record a discovery run (done off the async workers) as the cache.
+    pub(crate) fn store(&mut self, agent_dir: &Path, discovered: Vec<Model>) {
+        self.auth = file_identity(&agent_dir.join("auth.json"));
+        self.models_toml = file_identity(&agent_dir.join("models.toml"));
         self.available = discovered;
-        Ok(&self.available)
     }
 }
 

@@ -68,6 +68,9 @@ def call(code):
     return {"content": [{"type": "toolCall", "name": "ipython", "arguments": {"code": code}}]}
 
 
+LIVE_AGENTS = []
+
+
 class Agent:
     """One `unharnessed --mode acp` process on a faux script (none when
     `responses` is None), in its own agent dir and HOME, with one session open: a new one, the one it
@@ -101,6 +104,7 @@ class Agent:
         self.child = subprocess.Popen(
             [BIN, "--mode", "acp", *args], cwd=self.work, text=True, env=dict(ENV, **extra),
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=open(base / f"stderr-{name}.log", "w"))
+        LIVE_AGENTS.append(self)
         self.start = time.time()
         self.lock = threading.Lock()
         self.frames = []
@@ -188,11 +192,37 @@ class Agent:
         return "".join(path.read_text() for path in self.agent_dir.rglob("*.jsonl"))
 
     def close(self):
-        if self.session_id:
-            self.request("session/close", {"sessionId": self.session_id})
-        self.child.stdin.close()
-        code = self.child.wait(timeout=60)
-        self.out.close()
+        try:
+            if self.session_id:
+                try:
+                    self.request("session/close", {"sessionId": self.session_id}, timeout=10)
+                except Exception:  # noqa: BLE001 - the reap below is the real close
+                    pass
+        finally:
+            code = self.force_close()
+        return code
+
+    def force_close(self):
+        """Reap the child no matter what: stdin close, a short wait, then kill."""
+        if self in LIVE_AGENTS:
+            LIVE_AGENTS.remove(self)
+        try:
+            if self.child.stdin and not self.child.stdin.closed:
+                self.child.stdin.close()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            code = self.child.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            self.child.kill()
+            try:
+                code = self.child.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                code = -1
+        try:
+            self.out.close()
+        except Exception:  # noqa: BLE001
+            pass
         return code
 
 
@@ -784,6 +814,11 @@ for scenario in (scenario_turn, scenario_thinking, scenario_openrouter_thinking,
         scenario()
     except Exception as error:  # noqa: BLE001 - a scenario that breaks is a failure, the others still run
         check(f"{scenario.__name__}: ran to the end", False, repr(error))
+    finally:
+        # A scenario that died mid-turn used to leak its daemon (and the
+        # kernel child behind it) into every later scenario.
+        for agent in list(LIVE_AGENTS):
+            agent.force_close()
 
 print(f"\n{len(FAILED)} failed" if FAILED else "\nall passed")
 sys.exit(1 if FAILED else 0)

@@ -40,7 +40,7 @@ its name so the ACP code stays where it was.
   holds the lease (whether the holder is another Unharnessed process, `kill <pid>`).
 - `overflow_compaction` — the overflow-arm outcome shared by the print and ACP
   compaction arms.
-- `paths`, `util` — small helpers for the above.
+- `util` — small helpers for the above (timestamps, bounded line scans).
 
 ## Non-goals
 

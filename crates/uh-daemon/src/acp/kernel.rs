@@ -58,6 +58,12 @@ const IDLE_RECHECK: Duration = Duration::from_secs(60);
 /// handles must not grow this queue without limit: it is bounded, and a full
 /// queue drops the incoming change instead of blocking the event path.
 const KERNEL_CHANGE_QUEUE: usize = 256;
+/// Bound on one detached kernel-panel request: the spawn is not tracked
+/// by a JoinHandle the connection can cancel (the SDK dispatch has
+/// already returned), so a request whose engine call never answers must
+/// still answer (with a timeout error) instead of leaking for the
+/// connection's life holding a FrameSink clone.
+const KERNEL_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The last `bash_activity("list")` answer: the panel is rescanned only when a
 /// kernel change invalidates it, or on the heartbeat, never on every timer tick.
@@ -140,9 +146,14 @@ pub(super) async fn watch(
             // namespace on the next start.
             if let Ok(variables) = mode.engine.kernel_variables().await {
                 if sent_variables.as_ref() != Some(&variables) {
-                    let params = json!({ "sessionId": session_id, "variables": variables });
-                    let _ = tx.send(jsonrpc::notification(CHANGED, &params)).await;
-                    sent_variables = Some(variables);
+                    let params = json!({ "sessionId": session_id, "variables": variables.clone() });
+                    if tx
+                        .send(jsonrpc::notification(CHANGED, &params))
+                        .await
+                        .is_ok()
+                    {
+                        sent_variables = Some(variables);
+                    }
                 }
             }
         }
@@ -160,9 +171,14 @@ pub(super) async fn watch(
             .collect::<Vec<_>>());
         let has_jobs = jobs.as_array().is_some_and(|rows| !rows.is_empty());
         if sent_jobs.as_ref() != Some(&jobs) {
-            let params = json!({ "sessionId": session_id, "jobs": jobs });
-            let _ = tx.send(jsonrpc::notification(CHANGED, &params)).await;
-            sent_jobs = Some(jobs);
+            let params = json!({ "sessionId": session_id, "jobs": jobs.clone() });
+            if tx
+                .send(jsonrpc::notification(CHANGED, &params))
+                .await
+                .is_ok()
+            {
+                sent_jobs = Some(jobs);
+            }
         }
         let now = Instant::now();
         // Only a real change invalidates the list: a tick that found none, with
@@ -236,9 +252,14 @@ pub(super) async fn watch(
         let commands = Value::Array(commands);
         if let Some(cache) = listed.as_mut() {
             if cache.sent.as_ref() != Some(&commands) {
-                let params = json!({ "sessionId": session_id, "commands": commands });
-                let _ = tx.send(jsonrpc::notification(CHANGED, &params)).await;
-                cache.sent = Some(commands);
+                let params = json!({ "sessionId": session_id, "commands": commands.clone() });
+                if tx
+                    .send(jsonrpc::notification(CHANGED, &params))
+                    .await
+                    .is_ok()
+                {
+                    cache.sent = Some(commands);
+                }
             }
             // A cell's change comes after its handles', so its rows are already
             // current: only a handle change leaves the flag set for a tick that
@@ -396,48 +417,69 @@ pub(super) async fn handle_request(
     );
     tokio::spawn(async move {
         let text = |key: &str| params.get(key).and_then(Value::as_str).unwrap_or_default();
-        let answer = match method.as_str() {
-            TAIL => {
-                let lines = params
-                    .get("lines")
-                    .and_then(Value::as_u64)
-                    .and_then(|lines| usize::try_from(lines).ok())
-                    .unwrap_or(50);
-                engine
-                    .bash_activity("tail", Some(text("id")), lines)
-                    .await
-                    .map(|fields| json!({ "tail": fields["tail"] }))
-            }
-            KILL => {
-                let job_id = text("id");
-                if job_id.starts_with("bg:") {
-                    engine.kernel_jobs().kill(job_id).await;
-                    Ok(json!({ "killed": true }))
-                } else {
+        let answer = match tokio::time::timeout(KERNEL_REQUEST_TIMEOUT, async {
+            let answer = match method.as_str() {
+                TAIL => {
+                    let lines = params
+                        .get("lines")
+                        .and_then(Value::as_u64)
+                        .and_then(|lines| usize::try_from(lines).ok())
+                        .unwrap_or(50);
                     engine
-                        .bash_activity("kill", Some(job_id), 50)
+                        .bash_activity("tail", Some(text("id")), lines)
                         .await
-                        .map(|fields| json!({ "killed": fields["killed"] == true }))
+                        .map(|fields| json!({ "tail": fields["tail"] }))
                 }
-            }
-            JOBS => Ok(json!({
-                "jobs": engine.kernel_jobs().list().into_iter().map(|job| json!({
-                    "id": job.handle,
-                    "status": job.state.as_str(),
-                    "sourceIndex": job.source_index,
-                    "durationMs": job.duration_ms,
-                })).collect::<Vec<_>>()
-            })),
-            _ => engine
-                .kernel_variable_preview(text("name"))
-                .await
-                .map(|fields| {
-                    json!({
-                        "preview": fields["preview"],
-                        "style": fields["style"],
-                        "truncated": fields["truncated"] == true,
-                    })
-                }),
+                KILL => {
+                    let job_id = text("id");
+                    if job_id.starts_with("bg:") {
+                        // `kill` itself reports nothing (a missing or
+                        // already-terminal job is a no-op there), so read
+                        // the real outcome back from the registry instead
+                        // of always claiming `killed: true`.
+                        let was_live = engine.kernel_jobs().list().iter().any(|job| {
+                            job.handle == job_id
+                                && matches!(job.state.as_str(), "queued" | "running")
+                        });
+                        engine.kernel_jobs().kill(job_id).await;
+                        let killed =
+                            was_live
+                                && engine.kernel_jobs().list().iter().all(|job| {
+                                    job.handle != job_id || job.state.as_str() == "killed"
+                                });
+                        Ok(json!({ "killed": killed }))
+                    } else {
+                        engine
+                            .bash_activity("kill", Some(job_id), 50)
+                            .await
+                            .map(|fields| json!({ "killed": fields["killed"] == true }))
+                    }
+                }
+                JOBS => Ok(json!({
+                    "jobs": engine.kernel_jobs().list().into_iter().map(|job| json!({
+                        "id": job.handle,
+                        "status": job.state.as_str(),
+                        "sourceIndex": job.source_index,
+                        "durationMs": job.duration_ms,
+                    })).collect::<Vec<_>>()
+                })),
+                _ => engine
+                    .kernel_variable_preview(text("name"))
+                    .await
+                    .map(|fields| {
+                        json!({
+                            "preview": fields["preview"],
+                            "style": fields["style"],
+                            "truncated": fields["truncated"] == true,
+                        })
+                    }),
+            };
+            answer
+        })
+        .await
+        {
+            Ok(answer) => answer,
+            Err(_) => Err(anyhow::anyhow!("kernel request timed out")),
         };
         let _ = tx
             .send_response(match answer {

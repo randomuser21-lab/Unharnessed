@@ -72,10 +72,20 @@ impl AcpHandler {
                 // the handler returns made the writer's answer — and the
                 // duplicate response the SDK then sent back through the
                 // queue — depend on which task was scheduled first.
-                self.responders
+                let superseded = self
+                    .responders
                     .lock()
                     .await
                     .insert(jsonrpc::id_key(&id), responder);
+                if let Some(old) = superseded {
+                    // A duplicate in-flight id: answer the old request
+                    // instead of dropping its responder on the floor (the
+                    // SDK would leave that request hanging forever).
+                    tracing::warn!(event = "acp_duplicate_request_id", id = %id);
+                    let frame = internal_error(&id, "superseded by a duplicate request id");
+                    let error = frame.get("error").cloned().unwrap_or(Value::Null);
+                    let _ = old.respond(error);
+                }
                 let began = std::time::Instant::now();
                 tracing::info!(event = "acp_request", method = %method, id = %id);
                 let handled = if self
@@ -396,15 +406,10 @@ async fn handle_session_load(
         state.lock().await.session_new_in_flight = false;
         return;
     };
-    let producer = Arc::clone(entry.session.producer());
-    let usage = Arc::clone(&entry.session.usage);
-    let loaded = Arc::clone(&entry.session);
-    {
-        let mut state = state.lock().await;
-        state.session_new_in_flight = false;
-        state.session = Some(entry);
-    }
-    producer.commit_session_new_response().await;
+    // Load the history BEFORE installing the entry or answering: a load
+    // failure must be an error response, never an empty history reported
+    // as loaded (the client would show a blank conversation for a
+    // session that is in fact intact on disk).
     let entries = match file {
         Some(file) => {
             match tokio::task::spawn_blocking(move || {
@@ -419,12 +424,34 @@ async fn handle_session_load(
                         event = "session_history_load_failed",
                         "session history load failed: {error}"
                     );
-                    Vec::new()
+                    let mut entry = entry;
+                    if let Some(subscription) = entry.config_refresh.take() {
+                        subscription.unsubscribe().await;
+                    }
+                    entry.session.unsubscribe().await;
+                    entry.session.close_producer().await;
+                    state.lock().await.session_new_in_flight = false;
+                    let _ = tx
+                        .send_response(internal_error(
+                            &id,
+                            &format!("Failed to load session history: {error}"),
+                        ))
+                        .await;
+                    return;
                 }
             }
         }
         None => Vec::new(),
     };
+    let producer = Arc::clone(entry.session.producer());
+    let usage = Arc::clone(&entry.session.usage);
+    let loaded = Arc::clone(&entry.session);
+    {
+        let mut state = state.lock().await;
+        state.session_new_in_flight = false;
+        state.session = Some(entry);
+    }
+    producer.commit_session_new_response().await;
     for turn in history::replay(&entries, leaf.as_deref()) {
         let turn_id = producer.begin_prompt().await;
         // Awaiting, not dropping: the replay is the whole conversation in one
@@ -463,11 +490,26 @@ async fn handle_session_list(
     };
     let sessions =
         tokio::task::spawn_blocking(move || history::list(&session_dir, cwd.as_deref(), &current))
-            .await
-            .unwrap_or_default();
-    let _ = tx
-        .send_response(jsonrpc::response(id, &json!({ "sessions": sessions })))
-        .await;
+            .await;
+    match sessions {
+        Ok(sessions) => {
+            let _ = tx
+                .send_response(jsonrpc::response(id, &json!({ "sessions": sessions })))
+                .await;
+        }
+        Err(error) => {
+            tracing::warn!(
+                event = "session_list_failed",
+                "session list failed: {error}"
+            );
+            let _ = tx
+                .send_response(internal_error(
+                    id,
+                    &format!("Failed to list sessions: {error}"),
+                ))
+                .await;
+        }
+    }
 }
 
 /// Admit one session, under `session_id` (a loaded one) or a new id. On
@@ -586,6 +628,12 @@ async fn handle_session_close(
             // Compare the id BEFORE taking the slot: a close addressed to
             // another session must not destroy the hosted one.
             state.session_close_in_flight = true;
+            // Wake a prompt parked behind a wake turn: it holds an Arc
+            // clone of this Notify, so it re-reads the (now empty) slot
+            // and exits instead of leaking with the entry's FrameSink.
+            if let Some(entry) = state.session.as_ref() {
+                entry.prompt_task_signal.notify_waiters();
+            }
             state.session.take()
         } else {
             unknown = true;

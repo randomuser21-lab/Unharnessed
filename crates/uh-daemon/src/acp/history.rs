@@ -19,7 +19,7 @@
 //!   refused with `-32602` and `data.details`: a session another process
 //!   holds is not touched, and this process's own is not deleted.
 
-use std::io::{BufRead, BufReader};
+use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -107,33 +107,52 @@ struct Saved {
 /// The header and the first prompt of a session file; `None` when it is
 /// not one, or nothing was asked in it.
 fn read_saved(path: &Path) -> Option<Saved> {
+    /// Total bytes scanned for the first prompt: the header is line one
+    /// and the first user message follows within a few entries in any
+    /// real session file, so this bound only trips on pathological files.
+    const MAX_SCAN_BYTES: usize = 16 * 1024 * 1024;
     let file = std::fs::File::open(path).ok()?;
     let modified = file.metadata().and_then(|meta| meta.modified()).ok()?;
-    let mut lines = BufReader::new(file).lines();
-    let FileEntry::Header { header } = serde_json::from_str(&lines.next()?.ok()?).ok()? else {
+    let mut reader = BufReader::new(file);
+    let mut line = String::new();
+    if !crate::util::read_line_bounded(&mut reader, &mut line).ok()? {
+        return None;
+    }
+    let FileEntry::Header { header } = serde_json::from_str::<FileEntry>(&line).ok()? else {
         return None;
     };
-    // Only a line that may be the first prompt is parsed, and the file is
-    // read up to it: the answers and the cells' output come after.
-    let prompt = lines
-        .map_while(Result::ok)
-        .filter(|line| {
-            line.contains("\"user\"") || line.contains(SESSION_SLASH_COMMAND_CUSTOM_TYPE)
-        })
-        .find_map(
-            |line| match serde_json::from_str::<FileEntry>(&line).ok()? {
-                FileEntry::Message {
-                    message: AgentMessage::User(user),
-                    ..
-                } => Some(user.content.text()),
-                FileEntry::CustomMessage { payload, .. }
-                    if payload.custom_type == SESSION_SLASH_COMMAND_CUSTOM_TYPE =>
-                {
-                    Some(payload.content.text())
-                }
-                _ => None,
-            },
-        )?;
+    // Bounded scan: each line is capped (see `read_line_bounded`) and the
+    // total scan is capped too, so listing sessions cannot allocate or
+    // read without limit on a huge/corrupt file.
+    let mut scanned = line.len();
+    let prompt = loop {
+        match crate::util::read_line_bounded(&mut reader, &mut line) {
+            Ok(true) => {}
+            _ => return None,
+        }
+        scanned += line.len();
+        if scanned > MAX_SCAN_BYTES {
+            return None;
+        }
+        if !(line.contains("\"user\"") || line.contains(SESSION_SLASH_COMMAND_CUSTOM_TYPE)) {
+            continue;
+        }
+        let found = match serde_json::from_str::<FileEntry>(&line).ok()? {
+            FileEntry::Message {
+                message: AgentMessage::User(user),
+                ..
+            } => Some(user.content.text()),
+            FileEntry::CustomMessage { payload, .. }
+                if payload.custom_type == SESSION_SLASH_COMMAND_CUSTOM_TYPE =>
+            {
+                Some(payload.content.text())
+            }
+            _ => None,
+        };
+        if let Some(prompt) = found {
+            break prompt;
+        }
+    };
     Some(Saved {
         id: header.id,
         cwd: header.cwd,
@@ -547,9 +566,31 @@ async fn delete(
         let _ = std::fs::remove_file(path.with_extension("window-cache.json"));
         // The kernel's saved state, beside the sessions folder.
         if let Some(root) = session_dir.parent() {
-            let artifacts = root.join("session-artifacts").join(&session_id);
-            if artifacts.is_dir() {
-                let _ = std::fs::remove_dir_all(artifacts);
+            let artifacts_root = root.join("session-artifacts");
+            let artifacts = artifacts_root.join(&session_id);
+            // `session_id` passed the charset check in `saved_file`, but
+            // the artifacts entry itself could be a symlink planted
+            // outside the agent dir: following it with `remove_dir_all`
+            // would delete that target. Refuse symlinks (remove the link
+            // itself) and require a real directory to canonicalize under
+            // the artifacts root before recursing into it.
+            match std::fs::symlink_metadata(&artifacts) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    let _ = std::fs::remove_file(&artifacts);
+                }
+                Ok(meta) if meta.is_dir() => {
+                    let contained = match (
+                        std::fs::canonicalize(&artifacts_root),
+                        std::fs::canonicalize(&artifacts),
+                    ) {
+                        (Ok(root), Ok(target)) => target.parent() == Some(root.as_path()),
+                        _ => false,
+                    };
+                    if contained {
+                        let _ = std::fs::remove_dir_all(&artifacts);
+                    }
+                }
+                _ => {}
             }
         }
         Ok(())

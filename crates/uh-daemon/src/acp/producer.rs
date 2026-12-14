@@ -141,10 +141,19 @@ impl FrameSink {
         let key = super::jsonrpc::id_key(&id);
         // A response is queued once: the frame carries the value, and the
         // parked entry is what tells the writer to answer the SDK request.
-        if pending.lock().await.insert(key, value).is_some() {
+        if pending.lock().await.insert(key.clone(), value).is_some() {
             return Ok(());
         }
-        self.inner.send(frame).await
+        match self.inner.send(frame).await {
+            Ok(()) => Ok(()),
+            // The frame never reaches the writer, so its parked value
+            // would leak for the connection's life (and a later reuse of
+            // the id would be mistaken for a duplicate response).
+            Err(error) => {
+                pending.lock().await.remove(&key);
+                Err(error)
+            }
+        }
     }
 }
 
@@ -476,14 +485,26 @@ impl UpdateProducer {
         // Merge with any namespace payload the update already carries
         // (e.g. ipython rich output): correlation fields are stamped onto
         // the delivered frame, never dropped.
-        let meta = value
-            .as_object_mut()
-            .expect("session updates are objects")
-            .entry("_meta")
+        // Fence instead of panicking: a future passthrough update whose
+        // `_meta` is not a namespaced object still ships, just unstamped
+        // (or under a fresh namespace), rather than panicking the
+        // publisher under the producer lock.
+        let Some(object) = value.as_object_mut() else {
+            tracing::warn!("session update is not an object; delivering unstamped");
+            return jsonrpc::notification(
+                "session/update",
+                &json!({ "sessionId": self.session_id, "update": value }),
+            );
+        };
+        let meta = object
+            .entry("_meta".to_string())
             .or_insert_with(|| unharnessed_meta(&UnharnessedSessionMeta::default()));
+        if !meta.is_object() {
+            *meta = json!({});
+        }
         let namespace = meta
             .as_object_mut()
-            .expect("_meta is a namespaced object")
+            .expect("_meta was just made an object")
             .entry(UNHARNESSED_META_NAMESPACE.to_string())
             .or_insert_with(|| json!({}));
         stamp_correlation(namespace, &correlation);

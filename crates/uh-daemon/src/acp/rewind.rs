@@ -31,42 +31,54 @@ pub(super) async fn handle_rewind(
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
-    // Held while the conversation moves: no prompt or wake turn starts
-    // meanwhile.
+    // Held during the rewind itself: no prompt or wake turn starts
+    // meanwhile. The response frames are built under the lock and sent
+    // after it drops - queueing awaits channel capacity, which must not
+    // stall cancel/close behind a non-reading client.
+    enum Outcome {
+        Frame(Value),
+        Done(std::sync::Arc<super::usage::UsageReporter>),
+    }
     let state = state.lock().await;
-    let Some(entry) = state
+    let outcome = if !state
         .session
         .as_ref()
-        .filter(|entry| entry.session.id == session_id)
-    else {
-        let _ = tx
-            .send_response(internal_error(
-                &id,
-                &format!("Unknown ACP session: {session_id}"),
-            ))
-            .await;
-        return;
-    };
-    if state.session_close_in_flight || entry.prompt_task.is_some() {
-        let _ = tx
-            .send_response(internal_error(
-                &id,
-                "The agent is working: stop it before going back.",
-            ))
-            .await;
-        return;
-    }
-    if let Err(error) = mode.engine.rewind_to(&to).await {
-        let _ = tx
-            .send_response(jsonrpc::error_response(
+        .is_some_and(|entry| entry.session.id == session_id)
+    {
+        Outcome::Frame(internal_error(
+            &id,
+            &format!("Unknown ACP session: {session_id}"),
+        ))
+    } else if state.session_close_in_flight
+        || state
+            .session
+            .as_ref()
+            .is_some_and(|entry| entry.prompt_task.is_some())
+    {
+        Outcome::Frame(internal_error(
+            &id,
+            "The agent is working: stop it before going back.",
+        ))
+    } else {
+        let entry = state.session.as_ref().expect("checked above");
+        match mode.engine.rewind_to(&to).await {
+            Ok(()) => Outcome::Done(std::sync::Arc::clone(&entry.session.usage)),
+            Err(error) => Outcome::Frame(jsonrpc::error_response(
                 &id,
                 jsonrpc::INVALID_PARAMS,
                 "Invalid params",
                 Some(&json!({ "details": format!("{error:#}") })),
-            ))
-            .await;
-        return;
+            )),
+        }
+    };
+    drop(state);
+    match outcome {
+        Outcome::Frame(frame) => {
+            let _ = tx.send_response(frame).await;
+        }
+        Outcome::Done(usage) => {
+            usage.changed().await;
+            let _ = tx.send_response(jsonrpc::response(&id, &json!({}))).await;
+        }
     }
-    entry.session.usage.changed().await;
-    let _ = tx.send_response(jsonrpc::response(&id, &json!({}))).await;
 }

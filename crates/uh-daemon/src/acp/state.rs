@@ -172,6 +172,13 @@ impl AcpSessionLease {
         }
     }
 
+    /// Keep the hold but refuse to give it up: a still-live writer may
+    /// own the file, so `release` forgets the hold for the dead-pid
+    /// reclaim instead of admitting a second writer.
+    pub(super) fn abandon(&mut self) {
+        self.abandoned = true;
+    }
+
     /// Drop our hold. `SessionLease::release` is token-checked, so a
     /// replacement lease acquired by another process in the gap is never
     /// removed here.

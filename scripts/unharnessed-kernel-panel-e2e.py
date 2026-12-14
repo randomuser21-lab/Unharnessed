@@ -12,6 +12,7 @@ run, then every ACP frame with the seconds since start. The kernel venv
 lives in <out-dir> (UNHARNESSED_BIN picks the binary, default
 target/debug/unharnessed). Exits non-zero when a check fails.
 """
+import atexit
 import json
 import os
 import queue
@@ -96,12 +97,45 @@ def launch(name, env, header):
     threading.Thread(target=read, args=(child, out, frames, inbox), daemon=True).start()
 
 
+def _reap():
+    """Reap the launched child no matter how the script exits."""
+    proc = globals().get("child")
+    if proc is None:
+        return -1
+    try:
+        if proc.poll() is not None:
+            return proc.returncode
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        if proc.stdin and not proc.stdin.closed:
+            proc.stdin.close()
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        return proc.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        try:
+            return proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            return -1
+
+
+atexit.register(_reap)
+
+
 def close(session):
-    wait(send("session/close", {"sessionId": session}))
-    child.stdin.close()
-    code = child.wait(timeout=60)
-    out.close()
-    err.close()
+    try:
+        wait(send("session/close", {"sessionId": session}))
+    finally:
+        code = _reap()
+        for handle in (globals().get("out"), globals().get("err")):
+            try:
+                if handle is not None:
+                    handle.close()
+            except Exception:  # noqa: BLE001
+                pass
     if code:
         print(f"# {out.name}: exit {code}\n{Path(err.name).read_text()}", flush=True)
 

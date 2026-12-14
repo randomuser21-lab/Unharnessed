@@ -5,8 +5,8 @@
 # usage: scripts/unharnessed-smoke.sh <out-dir> [model]
 #
 # Isolation: sessions and the kernel venv live under <out-dir>, so the
-# agent dir's own kernel venv is never rebuilt with this checkout's runtime. Credentials are read from the real agent dir
-# (a copy would rotate OAuth refresh tokens away from it). Telemetry is off.
+# agent dir's own kernel venv is never rebuilt with this checkout's runtime. Credentials are read from the
+# real agent dir (API-key auth only; no refresh tokens to rotate). Telemetry is off.
 #
 # Kernel checks read only what the kernel returned (successful ipython
 # results, scripts/unharnessed-smoke-check.py): never the prompt, which

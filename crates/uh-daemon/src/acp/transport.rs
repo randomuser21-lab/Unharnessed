@@ -14,6 +14,7 @@
 //! the framing itself now comes from
 //! <https://github.com/agentclientprotocol/rust-sdk> (MIT).
 
+use std::future::Future;
 use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -38,7 +39,26 @@ struct QueueSink {
     tx: FrameSink,
     /// The slot `poll_ready` reserved, filled by `start_send`.
     reserved: Option<mpsc::OwnedPermit<Value>>,
+    /// The in-flight reservation future polled by `poll_ready` while the
+    /// queue is full. Polling it registers the sink's waker with the
+    /// channel, so capacity freeing wakes the SDK writer exactly once;
+    /// the previous `wake_by_ref` on `Pending` re-armed the task
+    /// immediately and busy-spun at 100% CPU behind a slow client.
+    reserving: Option<
+        Pin<
+            Box<
+                dyn Future<Output = Result<mpsc::OwnedPermit<Value>, mpsc::error::SendError<()>>>
+                    + Send,
+            >,
+        >,
+    >,
 }
+
+/// Maximum bytes in one stdin frame (a JSON line). A client prompt can
+/// legitimately carry base64 images, so the bound is generous; it exists
+/// so a hostile or broken peer cannot grow memory without limit by
+/// never sending a newline.
+pub(super) const MAX_STDIN_FRAME_BYTES: usize = 64 * 1024 * 1024;
 
 impl Sink<String> for QueueSink {
     type Error = io::Error;
@@ -47,21 +67,28 @@ impl Sink<String> for QueueSink {
         if self.reserved.is_some() {
             return Poll::Ready(Ok(()));
         }
-        // `Sender::poll_reserve` is absent from this tokio version, so the
-        // slot is taken with `try_reserve_owned` and readiness is re-armed
-        // by the channel's own wakeup when capacity frees.
-        match self.tx.sender().clone().try_reserve_owned() {
-            Ok(permit) => {
+        // Poll the async reservation: its first poll registers `cx`'s
+        // waker with the channel, so the writer is woken when a slot
+        // frees - never spin on a full queue.
+        if self.reserving.is_none() {
+            let sender = self.tx.sender().clone();
+            self.reserving = Some(Box::pin(async move { sender.reserve_owned().await }));
+        }
+        let future = self.reserving.as_mut().expect("reservation just created");
+        match future.as_mut().poll(cx) {
+            Poll::Ready(Ok(permit)) => {
+                self.reserving = None;
                 self.reserved = Some(permit);
                 Poll::Ready(Ok(()))
             }
-            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-                cx.waker().wake_by_ref();
-                Poll::Pending
+            Poll::Ready(Err(_closed)) => {
+                self.reserving = None;
+                Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "acp write queue closed",
+                )))
             }
-            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => Poll::Ready(Err(
-                io::Error::new(io::ErrorKind::BrokenPipe, "acp write queue closed"),
-            )),
+            Poll::Pending => Poll::Pending,
         }
     }
 
@@ -85,6 +112,7 @@ impl Sink<String> for QueueSink {
 
     fn poll_close(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<(), io::Error>> {
         self.reserved = None;
+        self.reserving = None;
         Poll::Ready(Ok(()))
     }
 }
@@ -94,14 +122,36 @@ fn stdin_lines() -> impl Stream<Item = io::Result<String>> + Send + 'static {
     futures::stream::unfold(
         BufReader::new(tokio::io::stdin()),
         |mut reader| async move {
-            let mut line = String::new();
-            match reader.read_line(&mut line).await {
+            // Read at most one byte past the cap: an oversized frame is
+            // an error, never an unbounded allocation.
+            let mut bytes: Vec<u8> = Vec::new();
+            let outcome =
+                tokio::io::AsyncReadExt::take(&mut reader, (MAX_STDIN_FRAME_BYTES as u64) + 1)
+                    .read_until(b'\n', &mut bytes)
+                    .await;
+            match outcome {
                 Ok(0) => None,
+                Ok(_) if bytes.len() > MAX_STDIN_FRAME_BYTES => Some((
+                    Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "acp stdin frame exceeds the maximum size",
+                    )),
+                    reader,
+                )),
                 Ok(_) => {
-                    while line.ends_with('\n') || line.ends_with('\r') {
-                        line.pop();
+                    while bytes.last().is_some_and(|b| *b == b'\n' || *b == b'\r') {
+                        bytes.pop();
                     }
-                    Some((Ok(line), reader))
+                    match String::from_utf8(bytes) {
+                        Ok(line) => Some((Ok(line), reader)),
+                        Err(error) => Some((
+                            Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                error.to_string(),
+                            )),
+                            reader,
+                        )),
+                    }
                 }
                 Err(error) => Some((Err(error), reader)),
             }
@@ -130,6 +180,7 @@ impl ConnectTo<UntypedRole> for QueueTransport {
             QueueSink {
                 tx: self.outgoing,
                 reserved: None,
+                reserving: None,
             },
             stdin_lines(),
         );
