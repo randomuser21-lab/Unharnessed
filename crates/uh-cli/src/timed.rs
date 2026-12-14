@@ -45,7 +45,8 @@ where
             event = "run_error",
             mode,
             duration_ms,
-            error = %error,
+            // Length only, never verbatim: errors can carry prompts/paths/keys.
+            error_len = error.len(),
         ),
     }
     outcome
