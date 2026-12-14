@@ -25,12 +25,16 @@ pub(crate) struct Draft {
     /// The rows the last layout made, and what it made them from; `take`
     /// empties it, so the text that comes next is laid out anew.
     lain: RefCell<Option<(Lain, Laid)>>,
+    /// Every row of the text at a width, and what they were made from:
+    /// an arrow or a click reuses them instead of laying the whole text
+    /// out again for one caret move.
+    all_rows: RefCell<Option<(Rc<str>, usize, Rc<Vec<(u32, Vec<Glyph>)>>)>>,
 }
 
 /// What a layout was made from: the text, the caret's byte in it, the box's
-/// width, and the rows it shows. While all four are as they were, the rows
-/// are the same ones.
-type Lain = (Rc<str>, usize, usize, usize);
+/// width, the rows it shows, and the ink it was written in. While all are
+/// as they were, the rows are the same ones.
+type Lain = (Rc<str>, usize, usize, usize, Ink);
 
 /// The message as the box shows it.
 #[derive(Clone)]
@@ -167,13 +171,26 @@ impl Draft {
     /// cluster before it (a combining mark, a joiner).
     fn settle(&mut self) {
         self.aim = None;
-        // One pass: the segmentation starts over at every byte otherwise.
-        if let Some((at, _)) = self
-            .text
+        // At the end, and before an ASCII character, the caret is already
+        // on an edge: a break stands before every ASCII character (the
+        // two-byte line ending is the one exception, caught below), so
+        // typing at the end of a long draft settles in place instead of
+        // segmenting it whole per keystroke.
+        let next = self.text[self.caret..].chars().next();
+        let at_cr = next == Some('\n') && self.text[..self.caret].ends_with('\r');
+        if next.is_none() || (next.is_some_and(|ch| ch.is_ascii()) && !at_cr) {
+            return;
+        }
+        // Otherwise segment from the last line break before the caret, a
+        // boundary in the whole text: one pass from there, not from byte 0.
+        let start = self.text[..self.caret]
+            .rfind('\n')
+            .map_or(0, |at| at + 1);
+        if let Some((at, _)) = self.text[start..]
             .grapheme_indices(true)
-            .find(|(at, _)| *at >= self.caret)
+            .find(|(at, _)| start + *at >= self.caret)
         {
-            self.caret = at;
+            self.caret = start + at;
         }
     }
 
@@ -285,11 +302,32 @@ impl Draft {
         (row, cell)
     }
 
+    /// Every row of the text at `width` cells, kept from the last time
+    /// they were laid out at it: a caret move reuses them.
+    fn all_rows(&self, width: usize) -> Rc<Vec<(u32, Vec<Glyph>)>> {
+        if let Some(rows) = self
+            .all_rows
+            .borrow()
+            .as_ref()
+            .filter(|(text, made, _)| text.as_ref() == self.text && *made == width)
+            .map(|(_, _, rows)| Rc::clone(rows))
+        {
+            return rows;
+        }
+        let rows = Rc::new(rows(glyphs(&self.text, Ink::text(), 0), width));
+        *self.all_rows.borrow_mut() = Some((
+            self.text.as_str().into(),
+            width,
+            Rc::clone(&rows),
+        ));
+        rows
+    }
+
     /// The caret a row up (`by` -1) or down (1) in a box `width` cells
     /// wide, near the cell it started from; answers whether there was a row
     /// to go to.
     pub(crate) fn vertical(&mut self, by: isize, width: usize) -> bool {
-        let rows = rows(glyphs(&self.text, Ink::text(), 0), width.max(2) - 1);
+        let rows = self.all_rows(width.max(2) - 1);
         let (row, cell) = self.place(&rows);
         let Some(to) = row.checked_add_signed(by).filter(|to| *to < rows.len()) else {
             return false;
@@ -303,7 +341,7 @@ impl Draft {
     /// The caret where a click landed: cell `cell` of the `row`th row the
     /// box shows, `width` cells wide; past the last row, on the last.
     pub(crate) fn point(&mut self, row: usize, cell: usize, width: usize) {
-        let rows = rows(glyphs(&self.text, Ink::text(), 0), width.max(2) - 1);
+        let rows = self.all_rows(width.max(2) - 1);
         let row = (self.first.get() + row).min(rows.len() - 1);
         self.go(near(&rows[row], cell));
     }
@@ -323,6 +361,7 @@ impl Draft {
                     && lain.1 == self.caret
                     && lain.2 == width
                     && lain.3 == most
+                    && lain.4 == ink
             })
             .map(|(_, laid)| laid)
         {
@@ -351,7 +390,7 @@ impl Draft {
             caret: (row - first, cell),
         };
         *self.lain.borrow_mut() = Some((
-            (self.text.as_str().into(), self.caret, width, most),
+            (self.text.as_str().into(), self.caret, width, most, ink),
             laid.clone(),
         ));
         laid
@@ -604,5 +643,39 @@ mod tests {
         d.cut(1, 3);
         assert_eq!((d.text(), d.caret), ("a", 1));
         assert_eq!(Draft::holding("x\ny").caret, 3);
+    }
+
+    // How settling the caret after an edit can fail: a scan stopped at
+    // the caret inside a cluster (a letter before its combining mark, a
+    // flag's second half, between CR and LF), or run from byte 0 of a
+    // long draft at every keystroke.
+    #[test]
+    fn the_caret_settles_on_an_edge_at_any_distance() {
+        // Typing at the end of a long line: the caret follows each char.
+        let mut d = Draft::default();
+        d.insert(&"word ".repeat(4000));
+        assert_eq!(d.caret, d.text().len());
+        d.insert("e\u{301}");
+        assert_eq!(d.caret, d.text().len());
+        assert!(d.text().ends_with("e\u{301}"));
+        // Backspace over the cluster takes it whole.
+        d.backspace();
+        assert!(d.text().ends_with("word "), "{:?}", &d.text()[d.text().len() - 10..]);
+        assert_eq!(d.caret, d.text().len());
+
+        // A mark typed before the mark it joins: still on an edge.
+        let mut d = draft("ab");
+        d.left();
+        d.insert("\u{301}");
+        assert_eq!((d.text(), d.caret), ("a\u{301}b", 3));
+
+        // Between CR and LF is inside one cluster: settling moves past.
+        // (A draft's text holds no CR — pastes make it LF — so the pair is
+        // set raw, as a cluster the caret could be inside.)
+        let mut d = Draft::default();
+        d.text = "a\r\nb".to_string();
+        d.caret = 2;
+        d.settle();
+        assert_eq!(d.caret, 3);
     }
 }
