@@ -52,7 +52,7 @@ pub fn detect_supported_image_mime_from_bytes(bytes: &[u8]) -> Option<&'static s
 #[cfg(test)]
 pub fn load_image_from_path(path: &Path) -> std::io::Result<Option<LoadedImage>> {
     let mut file = std::fs::File::open(path)?;
-    match load_image_from_file_capped(&mut file, None)? {
+    match load_image_from_file_capped(&mut file, Some(crate::file_processor::HARD_MAX_RAW_IMAGE_BYTES))? {
         ImageLoadOutcome::Image(image) => Ok(Some(image)),
         ImageLoadOutcome::NotImage | ImageLoadOutcome::OversizedImage => Ok(None),
     }
@@ -89,8 +89,17 @@ pub fn load_image_from_file_capped(
 ) -> std::io::Result<ImageLoadOutcome> {
     use std::io::Read;
     let mut buffer = vec![0u8; SNIFF_BYTES];
-    let read = file.read(&mut buffer)?;
-    buffer.truncate(read);
+    // Loop-fill: a single `read` may legally return a short prefix.
+    let mut filled = 0;
+    while filled < buffer.len() {
+        match file.read(&mut buffer[filled..]) {
+            Ok(0) => break,
+            Ok(read) => filled += read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    buffer.truncate(filled);
     let Some(mime_type) = detect_supported_image_mime_from_bytes(&buffer) else {
         return Ok(ImageLoadOutcome::NotImage);
     };
