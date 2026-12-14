@@ -1044,17 +1044,9 @@ fn item_lines(
             let source = healed.as_deref().unwrap_or(stream.text.as_str());
             // A tag at the head of the message is harness metadata, not
             // prose: it is dropped. A tag still streaming is held back
-            // whole rather than shown half written.
-            let body = match acp::head(source) {
-                Some((_, rest)) => rest,
-                None => source,
-            };
-            let body = if streaming {
-                acp::pending(body).map_or(body, |open| &body[..open])
-            } else {
-                body
-            };
-            let body = acp::inline(body);
+            // whole rather than shown half written. One scan does all
+            // three, where each used to scan the whole body again.
+            let body = acp::screen(source, streaming);
             Rc::new(markdown::render(&body, width, Ink::text()))
         }
         // A cell is drawn by `run_lines`, which `pieces` gathers every one of

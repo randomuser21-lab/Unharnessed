@@ -24,6 +24,7 @@ pub(crate) struct Tag {
 /// The tag `text` opens on, and what follows it: leading whitespace and the
 /// break under the tag are dropped. `None` when the text does not open on one,
 /// which is every sentence that merely quotes a tag.
+#[cfg(test)]
 #[must_use]
 pub(crate) fn head(text: &str) -> Option<(Tag, &str)> {
     let tags = find(text);
@@ -39,6 +40,7 @@ pub(crate) fn head(text: &str) -> Option<(Tag, &str)> {
 
 /// `text` with every tag removed. Tags in a fenced block are quoted data
 /// and stay as they are.
+#[cfg(test)]
 #[must_use]
 pub(crate) fn inline(text: &str) -> Cow<'_, str> {
     let tags = find(text);
@@ -59,18 +61,70 @@ pub(crate) fn inline(text: &str) -> Cow<'_, str> {
 /// nothing of a tag is drawn wherever this is the text being shown.
 #[must_use]
 pub(crate) fn prose(text: &str) -> Cow<'_, str> {
-    let body = head(text).map_or(text, |(_, rest)| rest);
-    inline(body)
+    screen(text, false)
+}
+
+/// `text` as the screen shows it, in one scan of it: a leading tag dropped
+/// (with the whitespace after it), every other whole tag removed, and —
+/// while `streaming` — everything from a tag still being written held
+/// back. What [`head`], [`pending`] and [`inline`] would each have done on
+/// their own, composed as the drawing of a streaming answer composed them.
+#[must_use]
+pub(crate) fn screen(text: &str, streaming: bool) -> Cow<'_, str> {
+    let (tags, pending) = scan(text);
+    let cut = if streaming {
+        pending.unwrap_or(text.len())
+    } else {
+        text.len()
+    };
+    let start = match tags.first() {
+        Some(tag) if text[..tag.start].trim().is_empty() && tag.end <= cut => {
+            let after = &text[tag.end..cut];
+            let trimmed = after.trim_start_matches([' ', '\t', '\n']);
+            cut - trimmed.len()
+        }
+        _ => 0,
+    };
+    let gone: Vec<&Tag> = (tags.iter())
+        .filter(|tag| tag.start >= start && tag.end <= cut)
+        .collect();
+    if gone.is_empty() {
+        return Cow::Borrowed(&text[start..cut]);
+    }
+    let mut out = String::with_capacity(cut - start);
+    let mut at = start;
+    for tag in gone {
+        out.push_str(&text[at..tag.start]);
+        at = tag.end;
+    }
+    out.push_str(&text[at..cut]);
+    Cow::Owned(out)
 }
 
 /// Where a tag a message is still streaming opens, so half of one does not
 /// show at all: the last opener no closer finishes yet, outside a fenced
 /// block.
+#[cfg(test)]
 #[must_use]
 pub(crate) fn pending(text: &str) -> Option<usize> {
-    let last = find(text).last().map(|tag| tag.start);
+    scan(text).1
+}
+
+/// The tags in `text`, in order. A fenced block is skipped: what it quotes
+/// is data, not metadata.
+#[cfg(test)]
+#[must_use]
+pub(crate) fn find(text: &str) -> Vec<Tag> {
+    scan(text).0
+}
+
+/// One scan of `text`: its whole tags, and where a tag still being written
+/// opens. The last opener seen outside a fenced block is the pending one,
+/// unless it is the last whole tag itself.
+fn scan(text: &str) -> (Vec<Tag>, Option<usize>) {
+    let mut tags = Vec::new();
+    let mut open: Option<usize> = None;
     let mut fenced = false;
-    let mut open = None;
     let mut at = 0;
     for line in text.split_inclusive('\n') {
         if line.trim_start().starts_with("```") {
@@ -85,43 +139,20 @@ pub(crate) fn pending(text: &str) -> Option<usize> {
                 if OPENS.iter().any(|opener| line[at_open..].starts_with(opener)) {
                     open = Some(at + at_open);
                 }
-                from = at_open + 1;
-            }
-        }
-        at += line.len();
-    }
-    open.filter(|open| last != Some(*open))
-}
-
-/// The tags in `text`, in order. A fenced block is skipped: what it quotes
-/// is data, not metadata.
-#[must_use]
-pub(crate) fn find(text: &str) -> Vec<Tag> {
-    let mut tags = Vec::new();
-    let mut fenced = false;
-    let mut at = 0;
-    for line in text.split_inclusive('\n') {
-        if line.trim_start().starts_with("```") {
-            fenced = !fenced;
-            at += line.len();
-            continue;
-        }
-        if !fenced {
-            let mut from = 0;
-            while let Some(found) = line[from..].find('<') {
-                let open = from + found;
-                match parse(text, at + open) {
+                match parse(text, at + at_open) {
                     Some(tag) => {
-                        from = open + (tag.end - at - open);
+                        from = at_open + (tag.end - at - at_open);
                         tags.push(tag);
                     }
-                    None => from = open + 1,
+                    None => from = at_open + 1,
                 }
             }
         }
         at += line.len();
     }
-    tags
+    let last = tags.last().map(|tag| tag.start);
+    let pending = open.filter(|open| last != Some(*open));
+    (tags, pending)
 }
 
 /// The tag that opens at byte `at`, when it is whole.
@@ -236,6 +267,49 @@ mod tests {
         assert_eq!(find(&text).len(), 2);
         let out = inline(&text);
         assert_eq!(out.as_ref(), " then .");
+    }
+
+    // The screen's one scan must do what head, pending and inline did
+    // composed: a head tag dropped with its whitespace, a tag in prose
+    // removed, a half-written tag held back whole while streaming (and
+    // shown as text when not), a fenced tag kept as data. No raw tag may
+    // reach the screen in either spelling (the constants above).
+    #[test]
+    fn the_screen_strips_what_head_pending_and_inline_stripped() {
+        for tag in [TAG, TAG_SPACED] {
+            let texts = [
+                format!("{tag}Here."),
+                format!("  {tag}\n\nHere."),
+                format!("See {tag} again."),
+                format!("{tag} mid {tag} end."),
+                format!("```\n{tag}\n```\nkept"),
+                "no tags here".to_string(),
+            ];
+            let wants: [&str; 6] = [
+                "Here.",
+                "Here.",
+                "See  again.",
+                "mid  end.",
+                "```\nTAGLINE\n```\nkept",
+                "no tags here",
+            ];
+            for (text, want) in texts.iter().zip(wants) {
+                let want = want.replace("TAGLINE", tag);
+                assert_eq!(screen(text, false).as_ref(), want, "shown {text:?}");
+                assert_eq!(screen(text, true).as_ref(), want, "streaming {text:?}");
+                assert_eq!(prose(text).as_ref(), want, "prose {text:?}");
+            }
+            // A tag still streaming: held back whole, never half shown.
+            let half = format!("done {}tokens=\"8\"", OPENS[0]);
+            let opening = format!("done {}", OPENS[0]);
+            assert_eq!(screen(&half, true).as_ref(), "done ");
+            assert_eq!(screen(&opening, true).as_ref(), "done ");
+            assert_eq!(screen(&opening, false).as_ref(), opening.as_str());
+        }
+        // Nothing of a tag shows: no opener, no ref, no closer.
+        let both = format!("{TAG}answer {TAG}");
+        let shown = screen(&both, true);
+        assert!(!shown.contains("acp") && !shown.contains("m00012"), "{shown:?}");
     }
 
     #[test]

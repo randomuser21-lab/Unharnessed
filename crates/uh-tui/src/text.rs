@@ -194,92 +194,153 @@ pub(crate) fn clean(text: &str) -> String {
 /// the next. What `out` holds before it is taken as the line the text starts
 /// on: a carriage return rewrites it, a tab lands on the columns after it.
 pub(crate) fn clean_into(out: &mut String, text: &str) {
-    let mut chars = text.chars().peekable();
-    // Where the line being written starts in `out`, and the characters it
-    // holds: a carriage return rewrites the one, a tab counts from the other.
-    let mut line = out.len();
-    let mut column = 0;
-    // A carriage return seen, not followed by a line feed so far.
-    let mut returned = false;
-    while let Some(ch) = chars.next() {
-        if ch == '\r' {
-            returned = true;
-            continue;
-        }
-        if returned {
-            returned = false;
-            if ch != '\n' {
-                out.truncate(line);
-                column = out[line..].chars().count();
-            }
-        }
-        match ch {
-            '\n' => {
-                out.push('\n');
-                line = out.len();
-                column = 0;
-            }
-            '\t' => {
-                for _ in 0..4 - column % 4 {
-                    out.push(' ');
-                    column += 1;
-                }
-            }
-            // What follows an ESC is read to its end; a text that ends inside
-            // one drops the sequence with it.
-            '\u{1b}' => {
-                skip_escape(&mut chars);
-            }
-            // The C0 and C1 controls, and what reorders or hides text.
-            '\u{0}'..='\u{1f}'
-            | '\u{7f}'..='\u{9f}'
-            | '\u{202a}'..='\u{202e}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{feff}' => {}
-            _ => {
-                out.push(ch);
-                column += 1;
-            }
-        }
-    }
+    Cleaner::starting_at(out.len()).feed_str(out, text);
 }
 
-/// What follows an ESC, to its end: a CSI sequence, a string (OSC, DCS and
-/// the like, closed by BEL or ESC \\), or a two- or three-character escape.
-/// `None` when the text ran out first: what it read goes with it.
-fn skip_escape(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option<()> {
-    match chars.next()? {
-        '[' => {
-            for ch in chars.by_ref() {
-                if ('\u{40}'..='\u{7e}').contains(&ch) {
-                    return Some(());
+/// Text cleaned a piece at a time, as a stream arrives: the state a whole
+/// cleaning would carry across a chunk boundary — a carriage return whose
+/// line the next chunk rewrites, an escape sequence cut in two — is kept
+/// here, so cleaning the pieces gives what cleaning the whole text gives,
+/// for the cost of the pieces alone.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Cleaner {
+    /// Where the line being written starts in the output.
+    line: usize,
+    /// The characters the current line holds, for a tab's width.
+    column: usize,
+    /// A carriage return seen, not followed by a line feed so far.
+    returned: bool,
+    esc: Esc,
+}
+
+/// Where an escape sequence stands between two characters.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Esc {
+    /// In the text.
+    #[default]
+    Normal,
+    /// An ESC just read: what follows decides the sequence.
+    After,
+    /// Inside a CSI sequence, to its final character.
+    Csi,
+    /// Inside a string (OSC, DCS and the like), to BEL or ESC.
+    Str,
+    /// An ESC inside such a string: a following `\` ends it, any other
+    /// character is text again from there.
+    StrEsc,
+    /// A character set's designation: one more character belongs to it.
+    OneMore,
+}
+
+impl Cleaner {
+    /// A cleaner for output already holding `line` bytes of the current line
+    /// behind it (the line starts at the output's end, as [`clean_into`]
+    /// has always begun).
+    pub(crate) fn starting_at(line: usize) -> Cleaner {
+        Cleaner::at(line, 0)
+    }
+
+    /// A cleaner over output whose current line starts at byte `line` and
+    /// holds `column` characters.
+    pub(crate) fn at(line: usize, column: usize) -> Cleaner {
+        Cleaner {
+            line,
+            column,
+            ..Cleaner::default()
+        }
+    }
+
+    /// Clean `text` onto the end of `out`.
+    pub(crate) fn feed_str(&mut self, out: &mut String, text: &str) {
+        for ch in text.chars() {
+            self.feed(out, ch);
+        }
+    }
+
+    fn feed(&mut self, out: &mut String, ch: char) {
+        // One character, or — an ESC inside a string that turned out not to
+        // end it — the same character again as text.
+        let ch = ch;
+        loop {
+            match self.esc {
+                Esc::After => {
+                    self.esc = match ch {
+                        '[' => Esc::Csi,
+                        ']' | 'P' | 'X' | '^' | '_' => Esc::Str,
+                        '(' | ')' | '*' | '+' | '#' | '%' | ' ' => Esc::OneMore,
+                        // A two-character escape, whole.
+                        _ => Esc::Normal,
+                    };
+                    return;
+                }
+                Esc::Csi => {
+                    if ('\u{40}'..='\u{7e}').contains(&ch) {
+                        self.esc = Esc::Normal;
+                    }
+                    return;
+                }
+                Esc::Str => {
+                    if ch == '\u{7}' {
+                        self.esc = Esc::Normal;
+                    } else if ch == '\u{1b}' {
+                        self.esc = Esc::StrEsc;
+                    }
+                    return;
+                }
+                Esc::StrEsc => {
+                    self.esc = Esc::Normal;
+                    if ch == '\\' {
+                        return;
+                    }
+                    // Text again, from this character on.
+                    continue;
+                }
+                Esc::OneMore => {
+                    self.esc = Esc::Normal;
+                    return;
+                }
+                Esc::Normal => {}
+            }
+            if ch == '\r' {
+                self.returned = true;
+                return;
+            }
+            if self.returned {
+                self.returned = false;
+                if ch != '\n' {
+                    out.truncate(self.line);
+                    self.column = out[self.line..].chars().count();
                 }
             }
-            None
-        }
-        ']' | 'P' | 'X' | '^' | '_' => {
-            while let Some(ch) = chars.next() {
-                if ch == '\u{7}' {
-                    return Some(());
+            match ch {
+                '\n' => {
+                    out.push('\n');
+                    self.line = out.len();
+                    self.column = 0;
                 }
-                if ch == '\u{1b}' {
-                    // Either it ends the string, or it starts `ESC \\`.
-                    match chars.peek() {
-                        Some('\\') => {
-                            chars.next();
-                            return Some(());
-                        }
-                        Some(_) => return Some(()),
-                        None => return None,
+                '\t' => {
+                    for _ in 0..4 - self.column % 4 {
+                        out.push(' ');
+                        self.column += 1;
                     }
                 }
+                // What follows an ESC is read to its end; a text that ends
+                // inside one drops the sequence with it (the state above
+                // simply never leaves the escape).
+                '\u{1b}' => self.esc = Esc::After,
+                // The C0 and C1 controls, and what reorders or hides text.
+                '\u{0}'..='\u{1f}'
+                | '\u{7f}'..='\u{9f}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{feff}' => {}
+                _ => {
+                    out.push(ch);
+                    self.column += 1;
+                }
             }
-            None
+            return;
         }
-        // A character set's designation: one more character.
-        '(' | ')' | '*' | '+' | '#' | '%' | ' ' => chars.next().map(|_| ()),
-        // A two-character escape, whole.
-        _ => Some(()),
     }
 }
 
@@ -466,6 +527,51 @@ mod tests {
             ),
         ] {
             assert_eq!(clean(dirty), clean_text, "{dirty:?}");
+        }
+    }
+
+    // Listed before the code, how cleaning a stream in pieces can differ
+    // from cleaning it whole: an escape cut at every place it can be cut
+    // (CSI, a string ended by BEL, by ESC backslash, by an ESC that is not
+    // its end, a designation), a carriage return at a chunk's end rewriting
+    // the line the next chunk writes, a tab whose column the piece before
+    // it set.
+    #[test]
+    fn cleaning_in_pieces_is_cleaning_whole() {
+        for dirty in [
+            "a\u{1b}[31mred\u{1b}[0m",
+            "\u{1b}]0;title\u{7}x",
+            "\u{1b}]8;;http://a\u{1b}\\link\u{1b}]8;;\u{1b}\\",
+            "\u{1b}]8;;u\u{1b}Xafter",
+            "\u{1b}(Bplain",
+            "abc\u{1b}",
+            "abc\u{1b}[12",
+            "10%\r50%\r100%\n",
+            "a\r\nb",
+            "done\r",
+            "a\tb",
+            "x\n\ty",
+            "\u{1b}[38;5;196mx\u{1b}]8;;file:///a\u{1b}\\y\u{7}z\r\u{1b}(0w\t漢v",
+            "one\r\ntwo\rthree\tfour\n\u{1b}[1;1Hfive",
+            "ab\rcd\ref\n\tg",
+        ] {
+            let whole = clean(dirty);
+            // Char by char, and in two pieces at every character boundary.
+            let mut cuts: Vec<usize> = dirty.char_indices().map(|(at, _)| at).collect();
+            cuts.push(dirty.len());
+            for cut in &cuts {
+                let mut out = String::new();
+                let mut cleaner = Cleaner::default();
+                cleaner.feed_str(&mut out, &dirty[..*cut]);
+                cleaner.feed_str(&mut out, &dirty[*cut..]);
+                assert_eq!(out, whole, "cut at {cut} of {dirty:?}");
+            }
+            let mut out = String::new();
+            let mut cleaner = Cleaner::default();
+            for ch in dirty.chars() {
+                cleaner.feed_str(&mut out, &ch.to_string());
+            }
+            assert_eq!(out, whole, "char by char {dirty:?}");
         }
     }
 
