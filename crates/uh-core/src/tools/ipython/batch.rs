@@ -13,6 +13,31 @@ use super::output::{append_bounded, append_final, private_file};
 use super::run::execute_ipython;
 use super::types::IpythonToolOptions;
 
+/// Per-cell wall-clock deadline for a detached background cell. A cell that
+/// never yields (an infinite loop) must not hold its permit, tempdir and
+/// child kernel forever: past this bound the cell is aborted like a
+/// teardown-cancelled one.
+const BACKGROUND_CELL_DEADLINE: Duration = Duration::from_secs(30 * 60);
+
+/// Validate the session id that scopes output files (`{base}/{session_id}`).
+/// The field is documented sanitized, but it is a plain `pub String`: a
+/// value containing `/`, `\\`, `.`/`..` segments or control characters
+/// would traverse out of the output root (and `restrict_dir` would then
+/// chmod the traversed directories). Refuse anything that is not a single
+/// path component of `[A-Za-z0-9._-]`.
+fn validate_session_id(session_id: &str) -> anyhow::Result<()> {
+    if session_id.is_empty()
+        || session_id == "."
+        || session_id == ".."
+        || !session_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        anyhow::bail!("invalid ipython session id");
+    }
+    Ok(())
+}
+
 /// Launch ONE cell detached in an isolated child kernel.
 ///
 /// The parent namespace is captured strictly once and the child is seeded from
@@ -26,6 +51,19 @@ pub(super) async fn execute_background_cell(
     signal: Option<crate::tools::tool_definition::AbortSignal>,
     on_update: Option<OnUpdate>,
 ) -> anyhow::Result<ToolExecutionResult> {
+    validate_session_id(&options.session_id)?;
+    // Bound the work BEFORE allocating any: a permit is taken up front
+    // (refusing, not queueing without bound) so saturated parallelism can
+    // never pile up unbounded tempdirs / seed copies / spawned children
+    // waiting on the semaphore inside the task. The permit moves into the
+    // spawned task and frees when the cell settles.
+    let permit = Arc::clone(&options.jobs.semaphore)
+        .try_acquire_owned()
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "too many background cells running; wait for one to finish (bg list/join) and retry"
+            )
+        })?;
     let temp = Arc::new(
         tempfile::tempdir()
             .map_err(|error| anyhow::anyhow!("cannot create isolated cell workspace: {error}"))?,
@@ -155,17 +193,13 @@ pub(super) async fn execute_background_cell(
     let jobs_task = Arc::clone(&jobs);
     let handle_task = handle.clone();
     let temp = Arc::clone(&temp);
-    let semaphore = Arc::clone(&options.jobs.semaphore);
     let on_update = on_update.clone();
     let output_path_for_task = output_path;
     let code = code.to_string();
     let task = tokio::spawn(async move {
-        let Ok(permit) = semaphore.acquire_owned().await else {
-            jobs_task.mark_lost(&handle_task, "cell semaphore closed".to_string());
-            jobs_task.reap(&handle_task).await;
-            drop(temp);
-            return;
-        };
+        // The permit was acquired before any allocation (see entry) and is
+        // held for the cell's whole life; dropping it at settle frees the slot.
+        let _permit = permit;
         jobs_task.mark_running(&handle_task);
         if let Some(update) = &on_update {
             update(ToolUpdate {
@@ -181,6 +215,9 @@ pub(super) async fn execute_background_cell(
         let started = Instant::now();
         let result = tokio::select! {
             () = cancel.cancelled() => Err(anyhow::anyhow!("aborted by session teardown")),
+            () = tokio::time::sleep(BACKGROUND_CELL_DEADLINE) => Err(anyhow::anyhow!(
+                "background cell deadline exceeded ({BACKGROUND_CELL_DEADLINE:?})"
+            )),
             result = execute_ipython(
                 &child_options,
                 &code,
@@ -283,7 +320,7 @@ pub(super) async fn execute_background_cell(
                 duration_ms,
             },
         );
-        drop(permit);
+        drop(_permit);
         // The job is settled: reap its child kernel and detach the
         // task handle instead of keeping the process resident until
         // session teardown.
