@@ -333,8 +333,56 @@ fn bounded(mut text: String) -> String {
 /// `format_args!`) and every non-primitive value.
 struct Visitor<'a>(&'a mut Map<String, Value>);
 
+/// Whether a field name looks like it carries a secret. The sink is
+/// defense-in-depth: current callsites log no credential values, but a
+/// future `#[instrument]` field (or a `?value` Debug dump) named like a
+/// secret must not land in the on-disk log verbatim. Counts keep their
+/// names (`input_tokens`, `token_count`) and are not redacted; a bare
+/// `token` or `*_token` is a credential until proven otherwise.
+fn is_secret_field(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if lower == "token" || lower.ends_with("_token") || lower.ends_with("-token") {
+        return true;
+    }
+    [
+        "secret",
+        "password",
+        "passwd",
+        "apikey",
+        "api_key",
+        "api-key",
+        "authorization",
+        "credential",
+        "private_key",
+        "access_key",
+        "bearer",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+}
+
+/// The redacted stand-in stored for a secret-looking field.
+const REDACTED: &str = "<redacted>";
+
+impl Visitor<'_> {
+    /// Record a redaction for `field` when its name looks secret-bearing.
+    /// Returns `true` when the real value was suppressed (for `record_debug`
+    /// this also skips running the caller's `Debug` impl at all).
+    fn redact(&mut self, field: &Field) -> bool {
+        if is_secret_field(field.name()) {
+            self.0
+                .insert(field.name().to_string(), Value::String(REDACTED.to_string()));
+            return true;
+        }
+        false
+    }
+}
+
 impl Visit for Visitor<'_> {
     fn record_debug(&mut self, field: &Field, value: &dyn Debug) {
+        if self.redact(field) {
+            return;
+        }
         self.0.insert(
             field.name().to_string(),
             Value::String(bounded(format!("{value:?}"))),
@@ -342,6 +390,9 @@ impl Visit for Visitor<'_> {
     }
 
     fn record_str(&mut self, field: &Field, value: &str) {
+        if self.redact(field) {
+            return;
+        }
         self.0.insert(
             field.name().to_string(),
             Value::String(bounded(value.to_string())),
@@ -349,18 +400,30 @@ impl Visit for Visitor<'_> {
     }
 
     fn record_bool(&mut self, field: &Field, value: bool) {
+        if self.redact(field) {
+            return;
+        }
         self.0.insert(field.name().to_string(), Value::Bool(value));
     }
 
     fn record_i64(&mut self, field: &Field, value: i64) {
+        if self.redact(field) {
+            return;
+        }
         self.0.insert(field.name().to_string(), Value::from(value));
     }
 
     fn record_u64(&mut self, field: &Field, value: u64) {
+        if self.redact(field) {
+            return;
+        }
         self.0.insert(field.name().to_string(), Value::from(value));
     }
 
     fn record_f64(&mut self, field: &Field, value: f64) {
+        if self.redact(field) {
+            return;
+        }
         // `Value::from(f64)` turns NaN and ±infinity into `null`, which a
         // reader cannot tell from a field that was never recorded.
         let value = if value.is_finite() {
@@ -369,5 +432,43 @@ impl Visit for Visitor<'_> {
             Value::String(value.to_string())
         };
         self.0.insert(field.name().to_string(), value);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_secret_field;
+
+    #[test]
+    fn secret_field_names_are_redacted_but_counts_are_not() {
+        for name in [
+            "api_key",
+            "apiKey",
+            "API_KEY",
+            "client_secret",
+            "password",
+            "passwd",
+            "authorization",
+            "auth_token",
+            "access-token",
+            "token",
+            "credential",
+            "private_key",
+            "bearer",
+        ] {
+            assert!(is_secret_field(name), "{name} should look secret-bearing");
+        }
+        for name in [
+            "input_tokens",
+            "output_tokens",
+            "token_count",
+            "total_tokens",
+            "provider",
+            "model",
+            "message",
+            "duration_ms",
+        ] {
+            assert!(!is_secret_field(name), "{name} is a count/metadata name");
+        }
     }
 }
