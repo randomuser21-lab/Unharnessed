@@ -90,6 +90,12 @@ pub fn validate_todo_text(value: &str) -> anyhow::Result<String> {
     if text.is_empty() {
         anyhow::bail!("todo text must not be empty");
     }
+    // One line only: plan.md renders one item per line, so a newline (or any
+    // other control character) in the text would parse back as forged items
+    // or phases on the plan.md fallback path.
+    if text.chars().any(char::is_control) {
+        anyhow::bail!("todo text must be a single line without control characters");
+    }
     if text.chars().count() > MAX_TODO_TEXT_CHARS {
         anyhow::bail!("todo text must be at most {MAX_TODO_TEXT_CHARS} characters");
     }
@@ -118,9 +124,31 @@ pub fn is_persisted_todo_state(data: &Value) -> bool {
 }
 
 /// Backfill monotone ids in rows written before `next_id` existed, and
-/// clamp an out-of-range row to the item limit.
+/// clamp an out-of-range row to the item limit: duplicate ids (keep the
+/// first), id 0 and items past [`MAX_TODO_ITEMS`] are dropped, so the
+/// invariants the driver relies on (unique positive ids, bounded list)
+/// hold for every loaded state, not only freshly built ones.
 #[must_use]
 pub fn normalize_todo_state(mut state: TodoState) -> TodoState {
+    let mut seen = std::collections::HashSet::new();
+    state
+        .items
+        .retain(|item| item.id > 0 && seen.insert(item.id));
+    state.items.truncate(MAX_TODO_ITEMS);
+    // An item carrying u64::MAX would saturate `next_id` at MAX and the next
+    // add would reuse the id: remap it to the smallest unused positive id.
+    if state.items.iter().any(|item| item.id == u64::MAX) {
+        let used: std::collections::HashSet<u64> = state.items.iter().map(|item| item.id).collect();
+        let mut spare = 1u64;
+        while spare != u64::MAX && used.contains(&spare) {
+            spare += 1;
+        }
+        for item in &mut state.items {
+            if item.id == u64::MAX {
+                item.id = spare;
+            }
+        }
+    }
     let max_id = state
         .items
         .iter()
@@ -128,7 +156,11 @@ pub fn normalize_todo_state(mut state: TodoState) -> TodoState {
         .max()
         .unwrap_or_default();
     if state.next_id <= max_id {
+        // max_id < u64::MAX here (remapped above), so this cannot saturate.
         state.next_id = max_id.saturating_add(1);
+    }
+    if state.next_id == 0 {
+        state.next_id = 1;
     }
     // Phase 1 is the default: canonicalize an explicit `Some(1)` to `None` so
     // the in-memory state and the `plan.md` round-trip agree byte-for-byte.

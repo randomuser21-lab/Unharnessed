@@ -136,6 +136,9 @@ pub struct IpythonToolOptions {
     pub provisioner: Arc<dyn IpythonKernelProvisioner>,
     /// Session-owned registry of detached cells (handles, barriers, permits).
     pub jobs: Arc<IpythonJobRegistry>,
-    /// Sanitized session id, used to scope output files and child kernel ids.
+    /// Session id scoping output files and child kernel ids. Must be a
+    /// single `[A-Za-z0-9._-]` path component: validated at the
+    /// background-cell entry (`batch::validate_session_id`), never joined
+    /// unchecked.
     pub session_id: String,
 }

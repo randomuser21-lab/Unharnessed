@@ -49,7 +49,16 @@ pub fn render_plan_md(state: &TodoState) -> String {
                 TodoStatus::InProgress => "~",
                 TodoStatus::Done => "x",
             };
-            lines.push(format!("- [{mark}] ({}) {}", item.id, item.text));
+            // One item per line: collapse any control character (incl. a
+            // newline from a hand-built or legacy state) to a space, so the
+            // rendered line can never forge extra items or phases when
+            // plan.md is parsed back.
+            let text: String = item
+                .text
+                .chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .collect();
+            lines.push(format!("- [{mark}] ({}) {}", item.id, text.trim()));
         }
     }
     lines.join("\n")
@@ -134,7 +143,11 @@ pub fn write_plan_md(
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(&path, render_plan_md(state))?;
+    crate::platform::atomic_write(
+        &path,
+        &render_plan_md(state),
+        crate::platform::Durability::TsDefault,
+    )?;
     Ok(Some(path))
 }
 

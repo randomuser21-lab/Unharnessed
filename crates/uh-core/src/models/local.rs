@@ -502,6 +502,7 @@ pub fn save_server(models_path: &Path, request: &SaveServer) -> Result<String, S
         .as_deref()
         .map(str::trim)
         .filter(|key| !key.is_empty());
+    let lock = acquire_models_lock(&models_path)?;
     let mut document = read_document(&models_path)?;
     let providers = providers_of(&mut document)?;
     let existing = match &request.provider_id {
@@ -572,7 +573,9 @@ pub fn save_server(models_path: &Path, request: &SaveServer) -> Result<String, S
         providers.insert(id.clone(), toml::Value::Table(entry));
         id
     };
+    refresh_models_lock(&lock, &models_path)?;
     write_document(&models_path, &document)?;
+    drop(lock);
     Ok(id)
 }
 
@@ -584,12 +587,14 @@ pub fn save_server(models_path: &Path, request: &SaveServer) -> Result<String, S
 /// is not valid, or cannot be written.
 pub fn remove_server(models_path: &Path, provider_id: &str) -> Result<(), String> {
     let models_path = resolve_models_toml_path(models_path);
+    let lock = acquire_models_lock(&models_path)?;
     let mut document = read_document(&models_path)?;
     let providers = providers_of(&mut document)?;
     if !is_local(providers.get(provider_id)) {
         return Err(format!("No local server {provider_id} in models.toml."));
     }
     providers.remove(provider_id);
+    refresh_models_lock(&lock, &models_path)?;
     write_document(&models_path, &document)
 }
 
@@ -653,6 +658,51 @@ fn unique_id(providers: &toml::Table, wanted: &str) -> String {
         }
         n += 1;
     }
+}
+
+/// Acquire the cross-process lock guarding one models.toml read-modify-write.
+///
+/// `atomic_write` alone only prevents torn files: two writers that both read
+/// the old document, mutate their own copy and rename would silently lose
+/// the other's update. The `{file}.lock` directory lock (the settings/auth
+/// protocol) serializes the whole RMW; contention retries briefly, as a
+/// held lock is only ever held for one small document rewrite.
+fn acquire_models_lock(path: &Path) -> Result<crate::platform::LockDir, String> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)
+            .map_err(|error| format!("models.toml could not be written: {error}"))?;
+    }
+    let mut last_error: Option<std::io::Error> = None;
+    for _ in 0..50 {
+        match crate::platform::LockDir::acquire(path, Duration::from_secs(10)) {
+            Ok(guard) => return Ok(guard),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                if last_error.is_none() {
+                    last_error = Some(error);
+                }
+            }
+            Err(error) => return Err(format!("models.toml could not be locked: {error}")),
+        }
+        crate::platform::retry_sleep(Duration::from_millis(20));
+    }
+    Err(format!(
+        "models.toml is locked by another process ({}); try again",
+        last_error.map_or_else(|| "busy".to_string(), |e| e.to_string())
+    ))
+}
+
+/// Refuse the write when the lock was taken over mid-RMW, and keep the hold
+/// fresh across the write (the settings-storage protocol).
+fn refresh_models_lock(guard: &crate::platform::LockDir, path: &Path) -> Result<(), String> {
+    if !guard.still_held() {
+        return Err(format!(
+            "the models.toml lock was taken over; refusing to write {}",
+            path.display()
+        ));
+    }
+    guard
+        .refresh()
+        .map_err(|error| format!("models.toml could not be locked: {error}"))
 }
 
 fn read_document(path: &Path) -> Result<toml::Table, String> {

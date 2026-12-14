@@ -155,8 +155,18 @@ impl SettingsManager {
                     }
                 }
                 // A `null` is an unset key: the file only holds what is set.
-                serde_json::to_string_pretty(&without_nulls(serde_json::Value::Object(document)))
-                    .ok()
+                // A serialization failure must refuse (via `refused`, checked
+                // by the caller before reload), never degrade to a silent
+                // no-write that then reports success after reload.
+                match serde_json::to_string_pretty(&without_nulls(serde_json::Value::Object(
+                    document,
+                ))) {
+                    Ok(content) => Some(content),
+                    Err(error) => {
+                        refused = Some(format!("the settings failed to serialize: {error}"));
+                        None
+                    }
+                }
             })?;
         if let Some(message) = refused {
             anyhow::bail!(message);
