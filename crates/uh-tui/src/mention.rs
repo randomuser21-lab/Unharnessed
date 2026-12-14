@@ -260,19 +260,29 @@ fn resolved(folder: &Path, path: &str) -> PathBuf {
     out
 }
 
+/// `path` under `folder` as the filesystem sees it, when it is in
+/// `folder`: both sides canonicalized, so a symlink inside the folder
+/// pointing out of it (a linked directory, a linked file) names nothing
+/// here, and a `..` that walks out is refused the same way. `None` for
+/// what does not exist, and for the folder itself.
+fn inside(folder: &Path, path: &str) -> Option<PathBuf> {
+    let here = folder.canonicalize().ok()?;
+    let full = resolved(folder, path).canonicalize().ok()?;
+    (full != here && full.starts_with(&here)).then_some(full)
+}
+
 /// The mentions of `text` that name something in `folder`, as the links a
 /// prompt carries: each one's address and its path as written, each path
 /// once. The agent gets the path, not the content.
 #[must_use]
 pub(crate) fn links(folder: &Path, text: &str) -> Vec<(String, String)> {
-    let here = resolved(folder, "");
-    let exists = |path: &str| {
-        let full = resolved(folder, path);
-        full.starts_with(&here) && full != here && full.exists()
-    };
+    let exists = |path: &str| inside(folder, path).is_some();
     let mut out: Vec<(String, String)> = Vec::new();
     for mention in mentions(text, exists) {
-        let Ok(address) = Url::from_file_path(resolved(folder, &mention.path)) else {
+        let Some(full) = inside(folder, &mention.path) else {
+            continue;
+        };
+        let Ok(address) = Url::from_file_path(full) else {
             continue;
         };
         let address = String::from(address);
@@ -510,5 +520,41 @@ mod tests {
         assert!(got[2].0.ends_with("/src/a%20b.rs"), "{}", got[2].0);
         let back = format!("@\"src/a b.rs\"\n{}", got[2].0);
         assert_eq!(without_links(&back), "@\"src/a b.rs\"");
+    }
+
+    // How a mention can escape the folder:
+    // - a symlink in the folder to a file outside it is linked;
+    // - a symlinked directory in the folder leads out of it;
+    // - a symlink to a file still inside is refused, or linked by the
+    //   path outside as written on the other side.
+    #[cfg(unix)]
+    #[test]
+    fn a_mention_through_a_symlink_out_of_the_folder_is_not_linked() {
+        use std::os::unix::fs::symlink;
+
+        let root = std::env::temp_dir().join(format!("uh-tui-escape-{}", std::process::id()));
+        let (folder, outside) = (root.join("work"), root.join("outside"));
+        std::fs::create_dir_all(folder.join("sub")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.rs"), "").unwrap();
+        std::fs::write(folder.join("real.rs"), "").unwrap();
+        symlink(outside.join("secret.rs"), folder.join("leak.rs")).unwrap();
+        symlink(&outside, folder.join("leakdir")).unwrap();
+        symlink(folder.join("real.rs"), folder.join("sub/alias.rs")).unwrap();
+
+        let got = links(
+            &folder,
+            "@sub/alias.rs @leak.rs @leakdir/secret.rs @real.rs @../outside/secret.rs",
+        );
+        let names: Vec<&str> = got.iter().map(|(_, name)| name.as_str()).collect();
+        std::fs::remove_dir_all(&root).unwrap();
+        // The alias inside is linked once, by its real path inside: the
+        // same target named again as itself is the same link.
+        assert_eq!(names, ["sub/alias.rs"], "{got:?}");
+        assert!(got[0].0.ends_with("/real.rs"), "{}", got[0].0);
+        assert!(
+            got.iter().all(|(address, _)| !address.contains("outside")),
+            "no link leaves the folder: {got:?}"
+        );
     }
 }

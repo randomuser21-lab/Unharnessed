@@ -140,6 +140,7 @@ impl Chat {
                 // It may have waited for a turn the agent started.
                 self.turns[sent].began = now;
                 self.turns[sent].rewind = rewind;
+                self.turns[sent].touch();
                 return;
             }
         }
@@ -150,6 +151,7 @@ impl Chat {
                 self.ids.insert(agent_turn, sent);
                 self.live = Some(sent);
                 self.turns[sent].began = now;
+                self.turns[sent].touch();
                 return;
             }
         }
@@ -190,6 +192,7 @@ impl Chat {
             }
             self.turns[before].state = TurnState::Done;
             self.turns[before].ended = Some(now);
+            self.turns[before].touch();
         }
         let mut turn = Turn::new(now, TurnState::Running);
         turn.prompt = prompt;
@@ -222,10 +225,20 @@ impl Chat {
             .as_ref()
             .is_some_and(|(was, said)| *was == thought && said == message)
         {
-            match self.turns[turn].items.last_mut().map(|item| &mut item.kind) {
-                Some(Kind::Thought { stream, .. }) if thought => return stream.push(now, text),
-                Some(Kind::Text(stream)) if !thought => return stream.push(now, text),
-                _ => {}
+            let streamed = match self.turns[turn].items.last_mut().map(|item| &mut item.kind) {
+                Some(Kind::Thought { stream, .. }) if thought => {
+                    stream.push(now, text);
+                    true
+                }
+                Some(Kind::Text(stream)) if !thought => {
+                    stream.push(now, text);
+                    true
+                }
+                _ => false,
+            };
+            if streamed {
+                self.turns[turn].touch();
+                return;
             }
         }
         let mut stream = Stream::default();
@@ -253,18 +266,26 @@ impl Chat {
         let Some((turn, at)) = self.thinking.take() else {
             return;
         };
+        let mut ended_now = false;
         if let Some(Kind::Thought { ended, .. }) = self.turns[turn]
             .items
             .get_mut(at)
             .map(|item| &mut item.kind)
         {
-            ended.get_or_insert(now);
+            if ended.is_none() {
+                *ended = Some(now);
+                ended_now = true;
+            }
+        }
+        if ended_now {
+            self.turns[turn].touch();
         }
     }
 
     pub(super) fn push(&mut self, now: f64, turn: usize, kind: Kind) {
         // Whatever comes next, the reasoning before it is over.
         self.settle(now);
+        self.turns[turn].touch();
         self.turns[turn].items.push(Item { at: now, kind });
         self.streaming = None;
     }

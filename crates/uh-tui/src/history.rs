@@ -76,9 +76,21 @@ pub(crate) fn listed(result: &Value) -> Vec<Saved> {
 /// (`2026-11-20T08:15:30.250Z`); `None` for what is not one.
 fn seconds(moment: &str) -> Option<i64> {
     let (date, time) = moment.strip_suffix('Z')?.split_once('T')?;
+    // Exactly three fields a side: a fourth is not a moment the agent
+    // writes, and a year past four digits is not one either (its days
+    // multiplied out below would overflow).
+    if date.split('-').count() != 3 {
+        return None;
+    }
     let mut date = date.splitn(3, '-').map(str::parse::<i64>);
     let (year, month, day) = (date.next()?.ok()?, date.next()?.ok()?, date.next()?.ok()?);
+    if !(0..=9999).contains(&year) {
+        return None;
+    }
     let whole = time.split_once('.').map_or(time, |(whole, _)| whole);
+    if whole.split(':').count() != 3 {
+        return None;
+    }
     let mut time = whole.splitn(3, ':').map(str::parse::<i64>);
     let (hour, minute, second) = (time.next()?.ok()?, time.next()?.ok()?, time.next()?.ok()?);
     // The month's length, February's leap day included.
@@ -97,12 +109,24 @@ fn seconds(moment: &str) -> Option<i64> {
         return None;
     }
     // The days since 1970 of a date of the calendar, its year from March.
+    // Checked throughout: a year the range above let by (none can
+    // overflow now) would still multiply out safely, never panic or wrap.
     let year = if month <= 2 { year - 1 } else { year };
     let era = year.div_euclid(400);
     let of_era = year.rem_euclid(400);
     let of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
-    let days = era * 146_097 + of_era * 365 + of_era / 4 - of_era / 100 + of_year - 719_468;
-    Some(days * 86_400 + hour * 3_600 + minute * 60 + second)
+    let days = era.checked_mul(146_097)?.checked_add(
+        of_era
+            .checked_mul(365)?
+            .checked_add(of_era / 4)?
+            .checked_sub(of_era / 100)?
+            .checked_add(of_year)?
+            .checked_sub(719_468)?,
+    )?;
+    days.checked_mul(86_400)?
+        .checked_add(hour.checked_mul(3_600)?)?
+        .checked_add(minute.checked_mul(60)?)?
+        .checked_add(second)
 }
 
 /// How long ago something `seconds` old happened, in words: no clock of
@@ -366,6 +390,10 @@ mod tests {
             ("1969-12-31T23:59:59.000Z", Some(-1)),
             ("2100-03-01T00:00:00.000Z", Some(4_107_542_400)),
             ("2026-11-20T08:15:30+02:00", None),
+            ("10000-01-01T00:00:00Z", None),
+            ("999999999999-01-01T00:00:00Z", None),
+            ("2026-11-20-01T08:15:30Z", None),
+            ("2026-11-20T08:15:30:99Z", None),
             ("2026-13-20T08:15:30Z", None),
             ("2026-11-20", None),
             ("yesterday", None),

@@ -200,6 +200,7 @@ impl Chat {
                 _ => turn.prompt = Some(text),
             }
         }
+        turn.touch();
     }
 
     /// A frame the agent sent at `now`.

@@ -2690,6 +2690,7 @@ dependencies = [
  "ratatui",
  "serde",
  "serde_json",
+ "signal-hook",
  "tracing",
  "uh-core",
  "uh-types",

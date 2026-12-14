@@ -56,9 +56,11 @@ impl Chat {
                 *call_status = ToolStatus::Failed;
             }
         }
+        let python = *ran == Ran::Python;
+        self.turns[turn].touch();
         // The plan is written from a Python cell (`todo.*` host requests) and
         // from nowhere else: a cell that ended may have written it.
-        if *ran == Ran::Python {
+        if python {
             self.plan.changed();
         }
     }
@@ -193,16 +195,21 @@ impl Chat {
             .filter(|summary| !summary.trim().is_empty());
         let marked = self.compacting.take().and_then(|(turn, at)| {
             let item = self.turns.get_mut(turn)?.items.get_mut(at)?;
-            matches!(item.kind, Kind::Compaction { ended: None, .. }).then_some(item)
+            matches!(item.kind, Kind::Compaction { ended: None, .. }).then_some((turn, item))
         });
-        if let Some(item) = marked {
+        let mut rewritten = None;
+        if let Some((marked_turn, item)) = marked {
             let auto = matches!(item.kind, Kind::Compaction { auto: true, .. });
             item.kind = Kind::Compaction {
                 auto,
                 ended: Some(now),
                 tokens,
-                summary,
+                summary: summary.clone(),
             };
+            rewritten = Some(marked_turn);
+        }
+        if let Some(marked_turn) = rewritten {
+            self.turns[marked_turn].touch();
         } else {
             let kind = Kind::Compaction {
                 auto: !compacts(&self.turns[turn]),
@@ -234,6 +241,7 @@ impl Chat {
                 }
             }
             self.streaming = None;
+            self.turns[turn].touch();
         }
     }
 
@@ -285,12 +293,15 @@ impl Chat {
         };
         // A resume replay may carry less than the live event did: keep what
         // the screen already knows rather than blanking it.
-        if let Some(item) = (self.turns.iter_mut())
-            .flat_map(|turn| turn.items.iter_mut())
-            .find(|item| {
-                matches!(&item.kind, Kind::ContextFold { block_id: known, .. } if *known == block_id)
-            })
-        {
+        let found = (self.turns.iter_mut().enumerate()).find_map(|(index, turn)| {
+            turn.items
+                .iter_mut()
+                .find(|item| {
+                    matches!(&item.kind, Kind::ContextFold { block_id: known, .. } if *known == block_id)
+                })
+                .map(|item| (index, item))
+        });
+        if let Some((index, item)) = found {
             let Kind::ContextFold {
                 refs: known_refs,
                 tokens_before: known_before,
@@ -315,6 +326,7 @@ impl Chat {
                 *known_summary = summary;
             }
             *known_expanded |= expanded;
+            self.turns[index].touch();
             return;
         }
         self.push(
@@ -451,6 +463,7 @@ impl Chat {
         if ending.running() {
             ending.state = state;
             ending.ended = Some(now);
+            ending.touch();
         }
         if self.sent_turn == Some(turn) {
             self.sent_turn = None;

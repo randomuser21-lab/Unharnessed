@@ -31,7 +31,7 @@ use crate::providers::Providers;
 use crate::settings::Settings;
 use crate::skills::Skills;
 use crate::slash::{self, Command};
-use crate::text::{clean, clean_into};
+use crate::text::{clean, Cleaner};
 
 /// A message into the running turn (`crates/uh-daemon/src/acp/steer.rs`).
 pub(crate) const STEER: &str = "_unharnessed/session/steer";
@@ -60,13 +60,25 @@ const LONG_AGO: f64 = 1.0e5;
 /// fades a frame, so this only bounds the front's history.
 const WAVE_KEEP: f64 = WAVE_FADE + THOUGHT_COOL;
 
+/// The most raw text a stream holds uncleaned: past it, a chunk settles
+/// the stream where it stands, so what came is never kept twice (once raw,
+/// once clean) without bound, however long the stream runs.
+const REST_MOST: usize = 64 * 1024;
+
 /// A text as it streams in.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Stream {
-    /// What came, as it came: cleaned again whole each frame.
+    /// What came since the last settle, as it came: only the new chunk is
+    /// cleaned when the stream settles, onto the clean text already shown.
     rest: String,
     /// Clean, as shown.
     pub text: String,
+    /// The cleaning state at the end of `text`: how an escape or a carriage
+    /// return cut by a chunk boundary goes on in the next chunk.
+    cleaner: Cleaner,
+    /// The bytes of `text` the cleaner produced: a `text` set from outside
+    /// (none in the conversation, the tests) is told by their differing.
+    settled: usize,
     pub wave: Wave,
     /// The rest has not been cleaned since the last chunk.
     stale: bool,
@@ -79,18 +91,31 @@ impl Stream {
         self.rest.push_str(chunk);
         self.stale = true;
         self.pending = Some(now);
+        if self.rest.len() > REST_MOST {
+            self.settle();
+        }
     }
 
-    /// The text that came, cleaned once a frame and not once a chunk: what is
-    /// drawn is what [`clean`] gives of the whole of it, however its chunks
-    /// were cut.
+    /// The text that came cleaned once a frame and not once a chunk, a piece
+    /// at a time: what is drawn is what [`clean`] gives of the whole of it,
+    /// however its chunks were cut, for the cost of the chunks that came
+    /// since the last settle alone.
     fn settle(&mut self) {
+        if self.text.len() != self.settled {
+            // The clean text was replaced under the cleaner: take it as it
+            // stands, its last line where a return or a tab would count from.
+            let line = self.text.rfind('\n').map_or(0, |at| at + 1);
+            let column = self.text[line..].chars().count();
+            self.cleaner = Cleaner::at(line, column);
+            self.settled = self.text.len();
+        }
         if !self.stale {
             return;
         }
         self.stale = false;
-        self.text.clear();
-        clean_into(&mut self.text, &self.rest);
+        let rest = std::mem::take(&mut self.rest);
+        self.cleaner.feed_str(&mut self.text, &rest);
+        self.settled = self.text.len();
         if let Some(now) = self.pending.take() {
             self.wave
                 .arrive(now, u32::try_from(self.text.len()).unwrap_or(u32::MAX));
@@ -226,6 +251,12 @@ pub(crate) struct Turn {
     /// A side question (`/btw`): shown as a transient follow-up, never added
     /// to the transcript or the session log.
     pub side: bool,
+    /// How often what this turn shows was rewritten in place (a cell's
+    /// output arriving late, a fold block rewritten): counted so the rows
+    /// kept of a still turn are laid out again from then on, never kept
+    /// from before the rewrite. A new item changes the item count beside
+    /// it; this counts the writes that do not.
+    pub epoch: u64,
 }
 
 impl Turn {
@@ -244,7 +275,14 @@ impl Turn {
             ended: None,
             side: false,
             replayed: false,
+            epoch: 0,
         }
+    }
+
+    /// What this turn shows was rewritten in place: rows kept of it are
+    /// no longer the rows it draws.
+    pub(crate) fn touch(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
     }
 
     #[must_use]
@@ -538,6 +576,48 @@ mod tests {
             prompt: Some(prompt.to_string()),
             ..Turn::new(0.0, TurnState::Running)
         }
+    }
+
+    // How a stream settled a piece at a time can differ from one cleaned
+    // whole at the end: a chunk cut inside an escape or after a carriage
+    // return, a second settle cleaning nothing twice, and raw text past
+    // what a stream holds uncleaned, settled where it stands.
+    #[test]
+    fn a_stream_settles_each_chunk_once() {
+        let mut stream = Stream::default();
+        for (at, chunk) in [
+            "a\u{1b}[3",
+            "1mred\r",
+            "green\t",
+            "x\u{1b}]0;t\u{7}y",
+        ]
+        .iter()
+        .enumerate()
+        {
+            stream.push(at as f64, chunk);
+            stream.settle();
+        }
+        // The chunks above are pieces of this whole:
+        let whole = "a\u{1b}[31mred\rgreen\tx\u{1b}]0;t\u{7}y";
+        let mut all = Stream::default();
+        all.push(0.0, whole);
+        all.settle();
+        assert_eq!(stream.text, "green   xy");
+        assert_eq!(stream.text, all.text);
+        assert!(stream.rest.is_empty(), "settled raw text is let go of");
+        // Settling again cleans nothing twice.
+        stream.settle();
+        assert_eq!(stream.text, all.text);
+
+        // Past what is held uncleaned, a chunk settles as it comes.
+        let mut long = Stream::default();
+        long.push(0.0, &"é".repeat(super::REST_MOST / 2 + 1));
+        assert!(long.rest.is_empty(), "a long chunk is settled where it stands");
+        assert_eq!(long.text.len(), super::REST_MOST + 2);
+        long.push(1.0, "x\r");
+        long.push(2.0, "y");
+        long.settle();
+        assert!(long.text.ends_with("y"), "a return still rewrites its line");
     }
 
     // A record nothing can answer is kept for the life of the agent, and the
