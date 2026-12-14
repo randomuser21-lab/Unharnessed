@@ -395,6 +395,7 @@ impl Inner {
         let (exit_tx, exit_rx) = tokio::sync::watch::channel::<Option<ExitInfo>>(None);
         *lock(&self.child) = Some(ChildHandle {
             pid,
+            start_id: orphan_journal::get_process_start_id(pid),
             stdin,
             exit_rx,
         });

@@ -2,10 +2,10 @@
 //! active-execution resolution.
 
 use super::{
-    anyhow, json, lock, AbortSignal, ActiveExecution, Arc, AsyncWriteExt, Duration, ExecuteResult,
-    ExecuteStatus, Inner, Instant, InternalExecuteResult, KernelState, Ordering, Value,
-    KERNEL_ABORT_GRACE_MS, KERNEL_BUSY_AFTER_INTERRUPT_MESSAGE, KERNEL_BUSY_INTERRUPT_INTERVAL_MS,
-    KERNEL_BUSY_REUSE_WAIT_MS, MAX_BACKGROUND_OUTPUT_CHARS,
+    anyhow, json, lock, pid_identity_current, AbortSignal, ActiveExecution, Arc, AsyncWriteExt,
+    Duration, ExecuteResult, ExecuteStatus, Inner, Instant, InternalExecuteResult, KernelState,
+    Ordering, Value, KERNEL_ABORT_GRACE_MS, KERNEL_BUSY_AFTER_INTERRUPT_MESSAGE,
+    KERNEL_BUSY_INTERRUPT_INTERVAL_MS, KERNEL_BUSY_REUSE_WAIT_MS, MAX_BACKGROUND_OUTPUT_CHARS,
 };
 use crate::platform::process::{kill_pid, Signal};
 use std::fmt::Write as _;
@@ -128,8 +128,10 @@ impl Inner {
                 // The cell ignored the interrupt: kill the process. Teardown
                 // rejects the execution and wakes the caller; if the process
                 // was already gone, force the settle here.
-                let pid = lock(&inner.child).as_ref().map_or(0, |c| c.pid);
-                if pid > 0 {
+                let (pid, start_id) = lock(&inner.child)
+                    .as_ref()
+                    .map_or((0, None), |c| (c.pid, c.start_id.clone()));
+                if pid_identity_current(pid, start_id.as_deref()) {
                     let _ = kill_pid(pid, Signal::Kill);
                 }
                 let settle = AbortSignal::after(Duration::from_millis(KERNEL_ABORT_GRACE_MS));
