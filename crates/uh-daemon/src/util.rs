@@ -1,6 +1,47 @@
 //! Small shared helpers.
 
+use std::io::{self, BufRead};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Bytes of one line retained by [`read_line_bounded`]: a session file is
+/// a JSONL where a single line can be a whole tool result, so scans must
+/// never allocate a line without bound. Lines past the cap are truncated
+/// for the caller (and skipped to their newline), which is safe for the
+/// marker scans that use this.
+pub(crate) const MAX_SCAN_LINE_BYTES: usize = 1024 * 1024;
+
+/// Read one line (without its trailing newline) into `out`, retaining at
+/// most [`MAX_SCAN_LINE_BYTES`] bytes. Returns `false` only at EOF with
+/// nothing read; a final line without a newline still returns `true`.
+pub(crate) fn read_line_bounded(reader: &mut impl BufRead, out: &mut String) -> io::Result<bool> {
+    out.clear();
+    let mut read_any = false;
+    loop {
+        let buf = reader.fill_buf()?;
+        if buf.is_empty() {
+            break;
+        }
+        read_any = true;
+        let (chunk, consumed) = match buf.iter().position(|byte| *byte == b'\n') {
+            Some(end) => (&buf[..end], end + 1),
+            None => (buf, buf.len()),
+        };
+        if out.len() < MAX_SCAN_LINE_BYTES {
+            let room = MAX_SCAN_LINE_BYTES - out.len();
+            let take = chunk.len().min(room);
+            out.push_str(&String::from_utf8_lossy(&chunk[..take]));
+        }
+        let newline = consumed <= buf.len() && buf.get(consumed - 1) == Some(&b'\n');
+        reader.consume(consumed);
+        if newline {
+            break;
+        }
+    }
+    if out.ends_with('\r') {
+        out.pop();
+    }
+    Ok(read_any)
+}
 
 /// Milliseconds since the Unix epoch.
 #[must_use]
@@ -47,6 +88,34 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounded_line_reads_short_and_unterminated_lines() {
+        use std::io::BufReader;
+        let mut reader = BufReader::new(&b"one\ntwo\r\nthree"[..]);
+        let mut line = String::new();
+        assert!(read_line_bounded(&mut reader, &mut line).unwrap());
+        assert_eq!(line, "one");
+        assert!(read_line_bounded(&mut reader, &mut line).unwrap());
+        assert_eq!(line, "two");
+        assert!(read_line_bounded(&mut reader, &mut line).unwrap());
+        assert_eq!(line, "three");
+        assert!(!read_line_bounded(&mut reader, &mut line).unwrap());
+    }
+
+    #[test]
+    fn bounded_line_truncates_and_skips_to_the_newline() {
+        use std::io::BufReader;
+        let mut data = vec![b'a'; MAX_SCAN_LINE_BYTES + 10];
+        data.push(b'\n');
+        data.extend_from_slice(b"next\n");
+        let mut reader = BufReader::new(&data[..]);
+        let mut line = String::new();
+        assert!(read_line_bounded(&mut reader, &mut line).unwrap());
+        assert_eq!(line.len(), MAX_SCAN_LINE_BYTES);
+        assert!(read_line_bounded(&mut reader, &mut line).unwrap());
+        assert_eq!(line, "next");
+    }
 
     #[test]
     fn iso_matches_known_dates() {

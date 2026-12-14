@@ -140,7 +140,7 @@ fn session_label(hold: &HoldIdentity, session_path: Option<&Path>) -> String {
     }
     session_path.map_or_else(
         || "this session".to_string(),
-        |path| path.display().to_string(),
+        |path| single_line(&path.display().to_string()),
     )
 }
 
@@ -152,14 +152,25 @@ fn session_label(hold: &HoldIdentity, session_path: Option<&Path>) -> String {
 /// `session_info` candidates — the latest one wins, exactly like
 /// `SessionFile::session_name`.
 fn session_name_of(session_path: Option<&Path>) -> Option<String> {
-    use std::io::BufRead;
+    /// Total bytes scanned for the name: this is a best-effort footer on
+    /// a live holder's file, so past the bound the name found so far (if
+    /// any) is the answer instead of scanning a growing file forever.
+    const MAX_SCAN_BYTES: usize = 16 * 1024 * 1024;
     let path = session_path?;
     let file = std::fs::File::open(path).ok()?;
+    let mut reader = std::io::BufReader::new(file);
+    let mut line = String::new();
+    let mut scanned: usize = 0;
     let mut name = None;
-    for line in std::io::BufReader::new(file).lines() {
-        let Ok(line) = line else {
+    loop {
+        match crate::util::read_line_bounded(&mut reader, &mut line) {
+            Ok(true) => {}
+            _ => break,
+        }
+        scanned += line.len();
+        if scanned > MAX_SCAN_BYTES {
             break;
-        };
+        }
         if !line.contains("\"session_info\"") {
             continue;
         }
