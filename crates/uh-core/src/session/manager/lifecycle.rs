@@ -231,10 +231,23 @@ impl SessionManager {
         // row mid-append into a live file); the copy just skips a torn
         // tail like TS's `loadEntriesFromFile` (read + parse, no repair).
         let entries = load_entries_from_file(source_path, false).map_err(|error| {
-            format!(
-                "Cannot fork: cannot read source session file {}: {error}",
-                source_path.display()
-            )
+            // A headerless-with-rows source is refused by the loader (it
+            // must never finalize to an empty session); the fork contract
+            // folds that shape into "empty or invalid" like TS.
+            if error
+                .to_string()
+                .contains("first row is not a session header")
+            {
+                format!(
+                    "Cannot fork: source session file is empty or invalid: {}",
+                    source_path.display()
+                )
+            } else {
+                format!(
+                    "Cannot fork: cannot read source session file {}: {error}",
+                    source_path.display()
+                )
+            }
         })?;
         if entries.is_empty() {
             return Err(format!(

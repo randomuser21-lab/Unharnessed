@@ -246,7 +246,12 @@ pub(crate) fn load_entries_reporting_damage(
             line.describe()
         );
     }
-    let entries = finalize_loaded_entries(entries);
+    let entries = finalize_loaded_entries(entries).map_err(|message| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{}: {message}", file_path.display()),
+        )
+    })?;
     validate_entry_refs(&entries).map_err(|message| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -257,13 +262,25 @@ pub(crate) fn load_entries_reporting_damage(
 }
 
 /// Finalize: entries need a valid header first; attributions fold in.
-fn finalize_loaded_entries(entries: Vec<FileEntry>) -> Vec<FileEntry> {
+///
+/// # Errors
+///
+/// Returns a refusal when the file carries parseable rows but its first row
+/// is not a header: returning an empty vec there made the resume path treat
+/// a real transcription as an empty session and silently rewrite it fresh
+/// (losing every row). An actually empty file stays `Ok(empty)`.
+fn finalize_loaded_entries(entries: Vec<FileEntry>) -> Result<Vec<FileEntry>, String> {
     if entries.is_empty() {
-        return entries;
+        return Ok(entries);
     }
     let valid_header = matches!(&entries[0], FileEntry::Header { .. });
     if !valid_header {
-        return Vec::new();
+        return Err(
+            "session file carries rows but its first row is not a session header: \
+             refusing to load it as an empty session (restore the header row, or delete \
+             the file and start a new session)"
+                .to_string(),
+        );
     }
-    entries
+    Ok(entries)
 }
