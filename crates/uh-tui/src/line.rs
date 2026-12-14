@@ -128,10 +128,12 @@ impl Line {
     #[must_use]
     pub(crate) fn shifted(mut self, by: usize) -> Line {
         let by = cells(by);
-        self.x += by;
+        // Saturating, as `Canvas::line` adds: a row already at the edge
+        // stays there instead of wrapping past it (or panicking in debug).
+        self.x = self.x.saturating_add(by);
         if let Some(fill) = &mut self.fill {
-            fill.from += by;
-            fill.to += by;
+            fill.from = fill.from.saturating_add(by);
+            fill.to = fill.to.saturating_add(by);
         }
         self
     }
@@ -153,5 +155,25 @@ impl Canvas {
             self.fill(y, from, to, fill.rgb, line.alpha);
         }
         self.put(x.saturating_add(line.x), y, end, &line.glyphs, line.alpha);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{cells, Line};
+    use crate::theme::INK;
+
+    #[test]
+    fn shifting_past_the_last_cell_stays_at_the_edge() {
+        let line = Line::at(usize::MAX, Vec::new())
+            .on(INK, usize::MAX, usize::MAX)
+            .shifted(2);
+        assert_eq!(line.x, u16::MAX);
+        let fill = line.fill.unwrap();
+        assert_eq!((fill.from, fill.to), (u16::MAX, u16::MAX));
+        let line = Line::at(3, Vec::new()).on(INK, 2, 5).shifted(4);
+        assert_eq!(line.x, cells(7));
+        let fill = line.fill.unwrap();
+        assert_eq!((fill.from, fill.to), (cells(6), cells(9)));
     }
 }
