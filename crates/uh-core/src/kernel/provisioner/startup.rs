@@ -115,11 +115,15 @@ pub(crate) async fn run_startup(
         match start_kernel(&inner, on_progress.as_ref()).await {
             Ok(manager) => break Ok(manager),
             Err(error) => {
-                if inner
-                    .state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .disposed
+                let (disposed_now, kill_requested) = {
+                    let state = inner
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    (state.disposed, state.startup_kill_requested)
+                };
+                if disposed_now
+                    || kill_requested
                     || !startup_failure_is_retryable(&error)
                     || remaining_retries == 0
                     || started.elapsed() >= budget
@@ -157,7 +161,7 @@ pub(crate) async fn run_startup(
             error = crate::platform::brief(&error.to_string(), 200)
         ),
     }
-    let (raced_dispose, dispose_snapshot) = {
+    let dispose_snapshot = {
         let mut state = inner
             .state
             .lock()
@@ -170,41 +174,69 @@ pub(crate) async fn run_startup(
                 message: format!("{error:#}"),
                 duration_ms,
             });
+            // A kill requested against this boot is consumed by its
+            // failure: nothing was published for it to block.
+            state.startup_kill_requested = false;
         }
-        (outcome.is_ok() && state.disposed, state.dispose_snapshot)
+        state.dispose_snapshot
     };
     if let Ok(manager) = outcome {
-        if raced_dispose {
-            // A dispose raced the boot: the kernel must not be parked
-            // in — or outlive — a disposed provisioner. TS startKernel
-            // runs the whole boot on a dispose-linked abort and its
-            // catch tears the kernel down with the dispose's snapshot
-            // policy; the Rust boot completes and the teardown follows
-            // here with the same policy.
+        // The publish decision re-checks `disposed` / kill-requested
+        // UNDER THE SAME LOCK that installs the manager. Checking in an
+        // earlier lock scope left a window where a dispose landing
+        // between the check and the install parked a live kernel in a
+        // disposed provisioner that would never shut it down.
+        let mut manager_slot = Some(manager);
+        let blocked_by: Option<bool> = {
+            // `Some(disposed)` when publication is blocked: `true` for a
+            // dispose raced boot, `false` for a kill requested mid-boot.
+            let mut state = inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.disposed {
+                state.startup_kill_requested = false;
+                Some(true)
+            } else if state.startup_kill_requested {
+                state.startup_kill_requested = false;
+                Some(false)
+            } else {
+                state.last_startup_failure = None;
+                state.manager = manager_slot.take();
+                None
+            }
+        };
+        if let Some(disposed) = blocked_by {
+            // A dispose/kill raced the boot: the kernel must not be parked
+            // in — or outlive — a provisioner that no longer wants it. TS
+            // startKernel runs the whole boot on a dispose-linked abort
+            // and its catch tears the kernel down with the dispose's
+            // snapshot policy; the Rust boot completes and the teardown
+            // follows here with the same policy (a kill never snapshots).
+            let manager = manager_slot
+                .take()
+                .expect("blocked publish keeps the manager");
             let _ = manager
                 .shutdown(KernelShutdownOptions {
-                    snapshot: dispose_snapshot,
+                    snapshot: disposed && dispose_snapshot,
                     drain_host_requests: true,
                 })
                 .await;
-            // The boot succeeded but no manager is published (the
-            // provisioner is disposed): a joiner released by the latch must
-            // get that reason, not the bare "kernel startup failed".
+            // The boot succeeded but no manager is published: a joiner
+            // released by the latch must get that reason, not the bare
+            // "kernel startup failed".
             let mut state = inner
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             state.last_startup_failure = Some(StartupFailure {
-                message: "kernel disposed during startup".to_string(),
+                message: if disposed {
+                    "kernel disposed during startup".to_string()
+                } else {
+                    "kernel startup killed".to_string()
+                },
                 duration_ms,
             });
-        } else {
-            let mut state = inner
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            state.last_startup_failure = None;
-            state.manager = Some(manager);
         }
     }
     // `_finish_on_exit` now publishes the settled latch and evicts our memo
