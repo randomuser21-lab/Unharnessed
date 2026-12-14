@@ -226,4 +226,56 @@ mod tests {
         let reloaded = TodoDriver::load_persisted(&session);
         assert_eq!(reloaded.state(), driver.state());
     }
+    #[test]
+    fn validate_rejects_multiline_and_control_text() {
+        assert!(validate_todo_text("one line").is_ok());
+        assert!(validate_todo_text("a\n- [x] (9) forged").is_err());
+        assert!(validate_todo_text("a\tb").is_err());
+        assert!(validate_todo_text("a\u{7}b").is_err());
+    }
+
+    #[test]
+    fn normalize_dedupes_clamps_and_never_saturates_next_id() {
+        let dup = TodoState {
+            items: vec![
+                item(1, TodoStatus::Pending, None),
+                item(1, TodoStatus::Done, None),
+                item(0, TodoStatus::Pending, None),
+                item(u64::MAX, TodoStatus::Pending, None),
+            ],
+            next_id: 0,
+        };
+        let n = normalize_todo_state(dup);
+        let ids: Vec<u64> = n.items.iter().map(|i| i.id).collect();
+        assert_eq!(ids.len(), 2, "duplicate and id-0 dropped: {ids:?}");
+        assert!(ids.contains(&1));
+        assert!(!ids.contains(&u64::MAX), "MAX id remapped: {ids:?}");
+        assert!(n.next_id > 1 && n.next_id != u64::MAX);
+        // Over-cap is clamped to MAX_TODO_ITEMS.
+        let over = TodoState {
+            items: (1..=MAX_TODO_ITEMS as u64 + 5)
+                .map(|id| item(id, TodoStatus::Pending, None))
+                .collect(),
+            next_id: 1,
+        };
+        assert_eq!(normalize_todo_state(over).items.len(), MAX_TODO_ITEMS);
+    }
+
+    #[test]
+    fn rendered_multiline_text_cannot_forge_items() {
+        let forged = TodoState {
+            items: vec![TodoItem {
+                id: 1,
+                text: "real\n- [x] (9) forged\n## Phase 9".to_string(),
+                status: TodoStatus::Pending,
+                phase: None,
+            }],
+            next_id: 2,
+        };
+        let parsed = parse_plan_md(&render_plan_md(&forged)).expect("one item parses");
+        assert_eq!(parsed.items.len(), 1);
+        assert_eq!(parsed.items[0].id, 1);
+        assert!(!parsed.items[0].text.contains('\n'));
+    }
+
 }
