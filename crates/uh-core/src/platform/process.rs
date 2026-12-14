@@ -47,7 +47,10 @@ pub fn kill_process_group_or_pid(pid: i32) -> bool {
 /// Cheap `kill(pid, 0)` existence probe; counts zombies as existing.
 #[must_use]
 pub fn pid_exists(pid: u32) -> bool {
-    if pid == 0 {
+    // A pid_t is an i32: values above i32::MAX (only reachable from a
+    // corrupt pidfile) would wrap to a negative kill target. They cannot
+    // name a live process: report absent instead of probing a wrapped pid.
+    if pid == 0 || pid > i32::MAX as u32 {
         return false;
     }
     unsafe { libc::kill(pid as i32, 0) == 0 }

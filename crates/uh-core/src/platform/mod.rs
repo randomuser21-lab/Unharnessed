@@ -8,13 +8,11 @@ pub mod browser;
 pub mod lock_dir;
 pub mod perms;
 pub mod process;
-pub mod shell;
 
 pub use atomic::{atomic_write, Durability};
 pub use lock_dir::LockDir;
 pub use perms::{file_mode, is_executable, restrict_dir, restrict_file, set_private_mode};
 pub use process::{kill_pid, kill_process_group_or_pid, pid_exists, termination_signal, Signal};
-pub use shell::{get_shell_config, ShellConfig};
 
 /// Short, log-safe rendering of an error or path: bounded to `max` bytes so a
 /// diagnostic line never carries a whole response body.
