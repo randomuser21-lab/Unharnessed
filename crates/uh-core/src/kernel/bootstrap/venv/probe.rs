@@ -6,9 +6,14 @@
 use std::fmt::Write as _;
 
 use super::{
-    collect_runtime_files, runtime_source::pinned_dill_version, Digest, HashMap, KernelPythonSkill,
-    Mutex, Path, PathBuf, Stdio, DEFAULT_RLM_EXTRA_PACKAGES,
+    collect_runtime_files, runtime_source::pinned_dill_version, wait_child_bounded,
+    ChildCancelHandle, ChildCancelWatch, Digest, HashMap, KernelPythonSkill, Mutex, Path, PathBuf,
+    Stdio, DEFAULT_RLM_EXTRA_PACKAGES,
 };
+/// Bound for one probe interpreter: cold `import scipy`-class imports
+/// take seconds; a wedged interpreter (stalled fs, hung import) must
+/// fail the probe, not hang bootstrap forever behind it.
+const PROBE_CHILD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// One interpreter start for the caller-owned `UNHARNESSED_KERNEL_PYTHON`
 /// path, shared by the runtime-ready check and every caller-facing import:
@@ -80,9 +85,10 @@ fn override_probe_imports(python_skills: &[KernelPythonSkill]) -> Vec<(String, S
         .collect()
 }
 
-fn batched_override_probe(
+fn batched_override_probe_inner(
     python: &str,
     python_skills: &[KernelPythonSkill],
+    cancel: Option<&ChildCancelHandle>,
 ) -> (bool, Vec<OverrideMissingImport>, Option<String>) {
     let imports = override_probe_imports(python_skills);
 
@@ -112,15 +118,44 @@ fn batched_override_probe(
         );
     }
 
-    let mut child = std::process::Command::new(python);
-    child.arg("-c").arg(&code).stdin(Stdio::null());
-    let Ok(output) = child.output() else {
-        return (false, every_label_missing(&imports), None);
+    let mut command = std::process::Command::new(python);
+    command
+        .arg("-c")
+        .arg(&code)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(_) => return (false, every_label_missing(&imports), None),
     };
-    if !output.status.success() {
+    if let Some(handle) = cancel {
+        handle.register(child.id() as i32);
+    }
+    // Drain stdout on a thread while the wait is polled bounded: a
+    // wedged interpreter is killed at the deadline (or on cancellation)
+    // instead of hanging `output()` forever, and a chatty one cannot
+    // deadlock on a full pipe.
+    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    if let Some(mut stdout) = child.stdout.take() {
+        std::thread::spawn(move || {
+            use std::io::Read as _;
+            let mut buf = Vec::new();
+            let _ = stdout.read_to_end(&mut buf);
+            let _ = tx.send(buf);
+        });
+    }
+    let status = match wait_child_bounded(&mut child, PROBE_CHILD_TIMEOUT, cancel) {
+        Ok(status) => status,
+        Err(_) => return (false, every_label_missing(&imports), None),
+    };
+    if !status.success() {
         return (false, every_label_missing(&imports), None);
     }
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let output = rx
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .unwrap_or_default();
+    let stdout = String::from_utf8_lossy(&output);
     let ready = !stdout
         .lines()
         .any(|line| line.trim() == RUNTIME_NOT_READY_MARKER);
@@ -160,7 +195,13 @@ fn run_quiet(command: &str, args: &[&str]) -> bool {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    matches!(child.status(), Ok(status) if status.success())
+    let Ok(mut child) = child.spawn() else {
+        return false;
+    };
+    matches!(
+        wait_child_bounded(&mut child, PROBE_CHILD_TIMEOUT, None),
+        Ok(status) if status.success()
+    )
 }
 
 /// The runtime-ready assertion from the TS product: a current
@@ -196,11 +237,21 @@ assert not hasattr(rlm, 'HOST_COMM_TARGET')";
 /// The caller-owned override entry point: one interpreter for the runtime
 /// verdict and every import. Its result is unpacked by the caller-facing
 /// accessors below; no memo file is read or written (d14).
+#[cfg(test)]
 pub(crate) fn has_unharnessed_runtime(
     python: &str,
     python_skills: &[KernelPythonSkill],
 ) -> OverrideProbeResult {
-    let (ready, missing, runtime_error) = batched_override_probe(python, python_skills);
+    has_unharnessed_runtime_inner(python, python_skills, None)
+}
+
+fn has_unharnessed_runtime_inner(
+    python: &str,
+    python_skills: &[KernelPythonSkill],
+    cancel: Option<&ChildCancelHandle>,
+) -> OverrideProbeResult {
+    let (ready, missing, runtime_error) =
+        batched_override_probe_inner(python, python_skills, cancel);
     OverrideProbeResult {
         ready,
         missing,
@@ -221,19 +272,22 @@ pub(crate) async fn has_unharnessed_runtime_async(
     let failure_missing = every_label_missing(&override_probe_imports(python_skills));
     let python = python.to_string();
     let python_skills = python_skills.to_vec();
-    tokio::task::spawn_blocking(move || has_unharnessed_runtime(&python, &python_skills))
-        .await
-        .unwrap_or_else(|error| {
-            tracing::warn!(
-                target: "kernel::bootstrap",
-                "override runtime probe task failed, treating python as not ready: {error}"
-            );
-            OverrideProbeResult {
-                ready: false,
-                missing: failure_missing,
-                runtime_error: None,
-            }
-        })
+    let watch = ChildCancelWatch::new();
+    let handle = watch.handle();
+    let task = tokio::task::spawn_blocking(move || {
+        has_unharnessed_runtime_inner(&python, &python_skills, Some(&handle))
+    });
+    task.await.unwrap_or_else(|error| {
+        tracing::warn!(
+            target: "kernel::bootstrap",
+            "override runtime probe task failed, treating python as not ready: {error}"
+        );
+        OverrideProbeResult {
+            ready: false,
+            missing: failure_missing,
+            runtime_error: None,
+        }
+    })
 }
 
 /// The memoized path's probe: the runtime-ready assertions and the pinned
