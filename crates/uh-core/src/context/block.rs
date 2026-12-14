@@ -161,7 +161,15 @@ impl CompressionBlock {
         if payload.custom_type != COMPRESSION_BLOCK {
             return None;
         }
-        Self::deserialize(payload.data.as_ref()?).ok()
+        let block = Self::deserialize(payload.data.as_ref()?).ok()?;
+        // The block id is interpolated into the served fold header, so only
+        // the canonical `bN` shape may parse as a block: a crafted id is a
+        // tombstone (its row still owns the claim via `claimed_block_id`),
+        // never a block whose text reaches the model unsanitized.
+        match Self::ordinal(&block.block_id) {
+            Some(ordinal) if block.block_id == format!("b{ordinal}") => Some(block),
+            _ => None,
+        }
     }
 
     /// The ordinal encoded in a block id (`b12` -> 12).
@@ -221,6 +229,8 @@ pub enum JournalDefect {
     /// A block's coverage names the row of a block journaled AFTER it (or its
     /// own row): the closure would not terminate on the journal.
     CoverageAfterBlock,
+    /// A block's stored tier is deeper than this build serves.
+    TierTooDeep,
 }
 
 /// A session file whose block journal cannot be folded.
@@ -243,6 +253,8 @@ pub struct BlockJournalError {
     pub other_block_id: Option<String>,
     /// The entry id both blocks cover (overlapping coverage only).
     pub entry_id: Option<String>,
+    /// The stored tier that exceeds the served depth (tier refusal only).
+    pub tier: Option<u8>,
 }
 
 impl BlockJournalError {
@@ -252,6 +264,7 @@ impl BlockJournalError {
             block_id: block_id.to_string(),
             other_block_id: None,
             entry_id: None,
+            tier: None,
         }
     }
 
@@ -261,6 +274,7 @@ impl BlockJournalError {
             block_id: block_id.to_string(),
             other_block_id: Some(other.to_string()),
             entry_id: Some(entry_id.to_string()),
+            tier: None,
         }
     }
 
@@ -270,6 +284,7 @@ impl BlockJournalError {
             block_id: block_id.to_string(),
             other_block_id: Some(other.to_string()),
             entry_id: Some(entry_id.to_string()),
+            tier: None,
         }
     }
 }
@@ -292,6 +307,13 @@ impl std::fmt::Display for BlockJournalError {
                 b = self.block_id,
                 other = self.other_block_id.as_deref().unwrap_or("?"),
                 entry = self.entry_id.as_deref().unwrap_or("?"),
+            ),
+            JournalDefect::TierTooDeep => write!(
+                formatter,
+                "session journal holds block {b} at tier {}, deeper than the {} this build serves (refusing to fold)",
+                self.tier.unwrap_or(MAX_BLOCK_TIER),
+                MAX_BLOCK_TIER,
+                b = self.block_id,
             ),
             JournalDefect::CoverageAfterBlock => write!(
                 formatter,
@@ -425,17 +447,34 @@ impl Block {
     fn collect_effective<'a>(
         &'a self,
         ids: &HashSet<&str>,
-        by_row: &HashMap<&'a str, &'a Block>,
+        by_entry_id: &HashMap<String, usize>,
+        blocks: &'a [Block],
         seen: &mut HashSet<&'a str>,
         out: &mut Vec<&'a str>,
     ) {
-        for id in self.block.direct_coverage() {
-            if !ids.contains(id.as_str()) || !seen.insert(id.as_str()) {
+        // Iterative DFS (explicit heap stack, siblings pushed reversed so
+        // the visit order is byte-identical to the old recursion): a
+        // crafted deep nesting chain must not overflow the call stack.
+        let mut stack: Vec<&'a str> = self
+            .block
+            .direct_coverage()
+            .iter()
+            .rev()
+            .map(String::as_str)
+            .collect();
+        while let Some(id) = stack.pop() {
+            if !ids.contains(id) || !seen.insert(id) {
                 continue;
             }
-            out.push(id.as_str());
-            if let Some(child) = by_row.get(id.as_str()).filter(|child| child.is_active()) {
-                child.collect_effective(ids, by_row, seen, out);
+            out.push(id);
+            if let Some(&index) = by_entry_id.get(id) {
+                if let Some(child) = blocks.get(index) {
+                    if child.is_active() {
+                        for covered in child.block.direct_coverage().iter().rev() {
+                            stack.push(covered.as_str());
+                        }
+                    }
+                }
             }
         }
     }
@@ -460,6 +499,17 @@ impl Block {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BlockJournal {
     blocks: Vec<Block>,
+    /// Block id -> index in `blocks` (last row wins), built once by the
+    /// fold: lookups must not rescan `blocks` per call.
+    by_block_id: HashMap<String, usize>,
+    /// Block row entry id -> index in `blocks` (last row wins), built once
+    /// by the fold: the effective-coverage walk reads it instead of
+    /// rebuilding a `by_row` map on every call.
+    by_entry_id: HashMap<String, usize>,
+    /// Covered entry id -> indices of blocks whose DIRECT coverage names
+    /// it, in file order: `covering_block` / `line_is_masked` read this
+    /// instead of scanning every block (and its whole coverage) per ask.
+    covered_by: HashMap<String, Vec<usize>>,
     /// Block ids named by a `compression_block` row whose payload this build
     /// cannot parse. The row owns its id even when it cannot be folded into
     /// a [`Block`]: a transition naming it is *known* (and inert), not
@@ -567,7 +617,26 @@ impl BlockJournal {
                 states.push((entry.id(), state));
             }
         }
-        let mut journal = Self { blocks, tombstones };
+        // Tier bound at the fold: a crafted deep chain (each block covering
+        // the row of the last) must be refused here rather than walked.
+        for block in &blocks {
+            if block.block.tier() > MAX_BLOCK_TIER {
+                return Err(BlockJournalError {
+                    kind: JournalDefect::TierTooDeep,
+                    block_id: block.block.block_id.clone(),
+                    other_block_id: None,
+                    entry_id: None,
+                    tier: Some(block.block.tier()),
+                });
+            }
+        }
+        let mut journal = Self {
+            blocks,
+            tombstones,
+            by_block_id: HashMap::new(),
+            by_entry_id: HashMap::new(),
+            covered_by: HashMap::new(),
+        };
         journal.refuse_coverage_after_block(&own_row, &block_rows)?;
         for (row_id, state) in &states {
             if let Some(served) = served {
@@ -592,7 +661,28 @@ impl BlockJournal {
         if let Some(served) = served {
             journal.refuse_overlapping_coverage(served)?;
         }
+        journal.build_indexes();
         Ok(journal)
+    }
+
+    /// Build the journal's lookup indexes once (the fold's last step).
+    /// `apply_state` afterwards only flips expanded/retired flags, which
+    /// none of these indexes key on, so they stay valid for the journal's
+    /// whole life.
+    fn build_indexes(&mut self) {
+        self.by_block_id.clear();
+        self.by_entry_id.clear();
+        self.covered_by.clear();
+        for (index, block) in self.blocks.iter().enumerate() {
+            self.by_block_id.insert(block.block.block_id.clone(), index);
+            self.by_entry_id.insert(block.entry_id.clone(), index);
+            for covered in block.block.direct_coverage() {
+                self.covered_by
+                    .entry(covered.clone())
+                    .or_default()
+                    .push(index);
+            }
+        }
     }
 
     /// I3a: a block may only stand in for rows already written.
@@ -727,10 +817,15 @@ impl BlockJournal {
     /// for why the fold never resolves a stale one).
     #[must_use]
     pub fn get(&self, block_id: &str) -> Option<&Block> {
-        self.blocks
-            .iter()
-            .rev()
-            .find(|block| block.block.block_id == block_id)
+        self.by_block_id
+            .get(block_id)
+            .and_then(|&index| self.blocks.get(index))
+            .or_else(|| {
+                self.blocks
+                    .iter()
+                    .rev()
+                    .find(|block| block.block.block_id == block_id)
+            })
     }
 
     /// Whether this journal holds ANY row for `block_id`: a parseable block or
@@ -787,11 +882,19 @@ impl BlockJournal {
     /// `entry_id` — the one question that tells a served block from a covered
     /// one.
     fn line_is_masked(&self, entry_id: &str, ids: &HashSet<&str>) -> bool {
-        self.blocks.iter().any(|other| {
-            other.entry_id != entry_id
-                && other.claims_on(ids)
-                && other.masked_on(ids).any(|id| id == entry_id)
-        })
+        if !ids.contains(entry_id) {
+            return false;
+        }
+        // Only blocks whose direct coverage names this row can mask it;
+        // the index built by the fold lists exactly those.
+        self.covered_by
+            .get(entry_id)
+            .into_iter()
+            .flatten()
+            .any(|&index| {
+                let other = &self.blocks[index];
+                other.entry_id != entry_id && other.claims_on(ids)
+            })
     }
 
     /// The entry ids `block_id` really covers: its own coverage plus, for every
@@ -811,15 +914,10 @@ impl BlockJournal {
     /// filtering afterwards is what keeps a header from naming a served rank.
     #[must_use]
     pub fn effective_coverage(&self, block_id: &str, ids: &HashSet<&str>) -> Vec<&str> {
-        let by_row: HashMap<&str, &Block> = self
-            .blocks
-            .iter()
-            .map(|block| (block.entry_id.as_str(), block))
-            .collect();
         let mut out: Vec<&str> = Vec::new();
         let mut seen: HashSet<&str> = HashSet::new();
         if let Some(block) = self.get(block_id) {
-            block.collect_effective(ids, &by_row, &mut seen, &mut out);
+            block.collect_effective(ids, &self.by_entry_id, &self.blocks, &mut seen, &mut out);
         }
         out
     }
@@ -830,14 +928,17 @@ impl BlockJournal {
     #[must_use]
     pub fn covering_block<'a>(&'a self, block_id: &'a str, ids: &HashSet<&str>) -> Option<&'a str> {
         let block = self.get(block_id)?;
-        self.blocks
+        if !ids.contains(block.entry_id.as_str()) {
+            return None;
+        }
+        // Candidates are only the blocks whose direct coverage names this
+        // row (the fold's index), newest first, matching the old rev scan.
+        self.covered_by
+            .get(block.entry_id.as_str())?
             .iter()
             .rev()
-            .find(|other| {
-                other.entry_id != block.entry_id
-                    && other.claims_on(ids)
-                    && other.masked_on(ids).any(|id| id == block.entry_id)
-            })
+            .filter_map(|&index| self.blocks.get(index))
+            .find(|other| other.entry_id != block.entry_id && other.claims_on(ids))
             .map(|other| other.block.block_id.as_str())
     }
 
@@ -854,10 +955,10 @@ impl BlockJournal {
     /// reads it back.
     #[must_use]
     pub fn tier_for_coverage(&self, coverage: &[String]) -> u8 {
-        let deepest = self
-            .blocks
+        let deepest = coverage
             .iter()
-            .filter(|block| coverage.iter().any(|id| id == &block.entry_id))
+            .filter_map(|id| self.by_entry_id.get(id))
+            .filter_map(|&index| self.blocks.get(index))
             .map(|block| block.block.tier())
             .max();
         deepest.map_or(0, |depth| depth.saturating_add(1))
