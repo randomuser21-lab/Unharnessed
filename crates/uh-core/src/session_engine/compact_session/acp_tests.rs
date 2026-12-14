@@ -1820,4 +1820,47 @@ mod tests {
             "the real block is untouched: {context:?}"
         );
     }
+
+    /// Refs ride the same inflation gate as blocks: naming every folded
+    /// row by ref used to return unbounded entry texts past the window
+    /// (only blockIds were gated). The call is refused whole, nothing is
+    /// written, and the same refs still archive through `toFile`.
+    #[tokio::test]
+    async fn refs_decompress_is_bounded_by_the_threshold() {
+        let (session, refs) = folded();
+        // A 2 000-token window over a ~6 300-token served context: every
+        // ref's 700 tokens cross the 1 900 threshold on their own.
+        let rt = AcpRuntime::new(Arc::new(tokio::sync::Mutex::new(session)), 2_000, 100);
+        let error = acp_decompress(
+            &rt,
+            &[],
+            &[refs[1].clone(), refs[2].clone(), refs[3].clone()],
+            None,
+        )
+        .await
+        .expect_err("a refs call past the threshold must be refused");
+        let message = error.to_string();
+        assert!(
+            message.contains("These refs would cross the threshold"),
+            "{message}"
+        );
+        assert!(message.contains(&refs[1]), "{message}");
+        {
+            let session = rt.session.lock().await;
+            assert_eq!(state_rows(&session), 0, "nothing was written");
+        }
+        // The archive path is not the inflation path: toFile still serves.
+        let target = tempfile::tempdir().unwrap();
+        let path = target.path().join("archive.md");
+        let out = acp_decompress(
+            &rt,
+            &[],
+            &[refs[1].clone()],
+            Some(path.to_str().unwrap()),
+        )
+        .await
+        .expect("toFile archives regardless of the in-place gate");
+        assert!(out.contains("written to"), "{out}");
+        assert!(out.contains(&refs[1]), "{out}");
+    }
 }

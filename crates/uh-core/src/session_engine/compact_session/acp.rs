@@ -82,7 +82,7 @@ use uh_types::ai::{AssistantContentBlock, UserContentBlock};
 use uh_types::session::AgentMessage as SessionAgentMessage;
 
 use super::super::compaction::{
-    compaction_threshold, estimate_context_tokens, estimate_tokens, CompactionSettings,
+    compaction_threshold, estimate_tokens_with_fold_savings, estimate_tokens, CompactionSettings,
 };
 use super::super::compaction_arms::{AcpNotification, NotificationSink, WindowCredit};
 use super::nudge;
@@ -273,7 +273,9 @@ pub async fn acp_compress(rt: &AcpRuntime, call_id: &str, content: &str) -> anyh
         return Ok(receipt.text);
     }
     let rebuilt = super::rebuilt_context_after_compaction(&session);
-    drop(session);
+    // Install while still holding the session lock: dropping it first let a
+    // concurrent append land between the rebuild snapshot and the install,
+    // and the stale rebuilt list clobbered it.
     install_rebuilt(rt, rebuilt).await;
     Ok(receipt.text)
 }
@@ -385,7 +387,6 @@ pub fn acp_context_status_for_meta(rt: &AcpRuntime, session: &SessionManager) ->
 
 fn context_status(rt: &AcpRuntime, session: &SessionManager, with_foldable: bool) -> ContextStatus {
     let context = session.active_context();
-    let estimate = estimate_context_tokens(&context.messages);
     // R5: the same three inputs as the live trigger and
     // `_meta.unharnessed.usage.compactAt` — the configured reserve and the
     // request's output budget. The old call used the default reserve and a
@@ -435,31 +436,27 @@ fn context_status(rt: &AcpRuntime, session: &SessionManager, with_foldable: bool
     // the last assistant usage and adds only what follows it; the masked rows a
     // fold removed sat BEFORE that anchor (they were part of the measured
     // prompt), so the fold's saving never reaches the number, while the served
-    // fold line is counted on top of it. The readout then published "~24 000
-    // tokens saved" next to an unchanged (or larger) estimate, and the model
-    // re-folded what it had just folded.
-    //
-    // This is a BAND-AID, not a fix: the estimate is still the anchored one and
-    // is still wrong in the other direction (it cannot see a fold that happened
-    // before the anchor, and the arm threshold keeps reading the same number —
-    // `threshold_due` is fed the same messages). It only removes the part of the
-    // error that is knowable here: a saving whose fold line is served AFTER the
-    // anchor is a saving the anchor cannot have measured, so it is subtracted.
-    // A fold line BEFORE the anchor was already folded into the measured prompt,
-    // so subtracting it there would count the saving twice.
-    // With no anchor at all the estimate is already the sum of the SERVED
-    // messages (the masked rows are not among them), so nothing is subtracted.
-    let folded_after_anchor = context
-        .last_fold_message_index()
-        .zip(estimate.last_usage_index)
-        .is_some_and(|(fold, anchor)| fold > anchor);
-    let estimate_tokens = if folded_after_anchor {
-        estimate
-            .tokens
-            .saturating_sub(masked_tokens.saturating_sub(summary_tokens))
-    } else {
-        estimate.tokens
-    };
+    // fold line is counted on top of it. The correction is PER FOLD LINE:
+    // `estimate_tokens_with_fold_savings` subtracts `(masked - fold line)`
+    // only for fold lines served AFTER the anchor — a fold line at or before
+    // the anchor was already folded into the measured prompt, so subtracting
+    // it again double-counts (the old band-aid subtracted EVERY block's
+    // saving whenever the LAST fold line was after the anchor). The same
+    // correction now feeds the threshold/nudge arms
+    // (`threshold_due_with_masked`), not just this readout. With no anchor
+    // the estimate is already the sum of the SERVED messages (the masked
+    // rows are not among them), so nothing is subtracted.
+    let mut masked_by_block: HashMap<&str, u64> = HashMap::new();
+    for row in &context.folded {
+        let entry = masked_by_block.entry(row.block_id.as_str()).or_insert(0);
+        *entry = entry.saturating_add(estimate_tokens(&row.message));
+    }
+    let masked_pairs: Vec<(String, u64)> = masked_by_block
+        .into_iter()
+        .map(|(id, tokens)| (id.to_string(), tokens))
+        .collect();
+    let estimate_tokens =
+        estimate_tokens_with_fold_savings(&context.messages, &masked_pairs).tokens;
     ContextStatus {
         estimate_tokens,
         window: rt.window,
@@ -1352,7 +1349,11 @@ pub async fn acp_decompress(
     // kept, expanded ones restored), and a call that would cross the threshold
     // is refused BEFORE any transition is written, naming the blocks that would
     // have to stay folded so the model can unfold by batch.
-    if let Some(refusal) = inflation_refusal(rt, &session, &context, &outcomes) {
+    let refs_tokens: Vec<(String, u64)> = restored
+        .iter()
+        .map(|(entry, _text)| (entry.reference.clone(), entry.tokens))
+        .collect();
+    if let Some(refusal) = inflation_refusal(rt, &session, &context, &outcomes, &refs_tokens) {
         anyhow::bail!("{refusal}");
     }
 
@@ -1408,7 +1409,9 @@ pub async fn acp_decompress(
     if !applied.is_empty() {
         rebuilt = super::rebuilt_context_after_compaction(&session);
     }
-    drop(session);
+    // Install under the session lock (see `acp_compress`): no drop between
+    // the rebuild snapshot and the install, so no concurrent append is
+    // clobbered by the stale list.
     if !applied.is_empty() {
         install_rebuilt(rt, rebuilt).await;
     }
@@ -1497,6 +1500,7 @@ fn inflation_refusal(
     session: &SessionManager,
     context: &SessionContext,
     outcomes: &[(String, BlockOutcome)],
+    refs_tokens: &[(String, u64)],
 ) -> Option<String> {
     if rt.window == 0 {
         // No window is known: there is nothing to judge the rebuilt size
@@ -1509,7 +1513,7 @@ fn inflation_refusal(
             matches!(outcome, BlockOutcome::Expand { maskable: true }).then_some(block_id.as_str())
         })
         .collect();
-    if opening.is_empty() {
+    if opening.is_empty() && refs_tokens.is_empty() {
         return None;
     }
     let status = context_status(rt, session, false);
@@ -1541,23 +1545,54 @@ fn inflation_refusal(
             running = grown;
         }
     }
-    if left_out.is_empty() {
+    // Refs ride the same gate (the C3 failure, for entries): a refs-only
+    // (or refs+blocks) call returns entry texts in the tool result, which
+    // the next request serves on top of the rebuilt context. Gating only
+    // blockIds let arbitrarily many refs re-inflate past the window. Each
+    // ref adds its row's weight on top of the post-unfold running total.
+    let mut left_out_refs: Vec<&str> = Vec::new();
+    for (reference, tokens) in refs_tokens {
+        let grown = running.saturating_add(*tokens);
+        if grown > status.threshold {
+            left_out_refs.push(reference.as_str());
+        } else {
+            running = grown;
+        }
+    }
+    if left_out.is_empty() && left_out_refs.is_empty() {
         return None;
     }
-    Some(format!(
+    let mut message = format!(
         "decompress: refusing to unfold — the rebuilt context would cross the compaction \
-         threshold ({} tokens; it is ~{} now). Nothing was written. Unfold by batch: {}. \
-         These would stay folded: {}.",
-        status.threshold,
-        status.estimate_tokens,
-        opening
+         threshold ({} tokens; it is ~{} now). Nothing was written.",
+        status.threshold, status.estimate_tokens,
+    );
+    if !opening.is_empty() {
+        message.push_str(&format!(
+            " Unfold by batch: {}. These would stay folded: {}.",
+            opening
+                .iter()
+                .filter(|block_id| !left_out.contains(block_id))
+                .copied()
+                .collect::<Vec<_>>()
+                .join(", "),
+            left_out.join(", ")
+        ));
+    }
+    if !left_out_refs.is_empty() {
+        let fitting: Vec<&str> = refs_tokens
             .iter()
-            .filter(|block_id| !left_out.contains(block_id))
-            .copied()
-            .collect::<Vec<_>>()
-            .join(", "),
-        left_out.join(", ")
-    ))
+            .map(|(reference, _)| reference.as_str())
+            .filter(|reference| !left_out_refs.contains(reference))
+            .collect();
+        message.push_str(&format!(
+            " Refs that fit: {}. These refs would cross the threshold: {} — request them \
+             by batch, or archive with toFile.",
+            fitting.join(", "),
+            left_out_refs.join(", ")
+        ));
+    }
+    Some(message)
 }
 
 /// The block id a served `<context-fold bN …>` line names (`None` for any other
