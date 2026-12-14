@@ -69,16 +69,19 @@ pub(crate) enum Depth {
     True,
     /// The 256-colour palette: the nearest of its cube and its greys.
     Indexed,
+    /// The sixteen ANSI colours: for terminals whose `TERM` holds no more
+    /// (a `dumb` or `vt100` line, the Linux console), so no 256-colour or
+    /// RGB sequence is sent where it would read as waste or wrong colours.
+    Basic,
 }
 
 impl Depth {
-    /// What the terminal says of itself (`COLORTERM`).
+    /// What the terminal says of itself (`COLORTERM`, then `TERM`).
     #[must_use]
     pub(crate) fn detect() -> Depth {
-        match std::env::var("COLORTERM").as_deref() {
-            Ok("truecolor" | "24bit") => Depth::True,
-            _ => Depth::Indexed,
-        }
+        let colorterm = std::env::var("COLORTERM").ok();
+        let term = std::env::var("TERM").ok();
+        detect_from(colorterm.as_deref(), term.as_deref())
     }
 
     #[must_use]
@@ -86,8 +89,97 @@ impl Depth {
         match self {
             Depth::True => Color::Rgb(rgb.0, rgb.1, rgb.2),
             Depth::Indexed => Color::Indexed(indexed(rgb)),
+            Depth::Basic => ANSI16[usize::from(ansi(rgb))],
         }
     }
+}
+
+/// The colour depth `COLORTERM` and `TERM` together say, each as the
+/// terminal gave it. `COLORTERM`'s truecolour words are read without case
+/// (a terminal that says `TrueColor` is one that has it), and a `TERM` that
+/// names direct colour or a truecolour terminal counts where `COLORTERM`
+/// is absent. A `TERM` with no more than eight colours of its own — `dumb`,
+/// `vt100`, the Linux console — wins over a stray `COLORTERM`: it is what
+/// the terminal will actually interpret.
+fn detect_from(colorterm: Option<&str>, term: Option<&str>) -> Depth {
+    let colorterm = colorterm.unwrap_or_default().trim().to_ascii_lowercase();
+    let term = term.unwrap_or_default().trim().to_ascii_lowercase();
+    let basic = term == "dumb"
+        || term == "mono"
+        || term == "vt100"
+        || term.starts_with("vt100-")
+        || term == "ansi"
+        || term == "linux"
+        || term.starts_with("linux-")
+        || term.ends_with("8color");
+    if basic {
+        return Depth::Basic;
+    }
+    let truecolour = colorterm == "truecolor"
+        || colorterm == "24bit"
+        || term.contains("truecolor")
+        || term.contains("24bit")
+        || term.contains("direct")
+        || ["kitty", "wezterm", "alacritty", "ghostty", "contour"]
+            .iter()
+            .any(|name| term.contains(name));
+    if truecolour {
+        Depth::True
+    } else {
+        Depth::Indexed
+    }
+}
+
+/// The sixteen ANSI colours, as `ratatui` names them.
+const ANSI16: [Color; 16] = [
+    Color::Black,
+    Color::Red,
+    Color::Green,
+    Color::Yellow,
+    Color::Blue,
+    Color::Magenta,
+    Color::Cyan,
+    Color::Gray,
+    Color::DarkGray,
+    Color::LightRed,
+    Color::LightGreen,
+    Color::LightYellow,
+    Color::LightBlue,
+    Color::LightMagenta,
+    Color::LightCyan,
+    Color::White,
+];
+
+/// The sixteen-colour palette's RGB values, the usual xterm ones a terminal
+/// that has no better says of its colours.
+const ANSI16_RGB: [Rgb; 16] = [
+    Rgb(0, 0, 0),
+    Rgb(205, 0, 0),
+    Rgb(0, 205, 0),
+    Rgb(205, 205, 0),
+    Rgb(0, 0, 238),
+    Rgb(205, 0, 205),
+    Rgb(0, 205, 205),
+    Rgb(229, 229, 229),
+    Rgb(127, 127, 127),
+    Rgb(255, 85, 85),
+    Rgb(85, 255, 85),
+    Rgb(255, 255, 85),
+    Rgb(85, 85, 255),
+    Rgb(255, 85, 255),
+    Rgb(85, 255, 255),
+    Rgb(255, 255, 255),
+];
+
+/// The ANSI colour nearest to `rgb`.
+fn ansi(rgb: Rgb) -> u8 {
+    let far = |of: Rgb| {
+        let d = |a: u8, b: u8| (i32::from(a) - i32::from(b)).pow(2);
+        d(of.0, rgb.0) + d(of.1, rgb.1) + d(of.2, rgb.2)
+    };
+    (0..16u8)
+        .min_by_key(|&at| far(ANSI16_RGB[usize::from(at)]))
+        .unwrap_or(0)
 }
 
 /// The 6 levels of the palette's colour cube.
@@ -133,5 +225,63 @@ fn nearest(rgb: Rgb) -> u8 {
         232 + step
     } else {
         16 + 36 * r + 6 * g + b
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ansi, detect_from, Depth, Rgb};
+    use ratatui::style::Color;
+
+    // What a terminal says of itself, the ways it says it found in the
+    // field: the truecolour word in another case, a direct-colour TERM
+    // with no COLORTERM at all, and the poor terminals that must not be
+    // sent 256-colour or RGB sequences.
+    #[test]
+    fn depth_follows_what_the_terminal_says() {
+        let cases = [
+            ((Some("truecolor"), Some("xterm-256color")), Depth::True),
+            ((Some("TrueColor"), Some("xterm-256color")), Depth::True),
+            ((Some("TRUECOLOR"), None), Depth::True),
+            ((Some("24bit"), None), Depth::True),
+            ((Some("24BIT"), Some("screen")), Depth::True),
+            ((None, Some("xterm-truecolor")), Depth::True),
+            ((None, Some("xterm-24bit")), Depth::True),
+            ((None, Some("xterm-direct")), Depth::True),
+            ((None, Some("xterm-kitty")), Depth::True),
+            ((None, Some("wezterm")), Depth::True),
+            ((None, Some("alacritty")), Depth::True),
+            ((None, Some("xterm-ghostty")), Depth::True),
+            ((Some(""), Some("tmux-256color")), Depth::Indexed),
+            ((None, Some("xterm-256color")), Depth::Indexed),
+            ((None, Some("screen-256color")), Depth::Indexed),
+            ((Some("yes"), Some("xterm-256color")), Depth::Indexed),
+            ((None, None), Depth::Indexed),
+            ((None, Some("dumb")), Depth::Basic),
+            ((Some("truecolor"), Some("dumb")), Depth::Basic),
+            ((None, Some("vt100")), Depth::Basic),
+            ((None, Some("vt100-am")), Depth::Basic),
+            ((None, Some("linux")), Depth::Basic),
+            ((None, Some("ansi")), Depth::Basic),
+        ];
+        for ((colorterm, term), want) in cases {
+            assert_eq!(
+                detect_from(colorterm, term),
+                want,
+                "COLORTERM={colorterm:?} TERM={term:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_basic_colour_is_the_nearest_ansi_one() {
+        assert_eq!(Depth::Basic.color(Rgb(0, 0, 0)), Color::Black);
+        assert_eq!(Depth::Basic.color(Rgb(229, 229, 229)), Color::Gray);
+        assert_eq!(Depth::Basic.color(Rgb(255, 255, 255)), Color::White);
+        assert_eq!(ansi(Rgb(0, 0, 238)), 4);
+        // The page's own background reads as black on a poor terminal, and
+        // its accent as a light cyan.
+        assert_eq!(Depth::Basic.color(super::BG), Color::Black);
+        assert_eq!(Depth::Basic.color(super::ACCENT), Color::LightCyan);
     }
 }
