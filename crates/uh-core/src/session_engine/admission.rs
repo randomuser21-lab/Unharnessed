@@ -55,27 +55,58 @@ impl AgentSession {
         &self,
         messages: &[uh_types::session::CustomMessage],
     ) -> anyhow::Result<PromptOutcome> {
+        // Like a normal prompt, an injected turn first clears any side
+        // lane left by a `/btw`: without this the injected turn's rows
+        // would be appended under a still-suppressed persistence lane
+        // and a later cleanup would truncate them away with the side
+        // rows.
+        self.side_cleanup().await;
         let busy = self.agent.is_streaming().await;
         if busy {
             anyhow::bail!(
                 "Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message."
             );
         }
-        let mut prompt_messages = self.take_next_turn_rows().await;
-        for message in messages {
-            prompt_messages.push(
-                session_message_to_loop(&SessionAgentMessage::Custom(message.clone()))
-                    .ok_or_else(|| anyhow::anyhow!("injected custom message conversion failed"))?,
-            );
-        }
         // The dispatch-time routing decision fires for every dispatched
         // turn (TS `_startPreparedTurnActions` runs it per prepared turn
         // action): an injected row never carries images, so it clears a
-        // route left behind by the previous dispatched turn.
-        self.apply_image_model_routing(&[]).await?;
-        self.agent
+        // route left behind by the previous dispatched turn. Routing runs
+        // BEFORE the pending rows are drained, so a routing failure
+        // leaves them queued for the next admitted turn.
+        if let Err(error) = self.apply_image_model_routing(&[]).await {
+            return Err(error);
+        }
+        let pending_rows = self.take_next_turn_custom_rows();
+        let mut prompt_messages = Vec::with_capacity(pending_rows.len() + messages.len());
+        for row in &pending_rows {
+            match session_message_to_loop(&SessionAgentMessage::Custom(row.clone())) {
+                Some(message) => prompt_messages.push(message),
+                None => tracing::warn!(
+                    custom_type = %row.custom_type,
+                    "pending next-turn row does not convert to a loop message; dropping it"
+                ),
+            }
+        }
+        for message in messages {
+            match session_message_to_loop(&SessionAgentMessage::Custom(message.clone())) {
+                Some(loop_message) => prompt_messages.push(loop_message),
+                None => {
+                    // The injected row itself is refused; the pending
+                    // rows were only drained for this attempt and go
+                    // back to the front of the queue.
+                    self.requeue_next_turn_rows(pending_rows);
+                    anyhow::bail!("injected custom message conversion failed");
+                }
+            }
+        }
+        if let Err(error) = self
+            .agent
             .prompt(uh_agent::agent::AgentPromptInput::Messages(prompt_messages))
-            .await?;
+            .await
+        {
+            self.requeue_next_turn_rows(pending_rows);
+            return Err(error);
+        }
         Ok(PromptOutcome::Prompt)
     }
 
@@ -107,7 +138,8 @@ impl AgentSession {
         // A normal turn first clears any side lane left by a `/btw`, so the
         // side question never rides the main context.
         self.side_cleanup().await;
-        self.prompt_with_images_inner(text, images, options).await
+        self.prompt_with_images_inner(text, images, options, false)
+            .await
     }
 
     /// A side question (`/btw`): the agent answers it, but the turn leaves the
@@ -125,8 +157,36 @@ impl AgentSession {
         images: Vec<uh_agent::types::ImageContent>,
         options: PromptOptions,
     ) -> anyhow::Result<PromptOutcome> {
+        // The busy check comes BEFORE `side_enter`: entering the side
+        // lane mutes persistence and records a truncation mark, so a
+        // side prompt admitted as a queued follow-up of a busy main turn
+        // would leave the lane suppressed while the main turn appends
+        // its rows past the mark — and the next cleanup would
+        // truncate those main-turn rows out of the live context (and
+        // they were never persisted). When busy, the inner admission
+        // applies its normal streaming behavior and no side lane is
+        // entered; the question then runs (and persists) as an ordinary
+        // follow-up instead of being silently muted.
+        if self.agent.is_streaming().await {
+            return self
+                .prompt_with_images_inner(text, images, options, false)
+                .await;
+        }
         self.side_enter().await;
-        self.prompt_with_images_inner(text, images, options).await
+        let result = self
+            .prompt_with_images_inner(text, images, options, true)
+            .await;
+        match &result {
+            // Admitted as a side turn: the lane stays in place while it
+            // streams; the next normal/injected prompt cleans it up.
+            Ok(PromptOutcome::Prompt) => result,
+            // A session command or a refused admission never ran a side
+            // turn, so nothing may stay muted or marked.
+            _ => {
+                self.side_cleanup().await;
+                result
+            }
+        }
     }
 
     /// Mute persistence and mark where the live context stands, so the side
@@ -168,6 +228,7 @@ impl AgentSession {
         text: &str,
         images: Vec<uh_agent::types::ImageContent>,
         options: PromptOptions,
+        side: bool,
     ) -> anyhow::Result<PromptOutcome> {
         // TS `_finishSubmissionNormalization` order: skill commands expand
         // first (`/skill:<name>` into its `<skill>` block), prompt templates
@@ -193,6 +254,17 @@ impl AgentSession {
                 "Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message."
             );
         }
+        if busy && side {
+            // A side lane is already entered (or about to be queued):
+            // a side question must never join the running main turn as
+            // a steer/follow-up, because the lane's suppression and
+            // truncation mark would then cover the main turn's rows.
+            // This re-check closes the race between `side_prompt`'s
+            // busy check and the admission decision here.
+            anyhow::bail!(
+                "Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message."
+            );
+        }
         // User messages persist through the loop's `message_end` event (the
         // persistence subscription in `from_session_arc`), matching the TS
         // reference: `_processAgentEvent` is the only appendMessage path for
@@ -212,14 +284,30 @@ impl AgentSession {
             // with the actionable refusal, never silently downgrading the
             // images to placeholders.
             self.apply_image_model_routing(&images).await?;
-            // The turn's prompt messages (TS preparedMessages).
-            let mut prompt_messages = self.take_next_turn_rows().await;
+            // The turn's prompt messages (TS preparedMessages). The
+            // pending rows stay in hand until the prompt is admitted:
+            // if `agent.prompt` refuses (a concurrent admission won the
+            // run slot), they are requeued at the front — draining
+            // them unconditionally here used to lose boot/restore rows
+            // on exactly that failure.
+            let pending_rows = self.take_next_turn_custom_rows();
+            let mut prompt_messages = Vec::with_capacity(pending_rows.len() + 1);
+            for row in &pending_rows {
+                match session_message_to_loop(&SessionAgentMessage::Custom(row.clone())) {
+                    Some(message) => prompt_messages.push(message),
+                    None => tracing::warn!(
+                        custom_type = %row.custom_type,
+                        "pending next-turn row does not convert to a loop message; dropping it"
+                    ),
+                }
+            }
             prompt_messages.push(user_prompt_message(&normalized, &images));
             if let Err(error) = self
                 .agent
                 .prompt(uh_agent::agent::AgentPromptInput::Messages(prompt_messages))
                 .await
             {
+                self.requeue_next_turn_rows(pending_rows);
                 // A concurrent admission won the agent's run slot: this
                 // prompt never started, so its route must not survive. The
                 // unwind only happens while NO run streams - the winner's
@@ -316,17 +404,53 @@ impl AgentSession {
 
     /// Drain the queued next-turn rows (TS `_takePendingNextTurnMessages`):
     /// the admitting turn owns them; an empty take leaves nothing for later
-    /// turns.
+    /// turns. Admission paths that can still fail after draining use
+    /// [`Self::take_next_turn_custom_rows`] / [`Self::requeue_next_turn_rows`]
+    /// instead, so a refused prompt hands its pending rows back.
     pub fn take_next_turn_rows(
         &self,
     ) -> impl std::future::Future<Output = Vec<uh_agent::types::AgentMessage>> {
+        let rows = self.take_next_turn_custom_rows();
         std::future::ready(
-            self.pending_next_turn_rows
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .drain(..)
-                .filter_map(|row| session_message_to_loop(&SessionAgentMessage::Custom(row)))
+            rows.iter()
+                .filter_map(|row| {
+                    let converted =
+                        session_message_to_loop(&SessionAgentMessage::Custom(row.clone()));
+                    if converted.is_none() {
+                        tracing::warn!(
+                            custom_type = %row.custom_type,
+                            "pending next-turn row does not convert to a loop message; dropping it"
+                        );
+                    }
+                    converted
+                })
                 .collect(),
         )
+    }
+
+    /// Drain the queued pending custom rows without converting them, so
+    /// the caller can hand them back verbatim if admission then fails.
+    fn take_next_turn_custom_rows(&self) -> Vec<uh_types::session::CustomMessage> {
+        self.pending_next_turn_rows
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .drain(..)
+            .collect()
+    }
+
+    /// Put rows drained for a failed admission back at the FRONT of the
+    /// pending queue (they are older than anything queued meanwhile), so
+    /// the next admitted turn still carries them.
+    fn requeue_next_turn_rows(&self, rows: Vec<uh_types::session::CustomMessage>) {
+        if rows.is_empty() {
+            return;
+        }
+        let mut pending = self
+            .pending_next_turn_rows
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut restored = rows;
+        restored.extend(pending.drain(..));
+        *pending = restored;
     }
 }
