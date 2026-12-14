@@ -119,8 +119,13 @@ pub fn substitute_args(content: &str, args: &[String]) -> String {
             }
             let number: String = bytes[i + 1..j].iter().collect();
             let index: usize = number.parse().unwrap_or(0);
-            if let Some(value) = args.get(index.saturating_sub(1)) {
-                out.push_str(value);
+            // $0 names the command itself, not an argument: like a missing
+            // positional it expands to nothing. (Previously the saturating
+            // subtraction mapped $0 onto args[0], the first argument.)
+            if index > 0 {
+                if let Some(value) = args.get(index - 1) {
+                    out.push_str(value);
+                }
             }
             i = j;
             continue;
@@ -339,6 +344,8 @@ mod tests {
         assert_eq!(substitute_args("${@:2:1}", &args), "two");
         assert_eq!(substitute_args("${@:9}", &args), "");
         assert_eq!(substitute_args("$5", &args), "");
+        assert_eq!(substitute_args("$0", &args), "");
+        assert_eq!(substitute_args("$0/$1", &args), "/one");
         assert_eq!(substitute_args("plain text", &args), "plain text");
         // TS regex greedily matches $10 as positional 10 (missing -> empty).
         assert_eq!(substitute_args("cost is $10", &args), "cost is ");
