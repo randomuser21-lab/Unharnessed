@@ -36,6 +36,32 @@ pub const DEFAULT_WAIT_FOR_TIMEOUT_MS: u64 = 300_000;
 /// at the full capture, so a long cell result cannot flood the model context.
 pub const MAX_TOOL_OUTPUT_CHARS: usize = 20_000;
 
+/// A single-quoted Python string literal for `value` (the read-back hint
+/// in a truncation note): backslashes, apostrophes and control characters
+/// are escaped so a path containing `'` or `\` cannot break out of the
+/// literal and inject Python when a model copies the snippet into a cell.
+/// Ordinary paths render byte-for-byte as before (`'/tmp/x.out'`).
+#[must_use]
+pub fn python_string_literal(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('\'');
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\'' => out.push_str("\\'"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => {
+                let _ = write!(out, "\\x{:02x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('\'');
+    out
+}
+
 /// Truncate a tool's captured output for the model context.
 ///
 /// Up to [`MAX_TOOL_OUTPUT_CHARS`] characters pass through unchanged. Beyond
@@ -75,11 +101,11 @@ pub fn truncate_tool_output(
                 out,
                 "
 
-[... {omitted_chars} chars omitted (total {total_bytes} bytes); full output at: {} — read it with: print(open('{}', encoding='utf-8').read()) ...]
+[... {omitted_chars} chars omitted (total {total_bytes} bytes); full output at: {} — read it with: print(open({}, encoding='utf-8').read()) ...]
 
 ",
                 path.display(),
-                path.display(),
+                python_string_literal(&path.display().to_string()),
             );
         }
         None => {
@@ -390,5 +416,33 @@ mod tests {
         assert!(!registry.any_running());
         assert_eq!(registry.take_notices().len(), 1);
         assert!(registry.take_notices().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod python_literal_tests {
+    use super::python_string_literal;
+
+    #[test]
+    fn python_literal_escapes_apostrophe_backslash_and_controls() {
+        // Failure list: "injection python via chemin non echappe dans
+        // print(open('{path}'))" \u{2014} an apostrophe/backslash in the
+        // path must not break the literal or inject Python.
+        assert_eq!(python_string_literal("/tmp/plain.out"), "'/tmp/plain.out'");
+        assert_eq!(python_string_literal("/tmp/it's.out"), "'/tmp/it\\'s.out'");
+        assert_eq!(python_string_literal("/tmp/a\\b.out"), "'/tmp/a\\\\b.out'");
+        assert_eq!(python_string_literal("a\nb"), "'a\\nb'");
+        assert_eq!(python_string_literal("a\u{1}b"), "'a\\x01b'");
+    }
+
+    #[test]
+    fn truncation_note_keeps_python_snippet_valid_for_apostrophe_path() {
+        let text = "x".repeat(25_000);
+        let out =
+            super::truncate_tool_output(&text, Some(std::path::Path::new("/tmp/it's.out")), 25_000);
+        assert!(
+            out.contains("print(open('/tmp/it\\'s.out', encoding='utf-8').read())"),
+            "{out}"
+        );
     }
 }
