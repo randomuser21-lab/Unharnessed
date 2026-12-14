@@ -109,24 +109,30 @@ impl std::fmt::Debug for ProviderTarget {
 /// failover). The slot is `None` only before the host sets the build-time
 /// target; the adapter never runs before that.
 ///
-/// # Panics
+/// # Errors
 ///
-/// Panics at stream time if the provider target lock is poisoned, or if the
-/// target slot was never set before the first stream.
+/// Yields a typed stream error (never a panic) when the target slot was
+/// never set before the first stream; a poisoned target lock is recovered
+/// with `into_inner`, the pattern used across the session engine.
 pub fn switchable_stream_fn(target: Arc<std::sync::RwLock<Option<ProviderTarget>>>) -> StreamFn {
     Arc::new(
         move |_requested: AgentModel, context: LlmContext, options: StreamRequestOptions| {
-            let ProviderTarget {
-                api_key,
-                model,
-                service_tier,
-                headers,
-            } = target
+            let target = target
                 .read()
-                .expect("provider target lock")
-                .clone()
-                .expect("provider target set before the first stream");
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
             Box::pin(async move {
+                let Some(ProviderTarget {
+                    api_key,
+                    model,
+                    service_tier,
+                    headers,
+                }) = target
+                else {
+                    return Err(anyhow::anyhow!(
+                        "provider target not set before the first stream"
+                    ));
+                };
                 stream_once(&model, api_key, service_tier, headers, context, options)
             })
         },
@@ -323,7 +329,9 @@ impl ModelStream for PumpedStream {
         &mut self,
     ) -> uh_agent::BoxFut<'_, anyhow::Result<uh_agent::types::AssistantMessage>> {
         Box::pin(async move {
-            let mut stream = self.stream.take().expect("result polled twice");
+            let Some(mut stream) = self.stream.take() else {
+                return Err(anyhow::anyhow!("stream result polled twice"));
+            };
             // Drain events the consumer did not read so the terminal result
             // (and the request_end log) settles.
             while stream.next_event().await.is_some() {}
