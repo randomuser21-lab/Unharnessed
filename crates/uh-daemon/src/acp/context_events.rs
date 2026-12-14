@@ -90,7 +90,14 @@ pub(super) async fn publish_context_notifications(
                 }
             }
         };
-        producer.publish_engine_event(&event, turn_id).await;
+        if !producer.publish_engine_event(&event, turn_id).await {
+            // The drain already took this event; a failed publish loses
+            // it. Log it instead of silently dropping a drained event.
+            tracing::warn!(
+                event = "context_notification_lost",
+                "a drained context notification could not be published"
+            );
+        }
     }
 }
 

@@ -77,9 +77,15 @@ impl UsageReporter {
                 ..Default::default()
             }),
         };
-        self.producer
+        let delivered = self
+            .producer
             .publish(&update, 0, UnharnessedEventPhase::Event, None)
             .await;
-        *last = Some(report);
+        // Only remember what was delivered: recording a dropped frame
+        // (full/closed queue) would suppress every later identical
+        // report forever.
+        if delivered {
+            *last = Some(report);
+        }
     }
 }
