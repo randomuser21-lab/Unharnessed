@@ -34,6 +34,24 @@ pub(super) struct NudgeView {
 /// The addressable rows of a served context with their persisted refs, the
 /// anchored estimate over them, and the compressible head (everything outside
 /// the recent-keep tail) as one oldest-first span.
+/// Per-block masked token weights of a served context: what each active
+/// block's hidden rows weigh, grouped by block id (sorted for determinism).
+/// The fold-after-anchor correction
+/// ([`compaction::estimate_tokens_with_fold_savings`]) consumes this: a
+/// fold line served after the last-usage anchor hid rows the anchor still
+/// counts, so its saving must be subtracted — per fold line, never all
+/// blocks at once (pre-anchor folds are already in the measured prompt).
+pub(super) fn masked_tokens_by_block(
+    context: &crate::session::SessionContext,
+) -> Vec<(String, u64)> {
+    let mut by_block: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
+    for row in &context.folded {
+        let entry = by_block.entry(row.block_id.clone()).or_insert(0);
+        *entry = entry.saturating_add(compaction::estimate_tokens(&row.message));
+    }
+    by_block.into_iter().collect()
+}
+
 pub(super) fn nudge_view(context: &crate::session::SessionContext, keep_recent: u64) -> NudgeView {
     // TWO accumulators, because the nudge needs two different sets: the
     // estimate covers EVERY served line (a `<context-fold>` line and a
@@ -56,7 +74,9 @@ pub(super) fn nudge_view(context: &crate::session::SessionContext, keep_recent: 
             refs.push((reference, tokens));
         }
     }
-    let estimate_tokens = compaction::estimate_context_tokens(&messages).tokens;
+    let masked = masked_tokens_by_block(context);
+    let estimate_tokens =
+        compaction::estimate_tokens_with_fold_savings(&messages, &masked).tokens;
     // The journal seed: the served order carries the forced request row and
     // the fold lines, so the two facts a resumed session must not forget are
     // both recoverable from the context itself.
@@ -75,7 +95,8 @@ pub(super) fn nudge_view(context: &crate::session::SessionContext, keep_recent: 
     }
     let journaled_forced = request_at.map(|index| {
         (
-            compaction::estimate_context_tokens(&context.messages[..index]).tokens,
+            compaction::estimate_tokens_with_fold_savings(&context.messages[..index], &masked)
+                .tokens,
             folded_after,
         )
     });
@@ -373,12 +394,27 @@ pub(crate) fn rebuilt_loop_messages_typed(rebuilt: Vec<SessionAgentMessage>) -> 
 /// kept tail after the last compaction, [`compaction::post_compaction_tokens`]),
 /// not the pre-compaction `tokensBefore` peak; the whole context when the
 /// session has never compacted. Growth is measured against that baseline so
-/// the arm is reachable before the 0.95 backstop in [`threshold_due`], which
+/// the arm is reachable before the 0.95 backstop in [`threshold_due_with_masked`], which
 /// stays as the net. Respects `settings.enabled` like the threshold arm.
+// Kept for the early-growth test battery (production arms call the
+// fold-corrected variant directly).
+#[allow(dead_code)]
 pub(super) fn early_growth_due(
     messages: &[AgentMessage],
     model: &uh_types::ai::Model,
     settings: &compaction::CompactionSettings,
+) -> bool {
+    early_growth_due_with_masked(messages, model, settings, &[])
+}
+
+/// [`early_growth_due`] with the fold-after-anchor correction: a fold
+/// served after the anchor usage lowers the measured context, so growth
+/// is measured on what the next request will actually serve.
+pub(super) fn early_growth_due_with_masked(
+    messages: &[AgentMessage],
+    model: &uh_types::ai::Model,
+    settings: &compaction::CompactionSettings,
+    masked_tokens_by_block: &[(String, u64)],
 ) -> bool {
     if !settings.enabled || model.context_window == 0 {
         return false;
@@ -389,7 +425,9 @@ pub(super) fn early_growth_due(
         .iter()
         .filter_map(threshold_session_message)
         .collect();
-    let Some(context_tokens) = compaction::measured_context_tokens(&messages) else {
+    let Some(context_tokens) =
+        compaction::measured_context_tokens_with_fold_savings(&messages, masked_tokens_by_block)
+    else {
         return false;
     };
     let ratio = context_tokens as f64 / model.context_window as f64;
@@ -402,13 +440,16 @@ pub(super) fn early_growth_due(
     growth >= compaction::compact_growth_floor(model.context_window)
 }
 
-/// The threshold decision over loop messages: the context against the
-/// model's window with its request output budget.
-pub(super) fn threshold_due(
+/// The threshold decision over loop messages, with the fold-after-anchor
+/// correction (see [`early_growth_due_with_masked`]): without it a successful fold is
+/// invisible to the threshold until the next reply re-measures, and the
+/// arm fires a spurious base compaction over the pre-fold size.
+pub(super) fn threshold_due_with_masked(
     messages: &[AgentMessage],
     model: &uh_types::ai::Model,
     thinking_level: uh_agent::types::ThinkingLevel,
     settings: &compaction::CompactionSettings,
+    masked_tokens_by_block: &[(String, u64)],
 ) -> bool {
     // The live loop context in session shape, converted field by field
     // instead of serializing every message to `Value` twice per check.
@@ -416,8 +457,9 @@ pub(super) fn threshold_due(
         .iter()
         .filter_map(threshold_session_message)
         .collect();
-    compaction::threshold_compaction_due(
+    compaction::threshold_compaction_due_with_fold_savings(
         &messages,
+        masked_tokens_by_block,
         model.context_window,
         // The live thinking level decides whether the request folds a
         // thinking budget on top of the base output budget.

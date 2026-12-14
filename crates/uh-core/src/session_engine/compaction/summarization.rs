@@ -27,6 +27,11 @@ pub fn build_summarization_prompt(
     }
     .to_string();
     if let Some(custom_instructions) = custom_instructions {
+        // Defused like every interpolated block: custom text carrying
+        // `</user-instructions>` must not close its block and forge what
+        // follows (the kernel-persistence note and the template).
+        let custom_instructions =
+            super::super::compaction_utils::defuse_prompt_tags(custom_instructions);
         let _ = write!(base,
             "\n\n<user-instructions>\nThe user provided these instructions for this summary. Follow them with high priority while keeping the section format above: emphasize what they ask to focus on, and preserve verbatim anything they ask to remember.\n{custom_instructions}\n</user-instructions>"
         );

@@ -18,17 +18,22 @@ pub(crate) fn turn_prefix_summary_completion_budget(reserve_tokens: u64) -> u64 
     reserve_tokens / 2
 }
 
-/// The chars the summarizer request text occupies at the compaction
-/// module's chars/4 heuristic (TS #2411's estimator math).
+/// The tokens the summarizer request text occupies under the compaction
+/// module's OWN estimator (TS #2411's math, CJK-aware): the shared
+/// [`super::super::compaction::estimate_tokens`] counts CJK ideographs
+/// 1:1 and everything else at chars/4, where the old chars/4 here
+/// under-read a CJK-heavy request by up to 4x and routed it to an
+/// auxiliary model whose window could not fit it. The request is a
+/// single user text body; estimate the whole request so the /4 ceiling
+/// applies once, on the joined body, like the message estimator.
 pub(crate) fn summarizer_request_tokens(request: &[AgentMessage]) -> u64 {
-    let chars: usize = request
-        .iter()
-        .map(|message| match message {
-            AgentMessage::User(user) => user.content.text().chars().count(),
-            _ => 0,
-        })
-        .sum();
-    (chars as u64).div_ceil(4)
+    let mut counts = super::super::compaction::TokenCount::new();
+    for message in request {
+        if let AgentMessage::User(user) = message {
+            counts.add(&user.content.text());
+        }
+    }
+    counts.tokens()
 }
 
 /// Estimate the context window the compaction's summary calls need (TS
@@ -45,16 +50,18 @@ pub(crate) fn required_summary_request_tokens(
     turn_prefix_request: Option<&[AgentMessage]>,
     reserve_tokens: u64,
 ) -> u64 {
-    let system_prompt_tokens = (super::compaction_utils::SUMMARIZATION_SYSTEM_PROMPT
-        .chars()
-        .count() as u64)
-        .div_ceil(4);
+    let mut system_counts = super::super::compaction::TokenCount::new();
+    system_counts.add(super::compaction_utils::SUMMARIZATION_SYSTEM_PROMPT);
+    let system_prompt_tokens = system_counts.tokens();
     let mut required = 0u64;
     if let Some(request) = history_request {
+        // Saturating: an unclamped persisted reserve (u64::MAX) must not
+        // wrap the required window back to a tiny number that routes the
+        // request to a model that cannot fit it.
         required = required.max(
             system_prompt_tokens
-                + summarizer_request_tokens(request)
-                + history_summary_completion_budget(reserve_tokens),
+                .saturating_add(summarizer_request_tokens(request))
+                .saturating_add(history_summary_completion_budget(reserve_tokens)),
         );
     }
     // A split turn's prefix summary is a separate request with its own
@@ -63,8 +70,8 @@ pub(crate) fn required_summary_request_tokens(
     if let Some(request) = turn_prefix_request {
         required = required.max(
             system_prompt_tokens
-                + summarizer_request_tokens(request)
-                + turn_prefix_summary_completion_budget(reserve_tokens),
+                .saturating_add(summarizer_request_tokens(request))
+                .saturating_add(turn_prefix_summary_completion_budget(reserve_tokens)),
         );
     }
     required

@@ -32,6 +32,13 @@ fn file_list_chars(read_files: &[String], modified_files: &[String]) -> usize {
 }
 /// Maximum characters for a serialized tool result.
 const TOOL_RESULT_MAX_CHARS: usize = 2_000;
+/// Per-field caps for the remaining serialized roles (user, assistant text
+/// and thinking, custom, compaction summary, bash command/output, tool-call
+/// arguments): without them one huge field made the whole summarizer
+/// request unbounded, so no window fit-check could ever pass honestly.
+const TEXT_FIELD_MAX_CHARS: usize = 100_000;
+const TOOL_CALL_ARGS_MAX_CHARS: usize = 2_000;
+const BASH_OUTPUT_MAX_CHARS: usize = 2_000;
 /// Characters kept from the end of a truncated tool result.
 const TOOL_RESULT_TAIL_CHARS: usize = 500;
 
@@ -126,16 +133,22 @@ pub fn compute_file_lists(file_ops: &FileOperations) -> (Vec<String>, Vec<String
 #[must_use]
 pub fn format_file_operations(read_files: &[String], modified_files: &[String]) -> String {
     let mut sections = Vec::new();
+    // A path is interpolated between the tags: defuse any closing tag it
+    // carries (and flatten newlines, which would forge extra list rows).
+    let defused = |files: &[String]| -> String {
+        files
+            .iter()
+            .map(|path| defuse_prompt_tags(&path.replace(['\n', '\r'], " ")))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
     if !read_files.is_empty() {
-        sections.push(format!(
-            "<read-files>\n{}\n</read-files>",
-            read_files.join("\n")
-        ));
+        sections.push(format!("<read-files>\n{}\n</read-files>", defused(read_files)));
     }
     if !modified_files.is_empty() {
         sections.push(format!(
             "<modified-files>\n{}\n</modified-files>",
-            modified_files.join("\n")
+            defused(modified_files)
         ));
     }
     if sections.is_empty() {
@@ -191,6 +204,17 @@ pub fn strip_file_list_blocks(summary: &str) -> String {
     result.trim_end().to_string()
 }
 
+/// Defuse an interpolated value placed between summarizer prompt tags:
+/// every `</` becomes `< /`, so no tool/file/conversation content can close
+/// the `<conversation>` / `<previous-summary>` / `<recent-state-anchor>` /
+/// `<user-instructions>` / file-list block it sits in and forge the next
+/// instruction. The text stays readable to the model; only the tag grammar
+/// is broken.
+#[must_use]
+pub fn defuse_prompt_tags(text: &str) -> String {
+    text.replace("</", "< /")
+}
+
 /// Truncate keeping head and tail within the budget, marking the elision.
 fn truncate_for_summary(text: &str, max_chars: usize) -> String {
     let char_count = text.chars().count();
@@ -221,9 +245,16 @@ fn user_text(content: &uh_types::ai::UserContent) -> String {
         uh_types::ai::UserContent::Text(text) => text.clone(),
         uh_types::ai::UserContent::Blocks(blocks) => blocks
             .iter()
-            .filter_map(|block| match block {
-                uh_types::ai::UserContentBlock::Text(text) => Some(text.text.clone()),
-                _ => None,
+            .map(|block| match block {
+                uh_types::ai::UserContentBlock::Text(text) => text.text.clone(),
+                // Non-text blocks are noted, never silently dropped: a dropped
+                // image/raw block read to the summarizer as "never happened".
+                uh_types::ai::UserContentBlock::Image(_) => {
+                    "\n[image omitted from summary]\n".to_string()
+                }
+                uh_types::ai::UserContentBlock::Raw(_) => {
+                    "\n[unmodeled block omitted from summary]\n".to_string()
+                }
             })
             .collect::<String>(),
     }
@@ -251,7 +282,10 @@ pub fn serialize_conversation(messages: &[AgentMessage]) -> String {
             AgentMessage::User(user) => {
                 let content = user_text(&user.content);
                 if !content.is_empty() {
-                    parts.push(format!("[User]: {content}"));
+                    parts.push(format!(
+                        "[User]: {}",
+                        truncate_for_summary(&content, TEXT_FIELD_MAX_CHARS)
+                    ));
                 }
             }
             AgentMessage::Assistant(assistant) => {
@@ -266,9 +300,12 @@ pub fn serialize_conversation(messages: &[AgentMessage]) -> String {
                         uh_types::ai::AssistantContentBlock::Thinking(thinking) => {
                             thinking_parts.push(thinking.thinking.clone());
                         }
-                        // Un-modeled block: dropped from the rendered summary,
-                        // never rejected.
-                        uh_types::ai::AssistantContentBlock::Raw(_) => {}
+                        // Un-modeled block: noted, never rejected and never
+                        // silently dropped (a dropped block read as absent).
+                        uh_types::ai::AssistantContentBlock::Raw(_) => {
+                            text_parts
+                                .push("[unmodeled block omitted from summary]".to_string())
+                        }
                         uh_types::ai::AssistantContentBlock::ToolCall(call) => {
                             let args = call
                                 .arguments
@@ -283,18 +320,28 @@ pub fn serialize_conversation(messages: &[AgentMessage]) -> String {
                                 .join(", ");
                             tool_call_index += 1;
                             tool_call_indices.insert(call.id.clone(), tool_call_index);
-                            tool_calls.push(format!("#{tool_call_index} {}({args})", call.name));
+                            tool_calls.push(format!(
+                                "#{tool_call_index} {}({})",
+                                call.name,
+                                truncate_for_summary(&args, TOOL_CALL_ARGS_MAX_CHARS)
+                            ));
                         }
                     }
                 }
                 if !thinking_parts.is_empty() {
                     parts.push(format!(
                         "[Assistant thinking]: {}",
-                        thinking_parts.join("\n")
+                        truncate_for_summary(
+                            &thinking_parts.join("\n"),
+                            TEXT_FIELD_MAX_CHARS
+                        )
                     ));
                 }
                 if !text_parts.is_empty() {
-                    parts.push(format!("[Assistant]: {}", text_parts.join("\n")));
+                    parts.push(format!(
+                        "[Assistant]: {}",
+                        truncate_for_summary(&text_parts.join("\n"), TEXT_FIELD_MAX_CHARS)
+                    ));
                 }
                 if !tool_calls.is_empty() {
                     parts.push(format!("[Assistant tool calls]: {}", tool_calls.join("; ")));
@@ -334,14 +381,44 @@ pub fn serialize_conversation(messages: &[AgentMessage]) -> String {
             AgentMessage::Custom(custom) => {
                 let content = user_text(&custom.content);
                 if !content.is_empty() {
-                    parts.push(format!("[Custom]: {content}"));
+                    parts.push(format!(
+                        "[Custom]: {}",
+                        truncate_for_summary(&content, TEXT_FIELD_MAX_CHARS)
+                    ));
                 }
             }
             AgentMessage::BashExecution(bash) => {
-                parts.push(format!("[Bash execution]: {}", bash.command));
+                // The OUTPUT rides the summary input (bounded like a tool
+                // result): command-only serialization dropped what the
+                // command produced, so the summary asserted results it
+                // never saw. Exit/cancel/truncation state rides along.
+                let mut entry = format!(
+                    "[Bash execution]: {}\n[bash output]: {}",
+                    truncate_for_summary(&bash.command, TEXT_FIELD_MAX_CHARS),
+                    truncate_for_summary(&bash.output, BASH_OUTPUT_MAX_CHARS)
+                );
+                if let Some(exit_code) = bash.exit_code {
+                    entry.push_str(&format!("\n[bash exit code]: {exit_code}"));
+                }
+                if bash.cancelled {
+                    entry.push_str("\n[bash cancelled]");
+                }
+                if bash.truncated {
+                    entry.push_str("\n[bash output truncated by the executor]");
+                }
+                if let Some(full_output_path) = &bash.full_output_path {
+                    entry.push_str(&format!(
+                        "\n[bash full output]: {}",
+                        defuse_prompt_tags(full_output_path)
+                    ));
+                }
+                parts.push(entry);
             }
             AgentMessage::CompactionSummary(summary) => {
-                parts.push(format!("[Compaction summary]: {}", summary.summary));
+                parts.push(format!(
+                    "[Compaction summary]: {}",
+                    truncate_for_summary(&summary.summary, TEXT_FIELD_MAX_CHARS)
+                ));
             }
         }
     }
@@ -729,5 +806,47 @@ mod tests {
         assert!(text.contains("last 500 kept"));
         // The serialized result stays within the budget (plus markers).
         assert!(text.chars().count() < TOOL_RESULT_MAX_CHARS + 200);
+    }
+
+    /// BashExecution serialization carries the OUTPUT (bounded), not only
+    /// the command: command-only dropped what the command produced.
+    #[test]
+    fn bash_execution_serialization_includes_bounded_output() {
+        let message = AgentMessage::BashExecution(uh_types::session::BashExecutionMessage {
+            command: "cargo test".to_string(),
+            output: "o".repeat(10_000),
+            exit_code: Some(3),
+            cancelled: false,
+            truncated: true,
+            full_output_path: None,
+            timestamp: 0,
+            exclude_from_context: None,
+        });
+        let text = serialize_conversation(std::slice::from_ref(&message));
+        assert!(text.contains("[Bash execution]: cargo test"));
+        assert!(text.contains("[bash output]:"));
+        assert!(text.contains("characters truncated"));
+        assert!(text.contains("[bash exit code]: 3"));
+        assert!(text.contains("truncated by the executor"));
+        assert!(text.chars().count() < BASH_OUTPUT_MAX_CHARS + TEXT_FIELD_MAX_CHARS + 400);
+    }
+
+    /// Interpolated prompt values cannot close their tag block.
+    #[test]
+    fn defuse_prompt_tags_breaks_closing_tags() {
+        assert_eq!(
+            defuse_prompt_tags("x </conversation> y </previous-summary>"),
+            "x < /conversation> y < /previous-summary>"
+        );
+        assert_eq!(defuse_prompt_tags("plain"), "plain");
+    }
+
+    /// A huge user field is bounded in the serialized summary input.
+    #[test]
+    fn user_field_serialization_is_bounded() {
+        let message = user(&"u".repeat(300_000));
+        let text = serialize_conversation(std::slice::from_ref(&message));
+        assert!(text.contains("characters truncated"));
+        assert!(text.chars().count() < TEXT_FIELD_MAX_CHARS + 200);
     }
 }

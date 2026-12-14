@@ -115,13 +115,27 @@ pub fn preset_budgets(preset: crate::settings::CompactionPreset) -> (u64, u64) {
 /// two budgets, and each knob the user set explicitly wins over it (left to
 /// right, independently — setting the tail must not discard the preset's
 /// reserve).
+/// The largest reserve / kept-tail budget a persisted setting may name:
+/// above any single model's window today, below the range where budget
+/// arithmetic (0.8x reserve + request estimate) can overflow. An unclamped
+/// persisted `u64::MAX` reserve turned every summarizer budget into a
+/// provider-rejected absurdity and the threshold headroom into a saturating
+/// subtraction to zero.
+pub const MAX_BUDGET_TOKENS: u64 = 1_048_576;
+
 #[must_use]
 pub fn resolve_settings(raw: &crate::settings::CompactionSettings) -> CompactionSettings {
     let (preset_reserve, preset_keep_recent) = preset_budgets(raw.preset.unwrap_or_default());
     CompactionSettings {
         enabled: raw.enabled.unwrap_or(true),
-        reserve_tokens: raw.reserve_tokens.unwrap_or(preset_reserve),
-        keep_recent_tokens: raw.keep_recent_tokens.unwrap_or(preset_keep_recent),
+        reserve_tokens: raw
+            .reserve_tokens
+            .unwrap_or(preset_reserve)
+            .min(MAX_BUDGET_TOKENS),
+        keep_recent_tokens: raw
+            .keep_recent_tokens
+            .unwrap_or(preset_keep_recent)
+            .min(MAX_BUDGET_TOKENS),
     }
 }
 
@@ -138,8 +152,9 @@ mod tokens;
 
 pub use cut_points::{cut_point_at_or_before, find_cut_point, CutPointResult};
 pub use estimate::{
-    estimate_context_tokens, measured_context_tokens, post_compaction_tokens,
-    threshold_compaction_due, ContextTokensEstimate,
+    estimate_context_tokens, estimate_tokens_with_fold_savings, measured_context_tokens,
+    measured_context_tokens_with_fold_savings, post_compaction_tokens, threshold_compaction_due,
+    threshold_compaction_due_with_fold_savings, ContextTokensEstimate,
 };
 pub use summarization::{build_summarization_prompt, TURN_PREFIX_SUMMARIZATION_PROMPT};
 pub use thresholds::{compaction_threshold, output_reserve, should_compact};

@@ -26,7 +26,10 @@ pub use window::{AcpNotification, NotificationSink, WindowCredit};
 // The typed loop/session conversion pair is also reached through this
 // path by `compact_session::acp` and `session_commands`.
 pub(crate) use helpers::rebuilt_loop_messages_typed;
-use helpers::{compaction_summary_timestamp, early_growth_due, threshold_due};
+use helpers::{
+    compaction_summary_timestamp, early_growth_due_with_masked, masked_tokens_by_block,
+    threshold_due_with_masked,
+};
 use nudge::ForcingPolicy;
 
 /// How many completed model turns the IN-RUN compaction boundary skips between
@@ -190,16 +193,35 @@ impl AgentSession {
         // The thinking level is read without cloning the transcript too.
         let thinking_level = self.agent.thinking_level().await;
         let settings = self.compaction_settings();
+        // The masked weights the fold-after-anchor correction needs: read
+        // from the session context (the loop messages carry the fold
+        // lines but not the rows they hide).
+        let masked = {
+            let session = self.session.lock().await;
+            let context = session.active_context();
+            masked_tokens_by_block(&context)
+        };
         let mut due = false;
         self.agent
             .mutate_messages(|messages| {
                 // The 0.95 backstop (combined input+output ceiling included).
-                let threshold =
-                    threshold_due(messages.as_slice(), model, thinking_level, &settings);
+                let threshold = threshold_due_with_masked(
+                    messages.as_slice(),
+                    model,
+                    thinking_level,
+                    &settings,
+                    &masked,
+                );
                 // Early trigger: past COMPACT_TRIGGER_RATIO of the window AND
                 // grown by at least COMPACT_GROWTH_FLOOR_TOKENS since the last
                 // compaction. The 0.95 backstop above stays as the net.
-                let early = !threshold && early_growth_due(messages.as_slice(), model, &settings);
+                let early = !threshold
+                    && early_growth_due_with_masked(
+                        messages.as_slice(),
+                        model,
+                        &settings,
+                        &masked,
+                    );
                 due = nudge::automatic_arm_due(agent_driven, threshold, early);
             })
             .await;
@@ -614,8 +636,18 @@ impl AgentSession {
                     }
                 }
                 let thinking_level = agent.thinking_level().await;
-                let due =
-                    threshold_due(&context.context.messages, &model, thinking_level, &settings);
+                let masked = {
+                    let session = in_run_session.lock().await;
+                    let session_context = session.active_context();
+                    masked_tokens_by_block(&session_context)
+                };
+                let due = threshold_due_with_masked(
+                    &context.context.messages,
+                    &model,
+                    thinking_level,
+                    &settings,
+                    &masked,
+                );
                 stopped.store(due, Ordering::SeqCst);
                 Ok(due)
             })
@@ -671,7 +703,10 @@ impl AgentSession {
         let (cost, (cache_reusable, cache_reused, cache_saved)) = session.branch_usage_totals();
         let averages = self.timing_stats.snapshot();
         compaction::SessionUsage {
-            tokens: compaction::measured_context_tokens(&context.messages),
+            tokens: compaction::measured_context_tokens_with_fold_savings(
+                &context.messages,
+                &masked_tokens_by_block(&context),
+            ),
             context_window: model.context_window,
             compact_at,
             cost,
@@ -768,45 +803,80 @@ impl AgentSession {
             }),
         );
         let settings = self.compaction_settings();
-        let mut outcome = {
-            let mut session = self.session.lock().await;
-            let summary_delta = self
-                .compaction_summary_sink
-                .lock()
-                .expect("compaction summary sink lock")
-                .clone();
-            let options = crate::session_engine::compact_session::CompactOptions {
-                model: model.clone(),
-                api_key,
-                custom_instructions,
-                settings,
-                abort,
-                auxiliary: self.auxiliary_model.as_ref(),
-                summary_delta,
-            };
-            // The base harness engine: one history summary (update mode on the
-            // prior summary) plus the turn-prefix summary when the cut lands
-            // mid-turn, so nothing between the boundary and the kept tail is
-            // dropped unsummarized.
-            crate::session_engine::compact_session::execute_compaction(&mut session, options)
-                .await?
-        };
-        if matches!(outcome, CompactOutcome::Skipped(_)) {
-            compaction_trace::trace("compact.skipped", &serde_json::Value::Null);
-            return Ok(outcome);
-        }
-        // Rebuild the loop context from the post-compaction session.
-        let rebuilt = {
+        let summary_delta = self
+            .compaction_summary_sink
+            .lock()
+            .expect("compaction summary sink lock")
+            .clone();
+        // Snapshot under the lock, RELEASE it across the summarizer wire
+        // calls (the session mutex must not be held over LLM calls: every
+        // other surface — prompts, tools, ACP — stalls behind it), then
+        // re-acquire only for the short commit.
+        let snapshot = {
             let session = self.session.lock().await;
-            crate::session_engine::compact_session::rebuilt_context_after_compaction(&session)
+            crate::session_engine::compact_session::CompactionSnapshot::from_session(&session)
         };
-        let loop_messages = rebuilt_loop_messages_typed(rebuilt);
-        let rebuilt_message_count = loop_messages.len();
-        self.agent.set_messages(loop_messages).await;
-        compaction_trace::trace(
-            "compact.rebuilt_context",
-            &serde_json::json!({ "messages": rebuilt_message_count }),
-        );
+        let options = crate::session_engine::compact_session::CompactOptions {
+            model: model.clone(),
+            api_key,
+            custom_instructions,
+            settings,
+            abort,
+            auxiliary: self.auxiliary_model.as_ref(),
+            summary_delta,
+        };
+        // The base harness engine: one history summary (update mode on the
+        // prior summary) plus the turn-prefix summary when the cut lands
+        // mid-turn, so nothing between the boundary and the kept tail is
+        // dropped unsummarized.
+        let prepared =
+            crate::session_engine::compact_session::prepare_and_summarize(snapshot, options)
+                .await?;
+        let mut outcome = match prepared {
+            crate::session_engine::compact_session::PreparedOutcome::Skipped(message) => {
+                compaction_trace::trace("compact.skipped", &serde_json::Value::Null);
+                return Ok(CompactOutcome::Skipped(message));
+            }
+            crate::session_engine::compact_session::PreparedOutcome::Ready(prepared) => {
+                {
+                    let mut session = self.session.lock().await;
+                    crate::session_engine::compact_session::commit_compaction(
+                        &mut session,
+                        &prepared,
+                    )?;
+                }
+                CompactOutcome::Ran(Box::new(
+                    crate::session_engine::compact_session::CompactRun {
+                        result: prepared.result,
+                        entry: prepared.entry,
+                        duration_ms: prepared.duration_ms,
+                        ipython_state: None,
+                    },
+                ))
+            }
+        };
+        // Rebuild the loop context from the post-compaction session and
+        // install it ATOMICALLY under the session lock: the old
+        // snapshot-then-`set_messages` pair dropped the lock in between, so
+        // a concurrent append landing in that window was clobbered by the
+        // stale rebuilt list. `mutate_messages` replaces under the agent
+        // state lock; holding the session lock across it means no session
+        // append can interleave (the state lock itself is only ever held
+        // briefly and never waits on the session lock while held).
+        {
+            let session = self.session.lock().await;
+            let rebuilt =
+                crate::session_engine::compact_session::rebuilt_context_after_compaction(&session);
+            let loop_messages = rebuilt_loop_messages_typed(rebuilt);
+            let rebuilt_message_count = loop_messages.len();
+            self.agent
+                .mutate_messages(|messages| *messages = loop_messages)
+                .await;
+            compaction_trace::trace(
+                "compact.rebuilt_context",
+                &serde_json::json!({ "messages": rebuilt_message_count }),
+            );
+        }
         // A nudge queued before this compaction measured the context it just
         // replaced: its refs may no longer be served and its ranges may name
         // rows the summary absorbed. So does the crossing that armed it — the
@@ -942,7 +1012,16 @@ impl AgentSession {
         // just rewound AWAY from: its refs may no longer be served, and its
         // ranges may name rows that are gone. Drop it with the band it belonged
         // to; the next crossing re-arms it from the rebuilt context.
-        self.nudge.lock().await.pending = None;
+        {
+            let mut state = self.nudge.lock().await;
+            state.pending = None;
+            // The band too (contrast the old rewind, which cleared only the
+            // queued text): the crossing was measured on the context the
+            // user rewound away from, so the same band must be able to
+            // re-nudge from the rebuilt context instead of counting a band
+            // it never announced as served.
+            state.last_band = None;
+        }
         Ok(())
     }
 }
