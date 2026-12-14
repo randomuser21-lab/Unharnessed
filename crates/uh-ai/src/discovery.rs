@@ -21,6 +21,12 @@ use serde_json::Value;
 use uh_types::ai::{Model, ModelCost, ModelInput};
 use uh_types::JsNumber;
 
+/// Hard cap on a `/models` response body. Discovery reads the body before
+/// parsing, so the read is chunk-capped: a misbehaving endpoint must not
+/// stream an unbounded catalog into memory (the client's 15s timeout is
+/// the only other bound). 2 MiB is far beyond any real model catalog.
+const MAX_DISCOVERY_BODY_BYTES: usize = 2 * 1024 * 1024;
+
 /// The result of one discovery pass: the models the endpoint admitted, or
 /// the error that failed it.
 #[derive(Clone, Default)]
@@ -149,7 +155,11 @@ fn price_per_million(entry: &Value, key: &str) -> Option<f64> {
         Value::String(string) => string.trim().parse::<f64>().ok()?,
         _ => return None,
     };
-    per_token.is_finite().then_some(per_token * 1_000_000.0)
+    // Negative and non-finite prices are endpoint garbage, and a finite
+    // per-token price can still overflow to infinity per million tokens:
+    // reject all of them (the caller falls back to zero cost).
+    let per_million = per_token * 1_000_000.0;
+    (per_token >= 0.0 && per_million.is_finite()).then_some(per_million)
 }
 
 /// Input modalities from `architecture.input_modalities`: image support is
@@ -193,8 +203,81 @@ fn client() -> Result<&'static reqwest::Client, String> {
         .map_err(std::clone::Clone::clone)
 }
 
+/// The endpoint label for error messages: scheme + host (+ port) only.
+/// The full base URL is never embedded in an error -- it may carry
+/// `user:pass@` userinfo or a query-string key. An unparseable base URL
+/// yields a placeholder that echoes nothing.
+fn sanitized_endpoint(base_url: &str) -> String {
+    match reqwest::Url::parse(base_url) {
+        Ok(url) => match url.host_str() {
+            Some(host) => {
+                let host = if host.contains(':') {
+                    format!("[{host}]")
+                } else {
+                    host.to_string()
+                };
+                match url.port() {
+                    Some(port) => format!("{}://{host}:{port}", url.scheme()),
+                    None => format!("{}://{host}", url.scheme()),
+                }
+            }
+            None => "<invalid base_url>".to_string(),
+        },
+        Err(_) => "<invalid base_url>".to_string(),
+    }
+}
+
+/// Strip the raw request URL (and any userinfo in URLs the transport
+/// echoes) from error text, leaving the sanitized endpoint.
+fn sanitize_discovery_error(text: &str, raw_url: &str, endpoint: &str) -> String {
+    let replaced = if raw_url.is_empty() {
+        text.to_string()
+    } else {
+        text.replace(raw_url, endpoint)
+    };
+    let mut out = String::with_capacity(replaced.len());
+    let mut rest = &replaced[..];
+    while let Some(pos) = rest.find("://") {
+        let after = &rest[pos + 3..];
+        let authority_end = after
+            .find(|ch: char| ch == '/' || ch == '?' || ch == '#' || ch.is_whitespace() || ch == ')')
+            .unwrap_or(after.len());
+        let authority = &after[..authority_end];
+        out.push_str(&rest[..pos + 3]);
+        if let Some(at) = authority.rfind('@') {
+            out.push_str(&authority[at + 1..]);
+        } else {
+            out.push_str(authority);
+        }
+        rest = &after[authority_end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The headers a discovery request sends: the provider headers with auth
+/// resolved by the shared bearer rule (`apply_bearer_authorization`) --
+/// a configured `Authorization` never wins over the `Bearer` key here
+/// either, exactly as on the completion path.
+fn discovery_headers(
+    provider_headers: Option<&BTreeMap<String, String>>,
+    api_key: Option<&str>,
+) -> Vec<(String, String)> {
+    let mut headers: Vec<(String, String)> = provider_headers.map_or_else(Vec::new, |headers| {
+        headers
+            .iter()
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect()
+    });
+    let api_key = api_key.filter(|key| !key.trim().is_empty()).unwrap_or("");
+    crate::providers::openai_completions::apply_bearer_authorization(&mut headers, api_key);
+    headers
+}
+
 /// Fetch `{base_url}/models` and parse the catalog. Request auth mirrors
-/// the request-time resolution: the provider headers go first, then a
+/// the request-time resolution through the shared bearer rule (see
+/// `discovery_headers`). The key itself is never logged. The old text
+/// follows for reference of the previous (divergent) resolution:
 /// `Bearer` key unless the headers already carry one. The key itself is
 /// never logged.
 pub async fn discover_openai_models(
@@ -212,39 +295,108 @@ pub async fn discover_openai_models(
         Ok(client) => client,
         Err(error) => return failed(format!("Provider {provider}: {error}")),
     };
+    let endpoint = sanitized_endpoint(base_url);
     let mut request = client.get(&url);
-    let has_authorization = provider_headers.is_some_and(|headers| {
-        headers
-            .keys()
-            .any(|name| name.eq_ignore_ascii_case("authorization"))
-    });
-    if let Some(headers) = provider_headers {
-        for (name, value) in headers {
+    for (name, value) in discovery_headers(provider_headers, api_key) {
+        if name.eq_ignore_ascii_case("authorization") {
+            match reqwest::header::HeaderValue::from_str(&value) {
+                Ok(mut sensitive) => {
+                    sensitive.set_sensitive(true);
+                    request = request.header(name.as_str(), sensitive);
+                }
+                Err(_) => {
+                    request = request.header(name.as_str(), value.as_str());
+                }
+            }
+        } else {
             request = request.header(name.as_str(), value.as_str());
         }
     }
-    if let Some(api_key) = api_key.filter(|key| !key.trim().is_empty()) {
-        if !has_authorization {
-            request = request.header(reqwest::header::AUTHORIZATION, format!("Bearer {api_key}"));
-        }
-    }
-    let response = match request.send().await {
+    let mut response = match request.send().await {
         Ok(response) => response,
-        Err(error) => return failed(format!("Provider {provider}: GET {url} failed: {error}")),
+        Err(error) => {
+            let cause = sanitize_discovery_error(&error.without_url().to_string(), &url, &endpoint);
+            return failed(format!("Provider {provider}: GET {endpoint} failed: {cause}"));
+        }
     };
     let status = response.status();
-    let body = match response.text().await {
-        Ok(body) => body,
-        Err(error) => {
-            return failed(format!(
-                "Provider {provider}: GET {url} body read failed: {error}"
-            ))
+    // Chunk-capped body read: never materialize an unbounded catalog.
+    let mut body_bytes: Vec<u8> = Vec::new();
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                if body_bytes.len().saturating_add(chunk.len()) > MAX_DISCOVERY_BODY_BYTES {
+                    return failed(format!(
+                        "Provider {provider}: GET {endpoint} response exceeded {MAX_DISCOVERY_BODY_BYTES} bytes"
+                    ));
+                }
+                body_bytes.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(error) => {
+                let cause =
+                    sanitize_discovery_error(&error.without_url().to_string(), &url, &endpoint);
+                return failed(format!(
+                    "Provider {provider}: GET {endpoint} body read failed: {cause}"
+                ));
+            }
         }
-    };
+    }
     if !status.is_success() {
         // The body never joins the error: it may echo request auth or
         // provider-internal details.
-        return failed(format!("Provider {provider}: GET {url} returned {status}"));
+        return failed(format!("Provider {provider}: GET {endpoint} returned {status}"));
     }
+    let body = match String::from_utf8(body_bytes) {
+        Ok(body) => body,
+        Err(_) => {
+            return failed(format!(
+                "Provider {provider}: GET {endpoint} returned invalid UTF-8"
+            ))
+        }
+    };
     models_from_v1_response(provider, base_url, &body)
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry_with_pricing(prompt: serde_json::Value) -> Value {
+        serde_json::json!({"id": "m1", "pricing": {"prompt": prompt, "completion": 0}})
+    }
+
+    #[test]
+    fn pricing_rejects_negative_and_overflowing_values() {
+        let negative = model_from_v1_entry("p", "https://x.test", &entry_with_pricing(serde_json::json!(-1.5))).unwrap();
+        assert_eq!(negative.cost.input.as_f64(), 0.0);
+        let negative_str = model_from_v1_entry("p", "https://x.test", &entry_with_pricing(serde_json::json!("-2"))).unwrap();
+        assert_eq!(negative_str.cost.input.as_f64(), 0.0);
+        // Finite per-token price whose per-million product overflows to inf.
+        let huge = model_from_v1_entry("p", "https://x.test", &entry_with_pricing(serde_json::json!("1e308"))).unwrap();
+        assert_eq!(huge.cost.input.as_f64(), 0.0);
+        let ok = model_from_v1_entry("p", "https://x.test", &entry_with_pricing(serde_json::json!(0.000001))).unwrap();
+        assert_eq!(ok.cost.input.as_f64(), 1.0);
+    }
+
+    #[test]
+    fn sanitized_endpoint_drops_userinfo_and_query() {
+        let out = sanitized_endpoint("https://user:pass@example.com:8443/v1?key=secret");
+        assert_eq!(out, "https://example.com:8443");
+        assert!(!out.contains("pass") && !out.contains("secret"));
+        assert_eq!(sanitized_endpoint("not a url"), "<invalid base_url>");
+    }
+
+    #[test]
+    fn discovery_auth_forces_bearer_like_the_completion_path() {
+        let mut headers = BTreeMap::new();
+        headers.insert("Authorization".to_string(), "Token custom".to_string());
+        headers.insert("X-Test".to_string(), "1".to_string());
+        let resolved = discovery_headers(Some(&headers), Some("sk-live"));
+        let auth: Vec<&String> = resolved.iter().filter(|(n, _)| n.eq_ignore_ascii_case("authorization")).map(|(_, v)| v).collect();
+        assert_eq!(auth, vec!["Bearer sk-live"]);
+        let no_key = discovery_headers(Some(&headers), None);
+        assert!(no_key.iter().all(|(n, _)| !n.eq_ignore_ascii_case("authorization")));
+    }
 }

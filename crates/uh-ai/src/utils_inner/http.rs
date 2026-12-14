@@ -265,9 +265,12 @@ fn send_error(error: reqwest::Error, raw_url: &str) -> ProviderError {
         // but before the response arrived.
         ConnectionErrorKind::Reset
     };
+    // Same sanitization as the builder path above: the transport error
+    // text embeds the full request URL (userinfo/query key included)
+    // unless it is stripped first.
     ProviderError::Connection(ProviderConnectionError {
         kind,
-        cause: error.to_string(),
+        cause: sanitize_error_text(&error.without_url().to_string(), raw_url),
     })
 }
 
@@ -294,7 +297,21 @@ pub async fn send(request: RequestOptions) -> Result<HttpResponse, ProviderError
 
     let mut builder = client()?.request(request.method, &request.url);
     for (name, value) in &request.headers {
-        builder = builder.header(name, value);
+        // Authorization is a credential: mark it sensitive so reqwest's
+        // debug/error formatting redacts it instead of echoing it.
+        if name.eq_ignore_ascii_case("authorization") {
+            match reqwest::header::HeaderValue::from_str(value) {
+                Ok(mut sensitive) => {
+                    sensitive.set_sensitive(true);
+                    builder = builder.header(name, sensitive);
+                }
+                Err(_) => {
+                    builder = builder.header(name, value);
+                }
+            }
+        } else {
+            builder = builder.header(name, value);
+        }
     }
     if let Some(body) = request.body {
         builder = builder.body(body);
@@ -367,4 +384,21 @@ pub async fn send(request: RequestOptions) -> Result<HttpResponse, ProviderError
         timeout_ms: request.timeout_ms,
         utf8_pending: Vec::new(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_error_text_strips_raw_url_and_userinfo() {
+        let raw = "https://user:pass@example.com/v1/chat?key=secret";
+        let text = format!("error for {raw} and https://other:cred@h.test/x?k=1 failed");
+        let out = sanitize_error_text(&text, raw);
+        assert!(!out.contains("pass"), "{out}");
+        assert!(!out.contains("secret"), "{out}");
+        assert!(!out.contains("cred"), "{out}");
+        assert!(out.contains("<request url>"), "{out}");
+        assert!(out.contains("h.test"), "{out}");
+    }
 }

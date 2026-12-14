@@ -30,7 +30,7 @@ pub(crate) fn build_params(
     params.insert("messages".into(), json!(messages));
     params.insert("stream".into(), json!(true));
 
-    let prompt_cache_key = if (model.base_url.contains("api.openai.com")
+    let prompt_cache_key = if (crate::providers::openai_completions::base_url_host_suffix(&model.base_url, "api.openai.com")
         && cache_retention != CacheRetention::None)
         || (cache_retention == CacheRetention::Long && compat.supports_long_cache_retention)
     {
@@ -197,7 +197,7 @@ pub(crate) fn build_params(
         }
     }
 
-    if model.base_url.contains("ai-gateway.vercel.sh") {
+    if crate::providers::openai_completions::base_url_host_suffix(&model.base_url, "ai-gateway.vercel.sh") {
         if let Some(crate::types::CompatKind::OpenAiCompletions(compat)) = model.compat_kind() {
             if let Some(routing) = &compat.as_ref().vercel_gateway_routing {
                 let mut gateway_options = Map::new();
@@ -240,6 +240,20 @@ fn push_header(
     headers.retain(|(existing, _)| !existing.eq_ignore_ascii_case(&name));
     headers.push((name, value));
     Ok(())
+}
+
+/// Resolve the single `Authorization` header for a request: any configured
+/// `Authorization` (case-insensitive) is dropped and, when `api_key` is
+/// non-empty, replaced by `Bearer <api_key>` at the front. This is the one
+/// auth resolution shared by completion requests (`build_headers`) and
+/// model discovery, so the two paths cannot diverge (a discovery-only
+/// custom `Authorization` winning here previously contradicted the
+/// request path, which always forces the Bearer credential).
+pub(crate) fn apply_bearer_authorization(headers: &mut Vec<(String, String)>, api_key: &str) {
+    headers.retain(|(existing, _)| !existing.eq_ignore_ascii_case("authorization"));
+    if !api_key.is_empty() {
+        headers.insert(0, ("Authorization".into(), format!("Bearer {api_key}")));
+    }
 }
 
 /// Assemble request headers, validating every name/value and deduplicating
@@ -293,11 +307,17 @@ pub(crate) fn build_headers(
 
     // The generated Bearer credential is authoritative: drop any configured
     // Authorization duplicate (case-insensitive) so exactly one is sent.
-    headers.retain(|(existing, _)| !existing.eq_ignore_ascii_case("authorization"));
-    let authorization = format!("Bearer {api_key}");
-    HeaderValue::try_from(authorization.as_str())
-        .map_err(|_| ProviderError::Message("Invalid Authorization header value".to_string()))?;
-    headers.insert(0, ("Authorization".into(), authorization));
+    // Shared with model discovery (see `apply_bearer_authorization`) so the
+    // catalog request and the completion request resolve auth identically.
+    apply_bearer_authorization(&mut headers, api_key);
+    if let Some((_, authorization)) = headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+    {
+        HeaderValue::try_from(authorization.as_str()).map_err(|_| {
+            ProviderError::Message("Invalid Authorization header value".to_string())
+        })?;
+    }
     Ok(headers)
 }
 
