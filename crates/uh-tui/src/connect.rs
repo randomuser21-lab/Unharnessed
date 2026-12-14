@@ -68,7 +68,9 @@ pub(crate) enum Spot {
 /// How wide a page's column runs on `canvas`.
 #[must_use]
 pub(crate) fn column(canvas: &Canvas) -> u16 {
-    (canvas.width - 2 * MARGIN).min(PAGE_MAX)
+    // A terminal narrower than the margins has no column to give: saturate
+    // (the draw path does the same) rather than wrap past u16.
+    canvas.width.saturating_sub(2 * MARGIN).min(PAGE_MAX)
 }
 
 /// A page under the wordmark, in the conversation's place: its title

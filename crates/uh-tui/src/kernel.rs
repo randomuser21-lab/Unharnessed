@@ -108,6 +108,10 @@ pub(crate) const LEAVE: f64 = 0.46;
 /// How often an open command's last lines are asked for again, and a value
 /// the kernel was too busy to give.
 const TAIL_EVERY: f64 = 1.0;
+/// How long a tail answer may be outstanding before it is asked again
+/// anyway: past it, a lost answer must not freeze the panel, and the
+/// phase guard in `tail` keeps the older of two answers from standing.
+const TAIL_TIMEOUT: f64 = 3.0;
 const PREVIEW_AGAIN: f64 = 0.6;
 /// What a stopped command's lines end on.
 const INTERRUPT: &str = "^C";
@@ -150,6 +154,8 @@ pub(crate) struct Command {
     pub tail: Vec<TailLine>,
     /// When its last lines were last asked for.
     asked: Option<f64>,
+    /// Its last lines were asked for and no answer has come back yet.
+    tail_waits: bool,
 }
 
 impl Command {
@@ -204,6 +210,9 @@ pub(crate) struct Variable {
     /// When its value was last asked for, and whether the answer is still to come.
     asked: Option<f64>,
     waits: bool,
+    /// The object the in-flight preview was asked for: the answer is of
+    /// that one, whatever object stands when it lands.
+    asking: Option<String>,
     /// The object the value shown is of: asked again once it is another.
     of: Option<String>,
 }
@@ -322,6 +331,7 @@ impl Kernel {
                         ended: None,
                         tail: Vec::new(),
                         asked: None,
+                        tail_waits: false,
                     });
                 }
                 continue;
@@ -391,6 +401,7 @@ impl Kernel {
                     left: None,
                     asked: None,
                     waits: false,
+                    asking: None,
                     of: None,
                 });
                 index.insert(name.clone(), at);
@@ -442,7 +453,13 @@ impl Kernel {
         row.waits = false;
         let busy = matches!(&preview, Err(why) if why == "busy");
         if !busy {
-            row.of = Some(row.rev.clone());
+            // Of the object asked for, not of the object standing now:
+            // asked for one and replaced by another while the answer was
+            // on its way, this preview is the old one's, and marking it
+            // current would leave it standing for the new object forever.
+            // With no ask recorded (an answer to another incarnation of
+            // the name), nothing is marked: `wanted` asks again.
+            row.of = row.asking.take();
         }
         if busy && row.preview.is_some() {
             return;
@@ -459,21 +476,26 @@ impl Kernel {
         let mut names = Vec::new();
         for row in &mut self.variables {
             let shows = row.left.is_none() && open.open(Fold::Variable(row.key));
-            if shows
-                && !row.waits
-                && row.of.as_ref() != Some(&row.rev)
-                && due(row.asked, PREVIEW_AGAIN)
-            {
+            // Waiting is no bar past its interval: an answer that never
+            // came (or a `busy` the kernel has since cleared) is asked
+            // again once it is due, instead of freezing the row forever.
+            if shows && row.of.as_ref() != Some(&row.rev) && due(row.asked, PREVIEW_AGAIN) {
                 row.asked = Some(now);
                 row.waits = true;
+                row.asking = Some(row.rev.clone());
                 names.push(row.name.clone());
             }
         }
         let mut ids = Vec::new();
         for row in &mut self.commands {
             let shows = row.phase == Phase::Running && open.open(Fold::Command(row.key));
-            if shows && due(row.asked, TAIL_EVERY) {
+            // One answer outstanding at a time (answers already in flight
+            // at the agent can land out of order); past the timeout a
+            // lost answer is asked for again anyway.
+            let outstanding = row.tail_waits && !due(row.asked, TAIL_TIMEOUT);
+            if shows && due(row.asked, TAIL_EVERY) && !outstanding {
                 row.asked = Some(now);
+                row.tail_waits = true;
                 ids.push(row.id.clone());
             }
         }
@@ -483,11 +505,17 @@ impl Kernel {
     /// `_unharnessed/kernel/tail` answered: command `id`'s last lines. The
     /// new tail is the old one moved up; the lines that came since come in.
     pub(crate) fn tail(&mut self, now: f64, id: &str, tail: &str) {
-        // A stopped command's lines are closed: what was asked before stays out.
-        let listed = |row: &&mut Command| row.id == id && row.phase != Phase::Killed;
-        let Some(row) = self.commands.iter_mut().find(listed) else {
+        let Some(row) = self.commands.iter_mut().find(|row| row.id == id) else {
             return;
         };
+        row.tail_waits = false;
+        // Only a running command's lines move: an answer asked for while
+        // it ran but landing after it ended (out of order, behind a
+        // fresher one already read) must not overwrite the tail it ended
+        // on, and no ask follows it to correct it.
+        if row.phase != Phase::Running {
+            return;
+        }
         let text = clean(tail);
         if text.is_empty() {
             row.tail.clear();
@@ -521,8 +549,12 @@ impl Kernel {
             .collect();
     }
 
-    /// The kernel went with its agent: every row leaves.
+    /// The kernel went with its agent: every row leaves. Jobs have no
+    /// leaving of their own, so they go with it at once rather than
+    /// standing frozen on the panel until the chat is reset.
     pub(crate) fn gone(&mut self, now: f64) {
+        self.jobs.clear();
+        self.seen.clear();
         for row in &mut self.commands {
             if row.ended.is_none() {
                 row.phase = Phase::Ended;
@@ -600,5 +632,140 @@ mod tests {
         assert_eq!(grouped(1_000), "1,000");
         assert_eq!(grouped(1_234_567), "1,234,567");
         assert_eq!(grouped(u64::MAX), "18,446,744,073,709,551,615");
+    }
+
+    fn variable(name: &str, rev: &str) -> Variable {
+        Variable {
+            key: 1,
+            name: name.to_string(),
+            kind: String::new(),
+            rev: rev.to_string(),
+            meta: String::new(),
+            preview: None,
+            shown: 0.0,
+            left: None,
+            asked: None,
+            waits: false,
+            asking: None,
+            of: None,
+        }
+    }
+
+    fn open_folds(fold: Fold) -> Folds {
+        let mut folds = Folds::default();
+        folds.toggle(fold, 0.0);
+        folds
+    }
+
+    fn preview() -> Preview {
+        Preview {
+            text: "value".to_string(),
+            code: false,
+            truncated: false,
+        }
+    }
+
+    // How a preview could stand for the wrong object: asked for one
+    // revision, answered after the variable was rebound to another; the
+    // answer marked current, so the new object is never asked for.
+    #[test]
+    fn a_preview_is_of_the_revision_that_was_asked_for() {
+        let mut kernel = Kernel::default();
+        kernel.variables.push(variable("x", "r1"));
+        let folds = open_folds(Fold::Variable(1));
+        let (names, _) = kernel.wanted(0.0, &folds);
+        assert_eq!(names, ["x"]);
+        kernel.variables[0].rev = "r2".to_string();
+        kernel.previewed("x", Ok(preview()));
+        assert_eq!(kernel.variables[0].of.as_deref(), Some("r1"));
+        let (names, _) = kernel.wanted(1.0, &folds);
+        assert_eq!(names, ["x"]);
+    }
+
+    // How a preview could freeze: asked for, never answered, and waiting
+    // forever because the ask is never repeated.
+    #[test]
+    fn an_unanswered_preview_is_asked_again_once_due() {
+        let mut kernel = Kernel::default();
+        kernel.variables.push(variable("x", "r1"));
+        let folds = open_folds(Fold::Variable(1));
+        let (names, _) = kernel.wanted(0.0, &folds);
+        assert_eq!(names, ["x"]);
+        let (names, _) = kernel.wanted(0.3, &folds);
+        assert!(names.is_empty());
+        let (names, _) = kernel.wanted(0.7, &folds);
+        assert_eq!(names, ["x"]);
+    }
+
+    fn command() -> Command {
+        Command {
+            key: 1,
+            id: "c1".to_string(),
+            line: "serve".to_string(),
+            phase: Phase::Running,
+            ports: Vec::new(),
+            duration: None,
+            shown: 0.0,
+            started: 0.0,
+            ended: None,
+            tail: Vec::new(),
+            asked: None,
+            tail_waits: false,
+        }
+    }
+
+    // How a command's lines could go backwards: an answer asked for while
+    // it ran lands after it ended, behind a fresher tail already read,
+    // and overwrites the lines it ended on with nothing to correct it.
+    #[test]
+    fn a_tail_landing_after_the_command_ended_does_not_overwrite_its_lines() {
+        let mut kernel = Kernel::default();
+        kernel.commands.push(command());
+        kernel.tail(1.0, "c1", "first\nsecond");
+        assert!(kernel.commands[0].tail_waits == false);
+        kernel.commands[0].phase = Phase::Ended;
+        kernel.commands[0].tail_waits = true;
+        kernel.tail(2.0, "c1", "stale");
+        let texts: Vec<&str> = kernel.commands[0]
+            .tail
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect();
+        assert_eq!(texts, ["first", "second"]);
+        assert!(!kernel.commands[0].tail_waits);
+    }
+
+    // How tails could arrive out of order: asked again while the previous
+    // answer is still on its way, the two land in the wrong order.
+    #[test]
+    fn a_tail_is_not_asked_again_while_its_answer_is_outstanding() {
+        let mut kernel = Kernel::default();
+        kernel.commands.push(command());
+        let folds = open_folds(Fold::Command(1));
+        let (_, ids) = kernel.wanted(0.0, &folds);
+        assert_eq!(ids, ["c1"]);
+        let (_, ids) = kernel.wanted(1.5, &folds);
+        assert!(ids.is_empty());
+        let (_, ids) = kernel.wanted(3.5, &folds);
+        assert_eq!(ids, ["c1"]);
+    }
+
+    // How dead jobs could stand: the agent gone, its jobs frozen on the
+    // panel until the chat was reset.
+    #[test]
+    fn gone_takes_the_jobs_with_the_agent() {
+        let mut kernel = Kernel::default();
+        kernel.commands.push(command());
+        kernel.variables.push(variable("x", "r1"));
+        kernel.jobs.push(Job {
+            id: "j1".to_string(),
+            status: "running".to_string(),
+            source_index: 0,
+            duration_ms: 0,
+        });
+        kernel.gone(5.0);
+        assert!(kernel.jobs.is_empty());
+        assert_eq!(kernel.commands[0].ended, Some(5.0));
+        assert_eq!(kernel.variables[0].left, Some(5.0));
     }
 }
