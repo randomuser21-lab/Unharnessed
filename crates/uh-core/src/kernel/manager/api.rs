@@ -294,11 +294,22 @@ impl ReplKernelManager {
         lock(&self.inner.guarded)
             .side_waiters
             .insert(request_id.clone(), tx);
-        if let Err(error) = self.inner.write_line(&frame).await {
-            lock(&self.inner.guarded).side_waiters.remove(&request_id);
-            return Err(error);
+        // The deadline starts BEFORE the write: a wedged stdin (the kernel
+        // stopped reading) must settle this request at `timeout`, not hang
+        // past it inside `write_line` while the reply wait never starts.
+        let deadline = tokio::time::Instant::now() + timeout;
+        match tokio::time::timeout_at(deadline, self.inner.write_line(&frame)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                lock(&self.inner.guarded).side_waiters.remove(&request_id);
+                return Err(error);
+            }
+            Err(_) => {
+                lock(&self.inner.guarded).side_waiters.remove(&request_id);
+                return Err(anyhow!("Kernel {what} request did not settle"));
+            }
         }
-        let Ok(Ok(fields)) = tokio::time::timeout(timeout, rx).await else {
+        let Ok(Ok(fields)) = tokio::time::timeout_at(deadline, rx).await else {
             lock(&self.inner.guarded).side_waiters.remove(&request_id);
             return Err(anyhow!("Kernel {what} request did not settle"));
         };
