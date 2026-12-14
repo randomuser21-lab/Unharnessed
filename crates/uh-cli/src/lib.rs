@@ -265,7 +265,9 @@ fn main_impl(args: &[String]) -> Result<i32, String> {
     // The reader starts now and is finished after the engine build (just
     // before the initial message), so the idle window overlaps startup
     // instead of blocking the first output on a silent pipe.
-    let mut piped_stdin = if app_mode == mode::AppMode::Acp {
+    // `model list` ignores stdin entirely: do not spawn (or pay the
+    // 250ms idle wait / stderr notice) for a reader nobody finishes.
+    let mut piped_stdin = if app_mode == mode::AppMode::Acp || parsed.list_models.is_some() {
         None
     } else {
         piped_stdin::spawn_piped_stdin(piped_stdin::resolve_stdin_idle_timeout_ms(
