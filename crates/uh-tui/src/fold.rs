@@ -53,6 +53,20 @@ pub(crate) struct Folds {
     /// The latest time anything was set: whether some fold is still on its
     /// way is read from it, without walking the set once a frame.
     newest: Option<f64>,
+    /// Each turn's latest time one of its folds was set, beside the set:
+    /// whether a fold of a given turn is still on its way is read from
+    /// its own entry, without walking every fold ever set, once a turn
+    /// a frame.
+    turn_newest: HashMap<usize, f64>,
+}
+
+/// The turns the folds in `keys` are in, each once: a turn with three
+/// folds set is still one turn, bumped once.
+fn unique_turns<'a>(keys: impl Iterator<Item = &'a Fold>) -> Vec<usize> {
+    let mut turns: Vec<usize> = keys.filter_map(|fold| fold.turn()).collect();
+    turns.sort_unstable();
+    turns.dedup();
+    turns
 }
 
 impl Folds {
@@ -91,6 +105,8 @@ impl Folds {
         self.set.insert(fold, (!open, wall));
         self.newest = Some(self.newest.map_or(wall, |newest| newest.max(wall)));
         if let Some(turn) = fold.turn() {
+            let newest = self.turn_newest.entry(turn).or_insert(wall);
+            *newest = newest.max(wall);
             self.bump(turn);
         }
     }
@@ -111,9 +127,10 @@ impl Folds {
         self.all = !self.all;
         // What the user had set in the conversation goes: the turns it was set
         // on are another page from here, whether or not `all` moves again.
-        let gone: Vec<usize> = (self.set.keys()).filter_map(|fold| fold.turn()).collect();
+        let gone: Vec<usize> = unique_turns(self.set.keys());
         self.set
             .retain(|fold, _| matches!(fold, Fold::Command(_) | Fold::Variable(_)));
+        self.turn_newest.clear();
         self.read_newest();
         for turn in gone {
             self.bump(turn);
@@ -126,12 +143,14 @@ impl Folds {
         self.prints.insert(turn, self.last);
     }
 
-    /// A fold of turn `turn` is on its way at `wall`.
+    /// A fold of turn `turn` is on its way at `wall`: its own newest is
+    /// the only one that can still be on its way, as with
+    /// [`moving`](Folds::moving) for the whole set.
     #[must_use]
     pub(crate) fn moving_in(&self, turn: usize, wall: f64) -> bool {
-        self.set
-            .iter()
-            .any(|(fold, &(_, since))| fold.turn() == Some(turn) && wall - since < FOLD)
+        self.turn_newest
+            .get(&turn)
+            .is_some_and(|since| wall - since < FOLD)
     }
 
     /// What is set for turn `turn`'s folds, as one number: the same while none
@@ -147,12 +166,13 @@ impl Folds {
     /// The conversation went back to before turn `turn`: what was set for
     /// that turn and the ones after is forgotten, others take their place.
     pub(crate) fn forget_from(&mut self, turn: usize) {
-        let gone: Vec<usize> = (self.set.keys())
-            .filter_map(|fold| fold.turn())
+        let gone: Vec<usize> = unique_turns(self.set.keys())
+            .into_iter()
             .filter(|of| *of >= turn)
             .collect();
         self.set
             .retain(|fold, _| fold.turn().is_none_or(|of| of < turn));
+        self.turn_newest.retain(|of, _| *of < turn);
         self.read_newest();
         // What a turn had set is gone with the turns it was set on; a turn that
         // comes back at that place is a new one, and its key must differ.
@@ -251,5 +271,25 @@ mod tests {
         // forgotten, so nothing is on its way any more.
         folds.forget_from(0);
         assert!(!folds.moving(100.0), "the fold it was set on is gone");
+    }
+
+    // Whether a fold of one turn is on its way must be that turn's own
+    // newest, not any turn's: a fold set on another turn, then forgotten
+    // with its turn, answers for neither.
+    #[test]
+    fn a_fold_on_its_way_in_a_turn_is_that_turns_own_newest() {
+        let mut folds = Folds::default();
+        assert!(!folds.moving_in(1, 0.0));
+        folds.toggle(Fold::Item(1, 0), 10.0);
+        assert!(folds.moving_in(1, 10.0));
+        assert!(!folds.moving_in(2, 10.0), "another turn's fold");
+        folds.toggle(Fold::Item(2, 0), 100.0);
+        assert!(folds.moving_in(2, 100.0));
+        assert!(!folds.moving_in(1, 100.0), "turn 1 settled long before");
+        folds.forget_from(2);
+        assert!(!folds.moving_in(2, 100.0), "forgotten with its turn");
+        folds.toggle(Fold::Item(1, 1), 200.0);
+        folds.toggle_all();
+        assert!(!folds.moving_in(1, 200.0), "the set went with toggle_all");
     }
 }
