@@ -445,15 +445,29 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
     let initial_messages = if existing_messages.is_empty() {
         None
     } else {
-        Some(
-            existing_messages
-                .into_iter()
-                .filter_map(|message| {
-                    let value = serde_json::to_value(&message).ok()?;
-                    serde_json::from_value(value).ok()
-                })
-                .collect(),
-        )
+        // A resumed row that does not cross the wire shape must fail the
+        // resume loudly: silently dropping it (the old `filter_map`)
+        // resumed the session with a hole in its context and no trace.
+        let mut converted = Vec::with_capacity(existing_messages.len());
+        for (index, message) in existing_messages.into_iter().enumerate() {
+            let value = serde_json::to_value(&message).map_err(|error| {
+                anyhow::anyhow!(
+                    "resumed session message {index} cannot be serialized for the agent loop: {error}"
+                )
+            })?;
+            let loop_message = serde_json::from_value(value).map_err(|error| {
+                tracing::error!(
+                    index,
+                    error = %error,
+                    "resumed session message does not convert to a loop message; failing resume"
+                );
+                anyhow::anyhow!(
+                    "resumed session message {index} does not convert to a loop message: {error}"
+                )
+            })?;
+            converted.push(loop_message);
+        }
+        Some(converted)
     };
 
     // The lifecycle listener below logs the same identity.

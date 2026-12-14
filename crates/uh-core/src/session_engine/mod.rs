@@ -337,11 +337,14 @@ impl AgentSession {
             serde_json::to_value(model).map_err(|error| anyhow::anyhow!(error.to_string()))?,
         )
         .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-        self.agent.set_model(wire).await;
+        // Persist BEFORE switching the live agent: if the model-change
+        // row cannot be written, the live model must stay on the old one
+        // instead of diverging from the session log.
         self.session
             .lock()
             .await
             .append_model_change(provider, model_id)?;
+        self.agent.set_model(wire).await;
         self.set_live_model(Some(model.clone()));
         self.prompt_follows_model(model, provider, model_id).await;
         Ok(())
@@ -385,13 +388,13 @@ impl AgentSession {
             serde_json::to_value(model).map_err(|error| anyhow::anyhow!(error.to_string()))?,
         )
         .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-        self.agent
-            .set_model_and_thinking_level(wire, thinking_level)
-            .await;
         self.session
             .lock()
             .await
             .append_model_change(provider, model_id)?;
+        self.agent
+            .set_model_and_thinking_level(wire, thinking_level)
+            .await;
         self.set_live_model(Some(model.clone()));
         self.prompt_follows_model(model, provider, model_id).await;
         Ok(())
@@ -404,9 +407,12 @@ impl AgentSession {
     /// Returns an error when the thinking-level change row cannot be
     /// persisted.
     pub async fn set_thinking_level(&self, level: ThinkingLevel) -> anyhow::Result<()> {
+        // Persist before switching live, same invariant as `set_model`.
+        {
+            let mut session = self.session.lock().await;
+            session.append_thinking_level_change(&format!("{level:?}").to_lowercase())?;
+        }
         self.agent.set_thinking_level(level).await;
-        let mut session = self.session.lock().await;
-        session.append_thinking_level_change(&format!("{level:?}").to_lowercase())?;
         Ok(())
     }
 
