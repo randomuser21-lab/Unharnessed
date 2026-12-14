@@ -48,7 +48,17 @@ fn packaged_manifest_version() -> Option<String> {
     let manifest = std::fs::read_to_string(package_dir().join("package.json")).ok()?;
     let parsed: serde_json::Value = serde_json::from_str(&manifest).ok()?;
     let version = parsed.get("version")?.as_str()?.trim();
-    (!version.is_empty()).then(|| version.to_string())
+    valid_version(version).then(|| version.to_string())
+}
+
+/// A packaged version must be a plain token: no control chars/newlines
+/// (it flows to the terminal on `--version`) and bounded length.
+fn valid_version(version: &str) -> bool {
+    !version.is_empty()
+        && version.len() <= 64
+        && version
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+'))
 }
 
 /// Expand a leading `~` or `~/` segment against the home directory
@@ -82,10 +92,12 @@ pub fn get_agent_dir() -> PathBuf {
 
 /// The session directory override from the environment, if any.
 pub fn get_session_dir_env_override() -> Option<PathBuf> {
+    // An empty primary var does not block the legacy fallback.
+    let non_empty = |value: String| (!value.is_empty()).then_some(value);
     let override_dir = std::env::var(ENV_SESSION_DIR)
         .ok()
-        .or_else(|| std::env::var(ENV_LEGACY_SESSION_DIR).ok())
-        .filter(|value| !value.is_empty())
+        .and_then(non_empty)
+        .or_else(|| std::env::var(ENV_LEGACY_SESSION_DIR).ok().and_then(non_empty))
         .map(|value| expand_tilde_path(&value));
     tracing::debug!(
         target: "harness.cli",
@@ -119,4 +131,14 @@ mod tests {
         assert_eq!(expand_tilde_path("/abs/path"), PathBuf::from("/abs/path"));
         assert_eq!(expand_tilde_path("~foo"), PathBuf::from("~foo"));
     }
+    #[test]
+    fn packaged_version_charset_is_validated() {
+        assert!(valid_version("1.2.3"));
+        assert!(valid_version("0.9.12+8ddbab9d2"));
+        assert!(!valid_version(""));
+        assert!(!valid_version("1.0\nrm -rf"));
+        assert!(!valid_version("1.0\x1b[31m"));
+        assert!(!valid_version(&"x".repeat(65)));
+    }
+
 }

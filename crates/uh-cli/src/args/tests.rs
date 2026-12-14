@@ -256,3 +256,59 @@ fn a_short_flag_with_an_equals_value_names_no_invented_option() {
         assert!(!error.contains("-="), "{args:?}: {error}");
     }
 }
+
+#[test]
+fn separator_is_the_real_one_not_an_option_value() {
+    // `@a` before `--` is a file; `@b` after it is a message.
+    let parsed = parse(&["@a", "--", "@b"]);
+    assert_eq!(parsed.file_args, ["a"]);
+    assert_eq!(parsed.messages, ["@b"]);
+
+    // `--` as an allow-hyphen value is NOT the separator: the following
+    // `@b` is still a file argument, not a message.
+    let parsed = parse(&["--system-prompt", "--", "@b"]);
+    assert_eq!(parsed.system_prompt.as_deref(), Some("--"));
+    assert_eq!(parsed.file_args, ["b"]);
+    assert!(parsed.messages.is_empty(), "{:?}", parsed.messages);
+
+    let parsed = parse(&["--append-system-prompt", "--", "hello"]);
+    assert_eq!(parsed.append_system_prompt, ["--"]);
+    assert_eq!(parsed.messages, ["hello"]);
+
+    // `=` form carries the value inline; nothing is consumed.
+    let parsed = parse(&["--system-prompt=--", "@b"]);
+    assert_eq!(parsed.system_prompt.as_deref(), Some("--"));
+    assert_eq!(parsed.file_args, ["b"]);
+}
+
+#[test]
+fn bare_dash_rejected_only_before_the_separator() {
+    let parsed = parse(&["--", "-"]);
+    assert_eq!(parsed.messages, ["-"]);
+    assert!(
+        !parsed.diagnostics.iter().any(|d| d.message.contains("Unknown option: -")),
+        "{:?}",
+        parsed.diagnostics
+    );
+    let parsed = parse(&["-"]);
+    assert!(
+        parsed.diagnostics.iter().any(|d| d.message == "Unknown option: -"),
+        "{:?}",
+        parsed.diagnostics
+    );
+}
+
+#[test]
+fn help_token_prescan_shapes() {
+    let v = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    assert!(!help_token_present(&v(&["hello"])));
+    assert!(!help_token_present(&v(&["--model", "x"])));
+    assert!(!help_token_present(&v(&["--model=-h"])));
+    assert!(help_token_present(&v(&["--help"])));
+    assert!(help_token_present(&v(&["-h"])));
+    assert!(help_token_present(&v(&["-ph"])));
+    assert!(help_token_present(&v(&["--help=true"])));
+    // Help still routes through the probe when present.
+    assert_eq!(help_request(&v(&["--help"])), Some(Vec::<String>::new()));
+    assert_eq!(help_request(&v(&["hello"])), None);
+}

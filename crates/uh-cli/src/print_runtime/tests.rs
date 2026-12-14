@@ -111,3 +111,22 @@ models = [{ id = "session-model" }, { id = "image-model" }]
         "switched-model"
     );
 }
+
+/// A missing provider target must surface as a stream error, not a panic.
+#[tokio::test]
+async fn route_stream_without_provider_target_errors_instead_of_panicking() {
+    let slot: crate::print_runtime::ProviderTargetSlot =
+        std::sync::Arc::new(std::sync::RwLock::new(None));
+    let armed = std::sync::Arc::new(parking_lot::Mutex::new(None));
+    let stream_fn = super::engine::route_authoritative_stream_fn(slot, armed);
+    let result = stream_fn(
+        uh_agent::types::Model::unknown(),
+        uh_agent::stream::LlmContext::default(),
+        uh_agent::stream::StreamRequestOptions::default(),
+    )
+    .await;
+    let Err(error) = result else {
+        panic!("a missing provider target must be a stream error");
+    };
+    assert!(error.to_string().contains("provider target"), "{error}");
+}

@@ -168,9 +168,13 @@ pub(super) async fn run_prompts_and_emit(
                     Err(e) if e.kind() == ErrorKind::BrokenPipe => {
                         stdout_dead.store(true, Ordering::Relaxed);
                     }
-                    // Success and any other write error are the same here:
-                    // the header is best-effort and has no second attempt.
-                    Ok(()) | Err(_) => {}
+                    Err(e) => {
+                        // Non-BrokenPipe (e.g. /dev/full): latch the exit
+                        // code via the shared stdout latch and stop emitting.
+                        crate::note_stdout_write_error(e.kind());
+                        stdout_dead.store(true, Ordering::Relaxed);
+                    }
+                    Ok(()) => {}
                 }
             }
         }
@@ -189,10 +193,11 @@ pub(super) async fn run_prompts_and_emit(
                                     Err(e) if e.kind() == ErrorKind::BrokenPipe => {
                                         stdout_dead.store(true, Ordering::Relaxed);
                                     }
-                                    // As for the header: a successful or
-                                    // otherwise failed event write ends the
-                                    // same way.
-                                    Ok(()) | Err(_) => {}
+                                    Err(e) => {
+                                        crate::note_stdout_write_error(e.kind());
+                                        stdout_dead.store(true, Ordering::Relaxed);
+                                    }
+                                    Ok(()) => {}
                                 }
                             }
                         }
@@ -271,8 +276,13 @@ pub(super) async fn run_prompts_and_emit(
     // why the run stopped before the command did.
     let mut wait_expired_with_background = false;
     if command_failure.is_none() {
+        // One cumulative deadline from the first wait: chained wakes each
+        // get only the time REMAINING of --background-wait-ms, instead of
+        // a fresh full limit per wake that could extend a -p run unbounded.
+        let wakes_deadline = std::time::Instant::now() + wake_limit;
         loop {
-            let Some(wake) = engine.next_wake(Some(wake_limit)).await else {
+            let remaining = remaining_wake(wakes_deadline, std::time::Instant::now());
+            let Some(wake) = engine.next_wake(Some(remaining)).await else {
                 // `next_wake` only returns `None` early when nothing can wake
                 // the session. With an open handle it returns `None` at the
                 // limit instead, so a still-open handle here is exactly the
@@ -351,7 +361,9 @@ pub(super) async fn run_prompts_and_emit(
             }
             if exit_code == 0 {
                 let text = primary.stdout_text();
-                crate::stdout_line(&text);
+                // `stdout_line` latches non-BrokenPipe failures into the
+                // process exit code (previously a /dev/full write left 0).
+                let _ = crate::stdout_line(&text);
             }
         }
         for outcome in result.compaction_outcomes {
@@ -362,4 +374,30 @@ pub(super) async fn run_prompts_and_emit(
         }
     }
     Ok(exit_code)
+}
+
+/// Time left of the cumulative wake deadline (zero once it has passed).
+fn remaining_wake(deadline: std::time::Instant, now: std::time::Instant) -> std::time::Duration {
+    deadline.saturating_duration_since(now)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::remaining_wake;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn remaining_wake_counts_down_and_clamps_at_zero() {
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(100);
+        assert_eq!(remaining_wake(deadline, start), Duration::from_millis(100));
+        assert_eq!(
+            remaining_wake(deadline, start + Duration::from_millis(40)),
+            Duration::from_millis(60)
+        );
+        assert_eq!(
+            remaining_wake(deadline, start + Duration::from_millis(150)),
+            Duration::ZERO
+        );
+    }
 }

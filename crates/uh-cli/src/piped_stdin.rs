@@ -164,10 +164,32 @@ enum ReadEnd {
 /// `data` event); only silence expires it. The cap bounds memory for a
 /// producer that never closes.
 fn collect_from(receiver: &Receiver<Vec<u8>>, idle_timeout_ms: u64) -> (Vec<u8>, ReadEnd) {
+    // Absolute bound on top of the idle window: a producer trickling
+    // 1 byte per window would otherwise reset the idle timer forever
+    // (toward the 1MiB cap over days). Total = 40 idle windows, clamped
+    // to [idle, 30s].
     let idle_window = Duration::from_millis(idle_timeout_ms);
+    let total = idle_window
+        .saturating_mul(40)
+        .min(Duration::from_secs(30))
+        .max(idle_window);
+    collect_from_with_deadline(receiver, idle_timeout_ms, total)
+}
+
+fn collect_from_with_deadline(
+    receiver: &Receiver<Vec<u8>>,
+    idle_timeout_ms: u64,
+    total: Duration,
+) -> (Vec<u8>, ReadEnd) {
+    let idle_window = Duration::from_millis(idle_timeout_ms);
+    let deadline = std::time::Instant::now() + total;
     let mut data = Vec::new();
     loop {
-        match receiver.recv_timeout(idle_window) {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return (data, ReadEnd::Idle);
+        }
+        match receiver.recv_timeout(idle_window.min(remaining)) {
             Ok(chunk) => {
                 let room = MAX_STDIN_BYTES.saturating_sub(data.len());
                 if room == 0 {
@@ -257,4 +279,27 @@ mod tests {
         assert_eq!(data, b"0123");
         producer.join().expect("producer finished");
     }
+
+    #[test]
+    fn slow_drip_hits_the_absolute_deadline_not_forever() {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let producer = std::thread::spawn(move || {
+            for _ in 0..50 {
+                std::thread::sleep(Duration::from_millis(20));
+                if sender.send(b"x".to_vec()).is_err() {
+                    return;
+                }
+            }
+        });
+        // Idle window 60ms would never lapse on a 20ms drip; the 120ms
+        // absolute deadline must stop the collect well before the drip ends.
+        let started = std::time::Instant::now();
+        let (data, end) = collect_from_with_deadline(&receiver, 60, Duration::from_millis(120));
+        assert!(started.elapsed() < Duration::from_millis(600), "deadline must bound the drip");
+        assert_eq!(end, ReadEnd::Idle);
+        assert!(!data.is_empty() && data.len() < 50);
+        drop(receiver);
+        let _ = producer.join();
+    }
+
 }

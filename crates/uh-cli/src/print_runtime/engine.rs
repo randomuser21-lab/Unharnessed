@@ -243,16 +243,23 @@ async fn build_headless_engine_with(
 /// included): a `set_model` picker write to the slot lands only when the
 /// settle clears the armed target, exactly when TS's next dispatch would
 /// re-evaluate against the new selection.
-fn route_authoritative_stream_fn(
+pub(super) fn route_authoritative_stream_fn(
     provider_target: ProviderTargetSlot,
     armed_target: std::sync::Arc<parking_lot::Mutex<Option<ProviderTarget>>>,
 ) -> StreamFn {
     std::sync::Arc::new(
         move |_requested: AgentModel, context: LlmContext, options: StreamRequestOptions| {
             let armed = armed_target.lock().clone();
-            let target = armed
-                .or_else(|| read_provider_target(&provider_target))
-                .expect("provider target set before the first stream");
+            let Some(target) = armed.or_else(|| read_provider_target(&provider_target)) else {
+                // No provider target: encode a stream error turn instead
+                // of panicking the run (the agent loop treats Err as a
+                // run failure).
+                return Box::pin(async move {
+                    Err(anyhow::anyhow!(
+                        "provider target not set before the first stream"
+                    ))
+                });
+            };
             let ProviderTarget {
                 api_key,
                 model,
@@ -389,17 +396,19 @@ async fn build_session_manager_with_lease(
         // writes it (the fresh-session rule): another process resuming
         // the new file can never become a second writer while this
         // engine appends — the source was only read, never leased.
-        return Ok(lease_fresh_manager(manager).await);
+        return Ok(lease_fresh_manager(manager, &options.launch.place.agent_dir).await);
     }
     // main.ts `explicitCwdOverride`: with --cwd, the flag's directory wins
     // over the stored session cwd on resume.
     let explicit_cwd_override = options.launch.cli.cwd.is_some().then_some(cwd.as_path());
     if let Some(selector) = &options.launch.cli.resume {
-        let resolved = resolve_session_path(selector, &cwd, &session_dir)
+        let expanded = crate::config::expand_tilde_path(selector);
+        let expanded = expanded.to_string_lossy();
+        let resolved = resolve_session_path(&expanded, &cwd, &session_dir)
             .map_err(|error| render_selector_error(&error))?;
         return match resolved {
             ResolvedSession::Path(path) | ResolvedSession::Local(path) => {
-                let lease = lease_session_file(&path, LeaseFailure::Required).await?;
+                let lease = lease_session_file(&path, &options.launch.place.agent_dir, LeaseFailure::Required).await?;
                 // A failed open's early return drops the lease (released),
                 // never leaving an orphaned hold behind.
                 let manager =
@@ -419,9 +428,9 @@ async fn build_session_manager_with_lease(
         };
     }
     if options.launch.cli.continue_ {
-        return continue_session(&session_dir, &cwd, explicit_cwd_override).await;
+        return continue_session(&session_dir, &cwd, explicit_cwd_override, &options.launch.place.agent_dir).await;
     }
-    Ok(fresh_session_with_lease(&cwd, &session_dir).await)
+    Ok(fresh_session_with_lease(&cwd, &session_dir, &options.launch.place.agent_dir).await)
 }
 
 /// `--continue`: the newest saved session this build can open.
@@ -442,6 +451,7 @@ async fn continue_session(
     session_dir: &std::path::Path,
     cwd: &std::path::Path,
     explicit_cwd_override: Option<&std::path::Path>,
+    agent_dir: &std::path::Path,
 ) -> Result<
     (
         uh_core::session::manager::SessionManager,
@@ -451,7 +461,7 @@ async fn continue_session(
 > {
     let mut refusal: Option<String> = None;
     for path in loadable_sessions_for_cwd(session_dir, cwd) {
-        let lease = lease_session_file(&path, LeaseFailure::Required).await?;
+        let lease = lease_session_file(&path, agent_dir, LeaseFailure::Required).await?;
         match open_session_file(&path, session_dir, cwd, explicit_cwd_override).await {
             Ok(manager) => return Ok((manager, lease)),
             Err(error) => {
@@ -471,11 +481,11 @@ async fn continue_session(
     }
     match find_most_recent_session_for_cwd(session_dir, cwd) {
         Some(path) => {
-            let lease = lease_session_file(&path, LeaseFailure::Required).await?;
+            let lease = lease_session_file(&path, agent_dir, LeaseFailure::Required).await?;
             let manager = open_session_file(&path, session_dir, cwd, explicit_cwd_override).await?;
             Ok((manager, lease))
         }
-        None => Ok(fresh_session_with_lease(cwd, session_dir).await),
+        None => Ok(fresh_session_with_lease(cwd, session_dir, agent_dir).await),
     }
 }
 
@@ -486,12 +496,13 @@ async fn continue_session(
 async fn fresh_session_with_lease(
     cwd: &std::path::Path,
     session_dir: &std::path::Path,
+    agent_dir: &std::path::Path,
 ) -> (
     uh_core::session::manager::SessionManager,
     Option<uh_daemon::lease::SessionLease>,
 ) {
     let manager = uh_core::session::manager::SessionManager::persisted(cwd, session_dir);
-    lease_fresh_manager(manager).await
+    lease_fresh_manager(manager, agent_dir).await
 }
 
 /// How an acquisition failure is handled.
@@ -517,9 +528,10 @@ enum LeaseFailure {
 /// two writers end up on one file.
 async fn lease_session_file(
     session_path: &std::path::Path,
+    agent_dir: &std::path::Path,
     on_failure: LeaseFailure,
 ) -> Result<Option<uh_daemon::lease::SessionLease>, String> {
-    let agent_dir = crate::config::get_agent_dir();
+    let agent_dir = agent_dir.to_path_buf();
     let path = session_path.to_path_buf();
     // The acquire sweeps the lease table, takes the guard and may wait out a
     // slow holder (file I/O and sleeps): keep it off the async worker.
@@ -577,12 +589,13 @@ async fn lease_session_file(
 /// is unset, so it would leave production fresh sessions unleased.
 async fn lease_fresh_manager(
     manager: uh_core::session::manager::SessionManager,
+    agent_dir: &std::path::Path,
 ) -> (
     uh_core::session::manager::SessionManager,
     Option<uh_daemon::lease::SessionLease>,
 ) {
     let lease = match manager.get_session_file() {
-        Some(path) => lease_session_file(path, LeaseFailure::BestEffort)
+        Some(path) => lease_session_file(path, agent_dir, LeaseFailure::BestEffort)
             .await
             .ok()
             .flatten(),

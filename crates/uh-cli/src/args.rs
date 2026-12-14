@@ -234,6 +234,36 @@ fn context_strings(error: &clap::Error, kind: clap::error::ContextKind) -> Vec<S
     }
 }
 
+/// The index of the real `-->` separator in `args`, if any: the first
+/// literal `--` clap consumed AS the separator, not as an option value.
+/// `--system-prompt --` / `--append-system-prompt --` take `--` as their
+/// (allow-hyphen) value, and a value option's next token is its value
+/// whatever it spells; the naive first-`--` scan misclassified the
+/// `@file` after such a value as a message.
+fn real_separator(args: &[String]) -> Option<usize> {
+    const VALUE_OPTIONS: &[&str] = &[
+        "--mode", "--cwd", "--background-wait-ms", "--provider", "--model",
+        "--thinking", "--unharnessed-resume", "--fork", "--session-dir",
+        "--system-prompt", "--append-system-prompt",
+    ];
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--" {
+            return Some(i);
+        }
+        if let Some(long) = arg.strip_prefix("--") {
+            let name = long.split('=').next().unwrap_or(long);
+            let takes_value = VALUE_OPTIONS.contains(&format!("--{name}").as_str());
+            if takes_value && !long.contains('=') {
+                i += 1; // the next token is this option's value, even `--`
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
 /// Parse the CLI arguments with clap. The flag surface, the value tokenizing
 /// and the positional positions are clap's; the value validation mirrors the TS
 /// product's `runtimeConfigFromArgs` checks.
@@ -257,13 +287,17 @@ pub fn parse_args(args: &[String]) -> Args {
     // clap reports where each positional landed in the argv it parsed; the
     // `--` separator it consumed is the only thing it does not report, so it
     // is read once from the raw args.
-    let separator = args.iter().position(|arg| arg == "--");
+    let separator = real_separator(args);
+    let mut bare_dash = false;
     if let (Some(positions), Some(values)) = (
         matches.indices_of("positional"),
         matches.get_many::<String>("positional"),
     ) {
         for (raw, value) in positions.zip(values) {
-            let after_separator = separator.is_some_and(|sep| raw > sep);
+            let after_separator = separator.is_some_and(|sep| raw > sep); // clap indices are args-relative (validated by tests)
+            if value == "-" && !after_separator {
+                bare_dash = true;
+            }
             if !after_separator && value.starts_with('@') && value.len() > 1 {
                 result.file_args.push(value[1..].to_string());
             } else {
@@ -271,7 +305,6 @@ pub fn parse_args(args: &[String]) -> Args {
             }
         }
     }
-    let bare_dash = result.messages.iter().any(|message| message == "-");
 
     // A matched subcommand is not a message: its words belong to clap.
     if matches.subcommand().is_some() {
@@ -493,7 +526,25 @@ pub fn render_command_help(path: &[&str]) -> Option<String> {
 /// sits at the top. `None` when the argv asks for no page — `unharnessed help`
 /// is a message, and a flag meant as a value still spells `--flag=-h`.
 #[must_use]
+/// Cheap gate for the probe parse: a help request must spell `-h`,
+/// a short cluster containing `h`, `--help`, or `--help=...` somewhere
+/// in the argv. Without such a token the full clap tree + relaxed probe
+/// parse would only answer `None`, so skip building it on every launch.
+/// (False positives from value positions still run the probe, which
+/// answers correctly.)
+fn help_token_present(args: &[String]) -> bool {
+    args.iter().any(|arg| {
+        arg == "-h"
+            || arg.starts_with("--help=")
+            || arg == "--help"
+            || (arg.starts_with('-') && !arg.starts_with("--") && arg[1..].contains('h'))
+    })
+}
+
 pub(crate) fn help_request(args: &[String]) -> Option<Vec<String>> {
+    if !help_token_present(args) {
+        return None;
+    }
     // Ask clap, do not re-read the argv: it knows that `-ph` is a cluster of
     // `-p` and `-h`, that `--` ends the flags, and which subcommand a page
     // belongs to. A probe parse keeps one tokenizer in the crate.

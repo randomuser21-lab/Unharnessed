@@ -9,7 +9,19 @@ fn main() -> std::process::ExitCode {
     // (file-only - the terminal UI owns the terminal). `UNHARNESSED_LOG=off`
     // installs nothing.
     let _log = uh_cli::init_logging();
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    // `args_os`, not `args`: the iterator panics on a non-UTF8 argument
+    // before any catch_unwind wrapper exists. Non-UTF8 argv is a clean
+    // usage error, not a panic.
+    let mut args: Vec<String> = Vec::new();
+    for arg in std::env::args_os().skip(1) {
+        match arg.into_string() {
+            Ok(arg) => args.push(arg),
+            Err(_) => {
+                eprintln!("Error: invalid UTF-8 in command-line argument");
+                return std::process::ExitCode::from(2);
+            }
+        }
+    }
     let code = uh_cli::main_with_runtime(&args);
     // Return the code instead of `process::exit`: destructors and the stdio
     // flush run on the way out. There is nothing to flush in the log sink

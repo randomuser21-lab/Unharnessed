@@ -36,7 +36,6 @@ path = "src/main.rs"
 
 [dev-dependencies]
 tempfile = "3"
-libc = "0.2"
 futures = { workspace = true }
 toml = "0.8"
 

@@ -44,11 +44,25 @@ fn handled() -> PublicCommandResult {
     }
 }
 
+/// Classify the first argv token for the persistent log: a known verb or
+/// `flag`/`message`, never the token itself. A bare prompt's first word
+/// is user text and must not land in harness.jsonl.
+fn command_for_log(args: &[String]) -> &'static str {
+    match args.first().map(String::as_str) {
+        None => "-",
+        Some("model") => "model",
+        Some("completions") => "completions",
+        Some("man") => "man",
+        Some(token) if token.starts_with('-') && token.len() > 1 => "flag",
+        Some(_) => "message",
+    }
+}
+
 /// Route the argv through the public command layer, mirroring
 /// `handlePublicCommand`. All errors are printed directly; the result reports
 /// whether the invocation was fully handled and with which exit code.
 pub fn handle_public_command(args: &[String]) -> PublicCommandResult {
-    let command = args.first().map_or("-", String::as_str);
+    let command = command_for_log(args);
     let result = handle_public_command_inner(args);
     tracing::info!(
         target: "harness.cli",
@@ -88,4 +102,23 @@ fn print_requested_help(path: &[String]) -> PublicCommandResult {
         format!("Unknown command: {}", path.join(" ")),
         Some(format!("Run \"{APP_NAME} --help\" for the command list.")),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn log_classification_never_carries_user_text() {
+        let v = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(command_for_log(&v(&[])), "-");
+        assert_eq!(command_for_log(&v(&["fix", "the", "tests"])), "message");
+        assert_eq!(command_for_log(&v(&["model", "list"])), "model");
+        assert_eq!(command_for_log(&v(&["completions", "bash"])), "completions");
+        assert_eq!(command_for_log(&v(&["man"])), "man");
+        assert_eq!(command_for_log(&v(&["--help"])), "flag");
+        assert_eq!(command_for_log(&v(&["--model=secret-model"])), "flag");
+        assert_eq!(command_for_log(&v(&["-p"])), "flag");
+        assert_eq!(command_for_log(&v(&["-"])), "message");
+    }
 }

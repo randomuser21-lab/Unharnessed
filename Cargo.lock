@@ -2600,7 +2600,6 @@ dependencies = [
  "clap_complete",
  "clap_mangen",
  "futures",
- "libc",
  "parking_lot",
  "serde",
  "serde_json",
