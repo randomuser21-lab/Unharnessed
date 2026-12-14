@@ -485,11 +485,14 @@ mod tests {
         // The exact lookup by that name matches the constructed skill; the
         // emitted block must still parse as ONE block.
         if used.is_some() {
-            let parsed = uh_types::skill_blocks::parse_skill_block(&expanded)
-                .expect("escaped block parses");
-            assert!(!parsed.name.contains('"'), "name attr escaped: {}", parsed.name);
+            let parsed =
+                uh_types::skill_blocks::parse_skill_block(&expanded).expect("escaped block parses");
+            assert!(
+                !parsed.name.contains('"'),
+                "name attr escaped: {}",
+                parsed.name
+            );
             assert!(!parsed.name.contains('\n'));
         }
     }
-
 }

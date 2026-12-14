@@ -131,13 +131,14 @@ pub fn is_persisted_todo_state(data: &Value) -> bool {
 #[must_use]
 pub fn normalize_todo_state(mut state: TodoState) -> TodoState {
     let mut seen = std::collections::HashSet::new();
-    state.items.retain(|item| item.id > 0 && seen.insert(item.id));
+    state
+        .items
+        .retain(|item| item.id > 0 && seen.insert(item.id));
     state.items.truncate(MAX_TODO_ITEMS);
     // An item carrying u64::MAX would saturate `next_id` at MAX and the next
     // add would reuse the id: remap it to the smallest unused positive id.
     if state.items.iter().any(|item| item.id == u64::MAX) {
-        let used: std::collections::HashSet<u64> =
-            state.items.iter().map(|item| item.id).collect();
+        let used: std::collections::HashSet<u64> = state.items.iter().map(|item| item.id).collect();
         let mut spare = 1u64;
         while spare != u64::MAX && used.contains(&spare) {
             spare += 1;

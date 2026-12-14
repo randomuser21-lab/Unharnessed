@@ -277,5 +277,4 @@ mod tests {
         assert_eq!(parsed.items[0].id, 1);
         assert!(!parsed.items[0].text.contains('\n'));
     }
-
 }

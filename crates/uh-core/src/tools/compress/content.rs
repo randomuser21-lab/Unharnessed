@@ -121,9 +121,9 @@ pub enum ParseError {
 /// are identical to the old chars/4 estimate.
 #[must_use]
 pub fn tokens(text: &str) -> u32 {
-    let quarters = text
-        .chars()
-        .fold(0u64, |sum, c| sum.saturating_add(if is_cjk(c) { 4 } else { 1 }));
+    let quarters = text.chars().fold(0u64, |sum, c| {
+        sum.saturating_add(if is_cjk(c) { 4 } else { 1 })
+    });
     u32::try_from(quarters.div_ceil(4)).unwrap_or(u32::MAX)
 }
 
@@ -793,5 +793,4 @@ mod tests {
         assert_eq!(tokens("压缩abcd"), 3);
         assert_eq!(tokens(""), 0);
     }
-
 }
