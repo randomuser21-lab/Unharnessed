@@ -382,6 +382,14 @@ struct RepairHandle {
 struct ManifestStat {
     mtime: std::time::SystemTime,
     size: u64,
+    /// Device + inode + ctime: witnesses an mtime+size pair cannot give.
+    /// A replacement file (rename-over) changes inode even with preserved
+    /// mtime; an in-place rewrite preserving mtime+size still moves ctime
+    /// (ctime cannot be reset from user space).
+    dev: u64,
+    ino: u64,
+    ctime: i64,
+    ctime_nsec: i64,
 }
 
 /// One-shot post-restore snapshot skip: the debounced auto-snapshot that
@@ -521,8 +529,26 @@ struct Guarded {
 
 struct ChildHandle {
     pid: i32,
+    /// Platform start-id captured at spawn: witness that a pid still
+    /// names THIS child. `None` when the platform could not read one
+    /// at spawn (bare-pid fallback).
+    start_id: Option<String>,
     stdin: Arc<tokio::sync::Mutex<Option<tokio::process::ChildStdin>>>,
     exit_rx: tokio::sync::watch::Receiver<Option<ExitInfo>>,
+}
+
+/// True when `pid` may still be signaled as the child this handle
+/// describes: with a recorded start-id, only when the live process's
+/// start-id still matches (a reused pid must never be killed as the
+/// kernel); without one, the bare-pid fallback.
+fn pid_identity_current(pid: i32, start_id: Option<&str>) -> bool {
+    if pid <= 0 {
+        return false;
+    }
+    match start_id {
+        None => true,
+        Some(recorded) => orphan_journal::get_process_start_id(pid).as_deref() == Some(recorded),
+    }
 }
 
 /// The RLM kernel manager: owns one `python -m rlm.repl` subprocess and the
@@ -544,7 +570,7 @@ impl std::fmt::Debug for ReplKernelManager {
 
 pub(crate) struct Inner {
     options: KernelManagerOptions,
-    freshness_stat_probe: std::sync::atomic::AtomicBool,
+    freshness_stat_probe: Arc<std::sync::atomic::AtomicBool>,
     resolved_python: Mutex<Option<std::path::PathBuf>>,
     guarded: Mutex<Guarded>,
     child: Mutex<Option<ChildHandle>>,
@@ -657,7 +683,7 @@ impl ReplKernelManager {
     pub fn new(options: KernelManagerOptions) -> Self {
         let inner = Arc::new(Inner {
             options,
-            freshness_stat_probe: std::sync::atomic::AtomicBool::new(false),
+            freshness_stat_probe: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             resolved_python: Mutex::new(None),
             guarded: Mutex::new(Guarded {
                 state: KernelState::Idle,
@@ -762,5 +788,24 @@ impl ReplKernelManager {
     #[must_use]
     pub(crate) fn kernel_stderr(&self) -> String {
         lock(&self.inner.guarded).kernel_stderr.contents()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pid_identity_current;
+    #[test]
+    fn recorded_identity_must_match_the_live_process() {
+        let own_pid = std::process::id() as i32;
+        let own_id = crate::kernel::orphan_journal::get_process_start_id(own_pid)
+            .expect("own pid start-id must be readable");
+        assert!(pid_identity_current(own_pid, Some(&own_id)));
+        assert!(!pid_identity_current(own_pid, Some("proc:0")));
+    }
+    #[test]
+    fn unrecorded_identity_falls_back_to_bare_pid() {
+        assert!(pid_identity_current(std::process::id() as i32, None));
+        assert!(!pid_identity_current(0, None));
+        assert!(!pid_identity_current(-1, None));
     }
 }

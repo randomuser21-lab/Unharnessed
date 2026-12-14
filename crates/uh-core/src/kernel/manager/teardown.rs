@@ -1,9 +1,9 @@
 //! Teardown: graceful shutdown, resource cleanup, and process killing.
 
 use super::{
-    json, live_kernels, lock, oneshot, orphan_journal, Arc, Duration, Inner, KernelChange,
-    KernelShutdownOptions, KernelState, Ordering, Signal, HOST_REQUEST_SHUTDOWN_TIMEOUT_MS,
-    KERNEL_SHUTDOWN_TIMEOUT_MS,
+    json, live_kernels, lock, oneshot, orphan_journal, pid_identity_current, Arc, Duration, Inner,
+    KernelChange, KernelShutdownOptions, KernelState, Ordering, Signal,
+    HOST_REQUEST_SHUTDOWN_TIMEOUT_MS, KERNEL_SHUTDOWN_TIMEOUT_MS,
 };
 
 // ---------------------------------------------------------------------------
@@ -147,11 +147,17 @@ impl Inner {
                 *stdin = None;
             }
             let pid = child.pid;
-            // Detached descendants (a child in its own session)
-            // leave the kernel's process group and are not journaled, so the
-            // kernel's kill below would orphan them: reap them first.
-            kill_descendants(pid);
-            let signaled = kill_process(pid, kill_signal);
+            // Signal only when pid still names OUR child (start-id
+            // witness): an exited kernel's reused pid is an innocent
+            // process and must never be killed by bare pid.
+            let signaled = if pid_identity_current(pid, child.start_id.as_deref()) {
+                // Detached descendants (own session) leave the kernel's
+                // group and are not journaled: reap them before the kill.
+                kill_descendants(pid);
+                kill_process(pid, kill_signal)
+            } else {
+                false
+            };
             // Inactive only when the signal proved the pid still named our child.
             if pid > 0 && signaled {
                 orphan_journal::record_orphan_process_state(pid, false);
@@ -186,8 +192,10 @@ fn kill_descendants(root: i32) {
     collect_descendants(root, &mut descendants);
     // Deepest first (the collection pushes a child after its own subtree):
     // killing a parent only re-parents what is below it, never the list.
-    for pid in descendants {
-        let _ = crate::platform::process::kill_process_group_or_pid(pid);
+    for (pid, start_id) in descendants {
+        if pid_identity_current(pid, start_id.as_deref()) {
+            let _ = crate::platform::process::kill_process_group_or_pid(pid);
+        }
     }
 }
 
@@ -195,7 +203,7 @@ fn kill_descendants(root: i32) {
 /// `/proc/<pid>/task/*/children` (one file per thread: a child is listed
 /// under the thread that forked it). A missing `/proc` (non-Linux Unix)
 /// collects nothing and leaves the kernel's own kill as the fallback.
-fn collect_descendants(pid: i32, out: &mut Vec<i32>) {
+fn collect_descendants(pid: i32, out: &mut Vec<(i32, Option<String>)>) {
     let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
         return;
     };
@@ -208,7 +216,7 @@ fn collect_descendants(pid: i32, out: &mut Vec<i32>) {
             .filter_map(|child| child.parse::<i32>().ok())
         {
             collect_descendants(child, out);
-            out.push(child);
+            out.push((child, orphan_journal::get_process_start_id(child)));
         }
     }
 }

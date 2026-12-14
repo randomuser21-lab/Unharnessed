@@ -92,6 +92,12 @@ pub(crate) struct ProvisionerState {
     /// The last revive, until the host takes it to show.
     unreported_restore: Option<RestoreResult>,
     disposed: bool,
+    /// A `kill()` landed while this startup was in flight: the boot's
+    /// publish step must tear its kernel down instead of parking it.
+    /// `kill()` is synchronous and cannot join the startup the way
+    /// `dispose()` now does, so the request is recorded here and consumed
+    /// exactly once by `run_startup` (publish or failure settlement).
+    startup_kill_requested: bool,
     /// Snapshot policy of the dispose that aborted a startup, honored by
     /// the failed startup's own teardown.
     dispose_snapshot: bool,
@@ -158,6 +164,7 @@ impl IpythonKernelProvisioner {
                     last_restore: None,
                     unreported_restore: None,
                     disposed: false,
+                    startup_kill_requested: false,
                     dispose_snapshot: true,
                     pending_stop: None,
                 }),
@@ -448,15 +455,26 @@ impl IpythonKernelProvisioner {
 
     pub async fn dispose(&self, options: Option<KernelShutdownOptions>) {
         let snapshot = options.is_none_or(|o| o.snapshot);
-        {
+        let (manager, startup) = {
             let mut state = self.lock_state();
             state.dispose_snapshot = snapshot;
             state.disposed = true;
-        }
+            (state.manager.take(), state.startup.take())
+        };
         self.inner.dispose_signal.abort();
-        let manager = {
-            let mut state = self.lock_state();
-            state.manager.take()
+        // Join a startup still in flight (like `stop_kernel`): taking only
+        // the already-published manager let a boot that finished after
+        // this dispose publish a kernel nobody would ever shut down.
+        // The latch settles only after `run_startup`'s publish step, which
+        // re-checks `disposed` and tears a raced kernel down itself; a
+        // manager that nevertheless landed is taken and shut down below.
+        let manager = if manager.is_some() {
+            manager
+        } else if let Some(startup) = startup {
+            let _ = startup.wait_or_abort(None, "Kernel startup aborted").await;
+            self.lock_state().manager.take()
+        } else {
+            None
         };
         if let Some(manager) = manager {
             let _ = manager
@@ -470,7 +488,16 @@ impl IpythonKernelProvisioner {
 
     /// Kill the owned kernel without a final snapshot (busy-kernel restart).
     pub fn kill(&self) {
-        let manager = self.lock_state().manager.take();
+        let manager = {
+            let mut state = self.lock_state();
+            if state.startup.is_some() {
+                // Synchronous kill cannot join the boot: record the
+                // request so `run_startup` tears its kernel down at the
+                // publish step instead of parking a live kernel here.
+                state.startup_kill_requested = true;
+            }
+            state.manager.take()
+        };
         if let Some(manager) = manager {
             manager.kill();
         }

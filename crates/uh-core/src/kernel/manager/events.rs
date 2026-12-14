@@ -202,7 +202,16 @@ impl Inner {
         }
         drop(buffers);
         if let Some(on_stream) = &execution.opts.on_stream {
-            on_stream(text, stream);
+            // The callback is host code running on the stdout reader task:
+            // an uncaught panic there kills the reader, and every later
+            // frame (including the settle) is lost with it. Land the
+            // failure in diagnostics instead (the stream text above is
+            // already recorded, so nothing is lost).
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| on_stream(text, stream)))
+                .is_err()
+            {
+                self.append_diagnostic("kernel on_stream callback failed");
+            }
         }
     }
 

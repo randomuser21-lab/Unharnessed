@@ -5,7 +5,8 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use anyhow::{anyhow, Context};
 use sha2::Digest;
@@ -74,16 +75,133 @@ pub(crate) struct BootstrapVersion {
     python_skills: Option<Vec<BootstrapPythonSkill>>,
 }
 
+/// Outer-future-drop cancellation for a blocking child.
+pub(crate) struct ChildCancelWatch {
+    cancelled: Arc<AtomicBool>,
+    pid: Arc<Mutex<Option<i32>>>,
+}
+#[derive(Clone)]
+pub(crate) struct ChildCancelHandle {
+    cancelled: Arc<AtomicBool>,
+    pid: Arc<Mutex<Option<i32>>>,
+}
+impl ChildCancelWatch {
+    pub(crate) fn new() -> Self {
+        Self {
+            cancelled: Arc::new(AtomicBool::new(false)),
+            pid: Arc::new(Mutex::new(None)),
+        }
+    }
+    pub(crate) fn handle(&self) -> ChildCancelHandle {
+        ChildCancelHandle {
+            cancelled: Arc::clone(&self.cancelled),
+            pid: Arc::clone(&self.pid),
+        }
+    }
+}
+impl Drop for ChildCancelWatch {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        if let Some(pid) = self
+            .pid
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            let _ = crate::platform::process::kill_pid(pid, crate::platform::process::Signal::Kill);
+        }
+    }
+}
+impl ChildCancelHandle {
+    fn register(&self, pid: i32) {
+        *self
+            .pid
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(pid);
+        if self.cancelled.load(Ordering::SeqCst) {
+            let _ = crate::platform::process::kill_pid(pid, crate::platform::process::Signal::Kill);
+        }
+    }
+    fn clear(&self) {
+        *self
+            .pid
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+}
+#[derive(Debug)]
+pub(crate) enum ChildWaitError {
+    Timeout,
+    Cancelled,
+    Io(std::io::Error),
+}
+impl std::fmt::Display for ChildWaitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Timeout => write!(f, "timed out"),
+            Self::Cancelled => write!(f, "cancelled"),
+            Self::Io(e) => write!(f, "{e}"),
+        }
+    }
+}
+impl std::error::Error for ChildWaitError {}
+/// Poll try_wait until exit, timeout, or cancellation, killing the
+/// child on the latter two (never orphaning it).
+pub(crate) fn wait_child_bounded(
+    child: &mut std::process::Child,
+    timeout: std::time::Duration,
+    cancel: Option<&ChildCancelHandle>,
+) -> Result<std::process::ExitStatus, ChildWaitError> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if let Some(h) = cancel {
+                    h.clear();
+                }
+                return Ok(status);
+            }
+            Ok(None) => {}
+            Err(e) => return Err(ChildWaitError::Io(e)),
+        }
+        let cancelled = cancel.is_some_and(ChildCancelHandle::is_cancelled);
+        if cancelled || std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            if let Some(h) = cancel {
+                h.clear();
+            }
+            return Err(if cancelled {
+                ChildWaitError::Cancelled
+            } else {
+                ChildWaitError::Timeout
+            });
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+const UV_CHILD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(900);
+
 async fn run_async(command: &str, args: &[String]) -> anyhow::Result<()> {
-    // Run on a blocking thread: the bootstrap is an IO-bound child process.
+    // Blocking thread (IO-bound child), bounded + cancellation-watched:
+    // dropping this future (leader cancellation under the dir lock)
+    // kills the uv child instead of orphaning a venv builder.
     let command = command.to_string();
     let args = args.to_vec();
-    tokio::task::spawn_blocking(move || {
+    let watch = ChildCancelWatch::new();
+    let handle = watch.handle();
+    let result = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
         let mut child = std::process::Command::new(&command);
         child.args(&args).stdin(Stdio::null());
-        let status = child
-            .status()
+        let mut child = child
+            .spawn()
             .with_context(|| format!("failed to spawn {command}"))?;
+        handle.register(child.id() as i32);
+        let status = wait_child_bounded(&mut child, UV_CHILD_TIMEOUT, Some(&handle))
+            .map_err(|e| anyhow!("{command} {} {e}", args.join(" ")))?;
         if status.success() {
             Ok(())
         } else {
@@ -96,7 +214,9 @@ async fn run_async(command: &str, args: &[String]) -> anyhow::Result<()> {
         }
     })
     .await
-    .map_err(|e| anyhow!("bootstrap task join failed: {e}"))?
+    .map_err(|e| anyhow!("bootstrap task join failed: {e}"))?;
+    drop(watch);
+    result
 }
 
 pub(crate) async fn bootstrap_venv(

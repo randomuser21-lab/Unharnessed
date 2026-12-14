@@ -691,11 +691,13 @@ impl Inner {
 }
 
 /// File-stat identity of a snapshot manifest; `None` when it cannot be stated.
-/// Releases the probe claim on any exit path, including a dropped future
-/// (see [`stats_after_commit`]).
-struct ProbeClaimGuard<'a>(&'a std::sync::atomic::AtomicBool);
+/// Owns the probe claim (`Arc`): the guard lives inside the blocking
+/// probe task itself, so the claim is held until the stat actually
+/// returns — see [`stats_after_commit`] for why a timeout must not
+/// release it early.
+struct ProbeClaimGuard(std::sync::Arc<std::sync::atomic::AtomicBool>);
 
-impl Drop for ProbeClaimGuard<'_> {
+impl Drop for ProbeClaimGuard {
     fn drop(&mut self) {
         self.0.store(false, std::sync::atomic::Ordering::Release);
     }
@@ -709,7 +711,7 @@ impl Drop for ProbeClaimGuard<'_> {
 /// flight (or times out) reads as `(None, None)`, which NEVER matches —
 /// the consult treats it as not-fresh and the arm refuses to memoize.
 async fn stats_after_commit(
-    claim: &std::sync::atomic::AtomicBool,
+    claim: &std::sync::Arc<std::sync::atomic::AtomicBool>,
     cfg: &crate::kernel::shared::KernelSnapshotConfig,
 ) -> (Option<ManifestStat>, Option<ManifestStat>) {
     let payload = cfg.path.clone();
@@ -719,13 +721,19 @@ async fn stats_after_commit(
     if claim.swap(true, std::sync::atomic::Ordering::AcqRel) {
         return (None, None);
     }
-    // A drop guard, not a trailing store: the capture future can be
-    // dropped at ANY await (the debounce timer's abort, a teardown) — a
-    // cancelled probe must release the claim or every later call would
-    // read as in-flight and the skip would stay off for the manager's
-    // lifetime.
-    let _guard = ProbeClaimGuard(claim);
+    // The claim is released by a guard INSIDE the blocking probe, when
+    // the stat actually returns — not when this future stops waiting.
+    // A timeout (or a dropped capture future) detaches the blocking
+    // task, which may stay wedged on a stalled filesystem for unbounded
+    // time; releasing the claim at timeout would let every later capture
+    // spawn another wedged probe, accumulating blocked pool tasks
+    // without bound. Holding the claim until the wedged stat returns
+    // keeps exactly one probe in flight; every other caller reads
+    // no-stats (never fresh) meanwhile. The guard also covers a panicked
+    // probe task, so a failure cannot latch the claim forever.
+    let probe_claim = claim.clone();
     let probe = tokio::task::spawn_blocking(move || {
+        let _guard = ProbeClaimGuard(probe_claim);
         (manifest_stat_of(&payload), manifest_stat_of(&manifest))
     });
     match tokio::time::timeout(STAT_TIMEOUT, probe).await {
@@ -734,9 +742,22 @@ async fn stats_after_commit(
     }
 }
 fn manifest_stat_of(path: &std::path::Path) -> Option<ManifestStat> {
-    std::fs::metadata(path).ok().map(|m| ManifestStat {
-        mtime: m.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH),
-        size: m.len(),
+    std::fs::metadata(path).ok().map(|m| {
+        #[cfg(unix)]
+        let (dev, ino, ctime, ctime_nsec) = {
+            use std::os::unix::fs::MetadataExt;
+            (m.dev(), m.ino(), m.ctime(), m.ctime_nsec())
+        };
+        #[cfg(not(unix))]
+        let (dev, ino, ctime, ctime_nsec) = (0, 0, 0, 0);
+        ManifestStat {
+            mtime: m.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH),
+            size: m.len(),
+            dev,
+            ino,
+            ctime,
+            ctime_nsec,
+        }
     })
 }
 
@@ -771,4 +792,45 @@ fn as_reason_array(fields: &Value, key: &str) -> Vec<SnapshotSkip> {
                 })
                 .collect()
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::manifest_stat_of;
+    #[cfg(unix)]
+    #[test]
+    fn preserved_mtime_replacement_changes_the_witness() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("payload.bin");
+        std::fs::write(&path, b"aaaa").unwrap();
+        let first = manifest_stat_of(&path).expect("payload stats");
+        let other = dir.path().join("payload.next");
+        std::fs::write(&other, b"bbbb").unwrap();
+        let mtime = first
+            .mtime
+            .duration_since(std::time::SystemTime::UNIX_EPOCH)
+            .unwrap();
+        let c_path = std::ffi::CString::new(other.as_os_str().as_encoded_bytes()).unwrap();
+        let times = [
+            libc::timespec {
+                tv_sec: 0,
+                tv_nsec: libc::UTIME_OMIT as _,
+            },
+            libc::timespec {
+                tv_sec: mtime.as_secs() as _,
+                tv_nsec: mtime.subsec_nanos() as _,
+            },
+        ];
+        let rc = unsafe { libc::utimensat(libc::AT_FDCWD, c_path.as_ptr(), times.as_ptr(), 0) };
+        assert_eq!(rc, 0, "utimensat: {}", std::io::Error::last_os_error());
+        let preserved = manifest_stat_of(&other).unwrap();
+        assert_eq!(preserved.mtime, first.mtime);
+        assert_eq!(preserved.size, first.size);
+        std::fs::rename(&other, &path).unwrap();
+        let second = manifest_stat_of(&path).unwrap();
+        assert_eq!(second.mtime, first.mtime);
+        assert_eq!(second.size, first.size);
+        assert_ne!(first, second, "inode/ctime witness must expose replacement");
+        assert_eq!(manifest_stat_of(&path), Some(second));
+    }
 }
