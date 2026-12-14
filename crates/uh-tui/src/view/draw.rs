@@ -50,6 +50,11 @@ pub(crate) fn draw(
     kept: &mut Kept,
 ) -> Screen {
     let (w, h) = (canvas.width, canvas.height);
+    // The rows the pointer can lift are taken again as this page is painted.
+    // A page painted neither by the too-small note nor the history screen
+    // lifts nothing, so what the last page left behind goes first.
+    kept.heads.clear();
+    kept.covered = None;
     if w < 44 || h < 12 {
         let note = fit(
             glyphs("The window is too small.", Ink::muted(), 0),
@@ -62,9 +67,6 @@ pub(crate) fn draw(
         header(canvas, ui, false);
         return history::draw(canvas, chat, ui, history, now);
     }
-    // The rows the pointer can lift are taken again as this page is painted.
-    kept.heads.clear();
-    kept.covered = None;
     let mut spots = header(canvas, ui, true);
     let panel = match (w >= PANEL_FROM, ui.panel) {
         (false, _) => 0,
@@ -191,27 +193,30 @@ fn over(
     }
     // The agent's skills panel, over the conversation's last rows, in place
     // of the plan's own. A menu opened over the message box is the nearer of
-    // the two: the panel stands down while one is open.
-    if ui.skills && !open {
-        if let Some((first, landed)) = crate::skills::draw(canvas, chat, ui, area) {
-            hits.retain(|hit| hit.y < first);
-            spots.extend(landed);
-            covered = Some(covered.map_or(first, |covered: u16| covered.min(first)));
-        }
-    } else if ui.todo {
-        // The read-only plan panel, over the conversation's last rows: the plan
-        // the session holds, read when a signal said it may have changed and
-        // never here, on the frame path.
-        chat.plan.refresh(chat.saved.as_ref());
-        if let Some(first) = crate::todo::draw(canvas, chat.plan.state(), area) {
-            hits.retain(|hit| hit.y < first);
-            covered = Some(covered.map_or(first, |covered: u16| covered.min(first)));
-        }
-    } else if let Some(index) = chat.side_turn() {
-        // The side question (`/btw`) as a transient follow-up over the last rows.
-        if let Some(first) = side(canvas, &chat.turns[index], area) {
-            hits.retain(|hit| hit.y < first);
-            covered = Some(covered.map_or(first, |covered: u16| covered.min(first)));
+    // the two: every panel stands down while one is open, or it would paint
+    // over the menu while the menu's rows still take the clicks.
+    if !open {
+        if ui.skills {
+            if let Some((first, landed)) = crate::skills::draw(canvas, chat, ui, area) {
+                hits.retain(|hit| hit.y < first);
+                spots.extend(landed);
+                covered = Some(covered.map_or(first, |covered: u16| covered.min(first)));
+            }
+        } else if ui.todo {
+            // The read-only plan panel, over the conversation's last rows: the plan
+            // the session holds, read when a signal said it may have changed and
+            // never here, on the frame path.
+            chat.plan.refresh(chat.saved.as_ref());
+            if let Some(first) = crate::todo::draw(canvas, chat.plan.state(), area) {
+                hits.retain(|hit| hit.y < first);
+                covered = Some(covered.map_or(first, |covered: u16| covered.min(first)));
+            }
+        } else if let Some(index) = chat.side_turn() {
+            // The side question (`/btw`) as a transient follow-up over the last rows.
+            if let Some(first) = side(canvas, &chat.turns[index], area) {
+                hits.retain(|hit| hit.y < first);
+                covered = Some(covered.map_or(first, |covered: u16| covered.min(first)));
+            }
         }
     }
     covered
@@ -324,7 +329,13 @@ fn conversation(
     let (top, rows, text) = area;
     let rows = usize::from(rows);
     let parts = transcript(chat, ui, usize::from(text), now, kept);
-    let length = parts.last().map_or(0, |part| part.from + part.rows);
+    // An empty part at the end adds nothing to how long the page is.
+    let length = parts
+        .iter()
+        .filter(|part| part.rows > 0)
+        .map(|part| part.from + part.rows)
+        .max()
+        .unwrap_or(0);
     let most = length.saturating_sub(rows);
     let first = ui.top.map_or(most, |top| top.min(most));
     let turns = (parts.iter())
@@ -352,6 +363,11 @@ fn conversation(
             }
             (None, None) => continue,
         };
+        // Off the page, a part's rows paint nothing and lift nothing: they
+        // were laid out above only for the count they add to the length.
+        if !seen {
+            continue;
+        }
         for (at, line) in lines.iter().enumerate() {
             let Some(row) = (part.from + at)
                 .checked_sub(first)
@@ -594,9 +610,9 @@ fn spinning(now: f64) -> Vec<Glyph> {
 
 /// The mark of a cell. A terminal has no pictures: Python's is its two
 /// letters in its blue; a command's, a prompt.
-fn mark(python: bool, shell: bool, failed: bool) -> Vec<Glyph> {
+fn mark(cell: bool, shell: bool, failed: bool) -> Vec<Glyph> {
     let danger = Ink::danger().alpha(0.85);
-    match (python, shell, failed) {
+    match (cell, shell, failed) {
         (false, ..) => glyphs("··", Ink::faint(), 0),
         (true, true, true) => glyphs(">_", danger, 0),
         (true, true, false) => glyphs(">_", Ink::muted(), 0),
@@ -634,9 +650,12 @@ fn side(canvas: &mut Canvas, turn: &Turn, area: (u16, u16, u16, u16)) -> Option<
         rows.extend(wrap(glyphs(question, Ink::text(), 0), inner));
     }
     let mut answer = String::new();
-    for item in &turn.items {
+    for (at, item) in turn.items.iter().enumerate() {
         if let Kind::Text(stream) = &item.kind {
-            answer.push_str(&acp::prose(&stream.text));
+            // The item still arriving holds back a tag half written, as the
+            // main answer does; what is over is shown as it stands.
+            let streaming = turn.running() && at + 1 == turn.items.len();
+            answer.push_str(&acp::screen(&stream.text, streaming));
         }
     }
     let answer = answer.trim();
@@ -646,8 +665,19 @@ fn side(canvas: &mut Canvas, turn: &Turn, area: (u16, u16, u16, u16)) -> Option<
     } else if turn.running() {
         rows.push(fit(glyphs("thinking…", Ink::faint(), 0), inner));
     }
-    let shown = rows.len().min(room);
-    let rows: Vec<Entry> = rows.into_iter().take(shown).map(Entry::of).collect();
+    // The newest rows show: what is still arriving is the tail of a long
+    // answer, and its head is what has already been read. The heading stays
+    // above them, so what this is and how to leave it stay in view too.
+    let rows: Vec<Entry> = if rows.len() > room {
+        let keep = room - 1;
+        let start = rows.len().saturating_sub(keep).max(1);
+        let mut shown: Vec<Entry> = Vec::with_capacity(room);
+        shown.push(Entry::of(rows[0].clone()));
+        shown.extend(rows.into_iter().skip(start).map(Entry::of));
+        shown
+    } else {
+        rows.into_iter().map(Entry::of).collect()
+    };
     float::panel(canvas, area, wide, &rows)
 }
 
@@ -669,6 +699,12 @@ struct Part {
 /// user's message and what answers it, so a message stays with its answer.
 const BETWEEN: usize = 2;
 
+/// How long a just-landed item keeps its turn from being kept: the kept
+/// turn's own calm period beside `kept.rs`, over which every fade and fold
+/// in its rows has settled. A turn is kept only once nothing in it is
+/// still arriving, at any age the turn itself may be.
+const LANDING: f64 = 2.0;
+
 /// The conversation, `width` cells wide: its turns one under the other, two
 /// rows of the page between them. The messages that wait are on the
 /// message box ([`queue`]).
@@ -686,9 +722,17 @@ fn transcript(chat: &Chat, ui: &Ui, width: usize, now: f64, kept: &mut Kept) -> 
     let mut parts: Vec<Part> = Vec::new();
     let mut place =
         |rows: usize, turn: Option<usize>, lines: Option<Vec<Line>>, key: Option<Key>| {
-            let end = parts.last().map_or(0, |part| part.from + part.rows);
+            // Where a part starts: after the last part that took rows, with
+            // the gap between turns. A part with none still takes that start
+            // — the start the next part will take — so it adds no gap of its
+            // own, leading, between or trailing.
+            let from = parts
+                .iter()
+                .rev()
+                .find(|part| part.rows > 0)
+                .map_or(0, |part| part.from + part.rows + BETWEEN);
             parts.push(Part {
-                from: if end > 0 { end + BETWEEN } else { 0 },
+                from,
                 rows,
                 turn,
                 lines,
@@ -704,7 +748,14 @@ fn transcript(chat: &Chat, ui: &Ui, width: usize, now: f64, kept: &mut Kept) -> 
         if turn.side {
             continue;
         }
-        if !still(turn, index, ui, now, folds_moving) {
+        // `still` watches the turn's own times; a late item pushed into a
+        // turn that ended long ago lands at today's time, and its rows
+        // laid out at that instant would be kept mid-fade, frozen there.
+        // While anything in the turn landed within the landing window it
+        // is laid out fresh, as a running turn is.
+        if !still(turn, index, ui, now, folds_moving)
+            || turn.items.iter().rev().any(|item| now - item.at <= LANDING)
+        {
             kept.turns.remove(&index);
             let lines = turn_lines(turn, index, ui, width, now);
             place(lines.len(), Some(index), Some(lines), None);
@@ -846,7 +897,7 @@ fn turn_lines(turn: &Turn, index: usize, ui: &Ui, width: usize, now: f64) -> Vec
     match &turn.state {
         TurnState::Cancelled => section(vec![Line::of(glyphs("Stopped", Ink::faint(), 0))]),
         TurnState::Failed(error) => section(
-            wrap(glyphs(error, Ink::danger(), 0), width)
+            wrap(glyphs(&acp::prose(error), Ink::danger(), 0), width)
                 .into_iter()
                 .map(Line::of)
                 .collect(),
@@ -1060,7 +1111,7 @@ fn item_lines(
                 Tone::Error => Ink::danger(),
             };
             Rc::new(
-                wrap(glyphs(text, ink, 0), width)
+                wrap(glyphs(&acp::prose(text), ink, 0), width)
                     .into_iter()
                     .map(|row| Line::of(row).faded(progress(now, item.at, FADE_IN)))
                     .collect::<Vec<Line>>(),
@@ -1237,7 +1288,9 @@ fn thought(
     now: f64,
 ) -> Vec<Line> {
     let live = ended.is_none();
-    let text = acp::prose(stream.text.trim());
+    // While it thinks, a tag still being written is held back whole, as the
+    // answer's is: half of one would show in the tail until it completes.
+    let text = acp::screen(stream.text.trim(), live);
     let opens = !live && !text.is_empty();
     let head = if live {
         let seconds = started.map_or(0.0, |started| now - started);
@@ -1329,7 +1382,10 @@ fn tool(item: &Item, fold: Fold, running: bool, ui: &Ui, width: usize, now: f64)
     let live = running && *status == ToolStatus::Running;
     let failed = *status == ToolStatus::Failed;
     let cell = (*ran == Ran::Python).then(|| summary(input));
-    let shell = cell.as_ref().is_some_and(|cell| cell.shell);
+    // A command run straight, not as Python calling a shell, is a cell too:
+    // its mark is the prompt a run of commands collapses to, danger included.
+    let command = *ran == Ran::Command;
+    let shell = command || cell.as_ref().is_some_and(|cell| cell.shell);
     let start = if live {
         joined([lead(spinning(now)), glyphs("Running", Ink::muted(), 0)])
     } else {
@@ -1338,7 +1394,7 @@ fn tool(item: &Item, fold: Fold, running: bool, ui: &Ui, width: usize, now: f64)
         } else {
             glyphs("Ran", Ink::muted(), 0)
         };
-        joined([lead(mark(cell.is_some(), shell, failed)), verb])
+        joined([lead(mark(cell.is_some() || command, shell, failed)), verb])
     };
     let opens = cell.is_some();
     let target = cell.map_or(Cow::Borrowed(title.as_str()), |cell| {
@@ -1347,7 +1403,7 @@ fn tool(item: &Item, fold: Fold, running: bool, ui: &Ui, width: usize, now: f64)
     let meta = match error {
         Some(error) if failed => joined([
             glyphs(" · ", Ink::faint(), 0),
-            glyphs(error, Ink::danger().alpha(0.85), 0),
+            glyphs(&acp::prose(error), Ink::danger().alpha(0.85), 0),
         ]),
         // The images it loaded into the context.
         _ if *images > 0 => {
@@ -1370,7 +1426,7 @@ fn tool(item: &Item, fold: Fold, running: bool, ui: &Ui, width: usize, now: f64)
         start,
         glyphs(" ", Ink::muted(), 0),
         fit(
-            glyphs(&target, Ink::of(INK, 0.82), 0),
+            glyphs(&acp::prose(&target), Ink::of(INK, 0.82), 0),
             width.saturating_sub(taken),
         ),
         meta,
@@ -1413,8 +1469,12 @@ fn sheet(code: &str, output: Option<&str>, failed: bool, width: usize) -> Vec<Li
             .map(move |row| Line::at(LEAD + 2, row).on(face, LEAD, width));
         std::iter::once(pad.clone()).chain(rows).chain([pad])
     };
-    let mut out: Vec<Line> =
-        part(python(code.trim_end(), 0), CODE_ROWS, crate::theme::code()).collect();
+    let mut out: Vec<Line> = part(
+        python(&acp::prose(code.trim_end()), 0),
+        CODE_ROWS,
+        crate::theme::code(),
+    )
+    .collect();
     let output = output
         .map(str::trim_end)
         .filter(|output| !output.is_empty());
@@ -1424,7 +1484,11 @@ fn sheet(code: &str, output: Option<&str>, failed: bool, width: usize) -> Vec<Li
         } else {
             Ink::muted()
         };
-        out.extend(part(glyphs(output, ink, 0), OUTPUT_ROWS, sunk()));
+        out.extend(part(
+            glyphs(&acp::prose(output), ink, 0),
+            OUTPUT_ROWS,
+            sunk(),
+        ));
     }
     out
 }
@@ -1583,5 +1647,313 @@ mod tests {
         assert!(shown.contains("[~] (2) second step"), "{shown}");
         assert!(shown.contains("[x] (3) third step"), "{shown}");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A whole copied tag, as an agent's prose sometimes carries one.
+    const TAG: &str = "< acp tokens=\"88\" type=\"assistant\">m00012< /acp>";
+    /// The same tag, half written: no closer yet.
+    const HALF_TAG: &str = "< acp tokens=\"88\" type=\"assistant\">m00012";
+
+    /// The characters `lines` draw, rows run together.
+    fn shown_text(lines: &[Line]) -> String {
+        let mut out = String::new();
+        for line in lines {
+            for glyph in &line.glyphs {
+                out.push(glyph.ch);
+                if let Some(more) = &glyph.more {
+                    out.push_str(more);
+                }
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    /// A finished turn at time zero, with `prompt` as its message.
+    fn done_turn(prompt: Option<&str>) -> Turn {
+        let mut turn = Turn::new(0.0, TurnState::Done);
+        turn.prompt = prompt.map(str::to_string);
+        turn.ended = Some(0.0);
+        turn
+    }
+
+    /// A stream holding `text`, as the wire left it.
+    fn streamed(text: &str) -> Stream {
+        let mut stream = Stream::default();
+        stream.text = text.to_string();
+        stream
+    }
+
+    #[test]
+    fn wave4_stale_heads_are_cleared_on_early_returns() {
+        let mut chat = Chat::default();
+        let mut turn = done_turn(Some("hello"));
+        turn.rewind = Some("before".to_string());
+        chat.turns.push(turn);
+        let ui = Ui {
+            editable: true,
+            ..Ui::default()
+        };
+        let mut kept = Kept::default();
+        let mut canvas = Canvas::new(80, 24);
+        draw(&mut canvas, &mut chat, &ui, 10.0, &mut kept);
+        assert!(!kept.heads.is_empty(), "a fold headline was drawn");
+        kept.covered = Some(3);
+        // Too small: the relift must find nothing of the page left behind.
+        let mut tiny = Canvas::new(30, 10);
+        draw(&mut tiny, &mut chat, &ui, 10.0, &mut kept);
+        assert!(kept.heads.is_empty(), "tiny window kept stale heads");
+        assert_eq!(kept.covered, None, "tiny window kept stale covered");
+        // Back to a full page, then away to the history screen.
+        let mut canvas = Canvas::new(80, 24);
+        draw(&mut canvas, &mut chat, &ui, 10.0, &mut kept);
+        assert!(!kept.heads.is_empty(), "a fold headline was drawn again");
+        let ui = Ui {
+            editable: true,
+            history: Some(crate::history::History::default()),
+            ..Ui::default()
+        };
+        let mut page = Canvas::new(80, 24);
+        draw(&mut page, &mut chat, &ui, 10.0, &mut kept);
+        assert!(kept.heads.is_empty(), "history kept stale heads");
+    }
+
+    #[test]
+    fn wave4_todo_and_side_stand_down_under_an_open_menu() {
+        let (root, mut chat) = saved_with_plan("menu");
+        let ui = Ui {
+            todo: true,
+            pick: Some(pick::Pick::Effort),
+            ..Ui::default()
+        };
+        let mut canvas = Canvas::new(80, 24);
+        let mut kept = Kept::default();
+        draw(&mut canvas, &mut chat, &ui, 0.0, &mut kept);
+        let shown = canvas.text(0, 0, 79, 23);
+        assert!(shown.contains("Reasoning effort"), "{shown}");
+        assert!(
+            !shown.contains("[ ] (1) first step"),
+            "plan painted over the menu: {shown}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+
+        let mut chat = Chat::default();
+        let mut turn = done_turn(Some("why?"));
+        turn.side = true;
+        turn.items.push(Item {
+            at: 0.0,
+            kind: Kind::Text(streamed("because")),
+        });
+        chat.turns.push(turn);
+        let ui = Ui {
+            pick: Some(pick::Pick::Effort),
+            ..Ui::default()
+        };
+        let mut canvas = Canvas::new(80, 24);
+        let mut kept = Kept::default();
+        draw(&mut canvas, &mut chat, &ui, 0.0, &mut kept);
+        let shown = canvas.text(0, 0, 79, 23);
+        assert!(shown.contains("Reasoning effort"), "{shown}");
+        assert!(
+            !shown.contains("side question"),
+            "side panel painted over the menu: {shown}"
+        );
+    }
+
+    #[test]
+    fn wave4_live_thought_holds_back_a_half_written_tag() {
+        let stream = streamed(&format!("thinking {HALF_TAG}"));
+        let lines = thought(
+            &stream,
+            Some(0.0),
+            None,
+            Fold::Item(0, 0),
+            &Ui::default(),
+            40,
+            1.0,
+        );
+        let shown = shown_text(&lines);
+        assert!(shown.contains("thinking"), "{shown}");
+        assert!(!shown.contains("< acp"), "half tag drawn: {shown}");
+    }
+
+    #[test]
+    fn wave4_streaming_side_answer_holds_back_a_half_written_tag() {
+        let mut turn = Turn::new(0.0, TurnState::Running);
+        turn.side = true;
+        turn.prompt = Some("why?".to_string());
+        turn.items.push(Item {
+            at: 0.0,
+            kind: Kind::Text(streamed(&format!("because {HALF_TAG}"))),
+        });
+        let mut canvas = Canvas::new(80, 24);
+        assert!(side(&mut canvas, &turn, (0, 0, 20, 40)).is_some());
+        let shown = canvas.text(0, 0, 79, 23);
+        assert!(shown.contains("because"), "{shown}");
+        assert!(!shown.contains("< acp"), "half tag drawn: {shown}");
+    }
+
+    #[test]
+    fn wave4_side_panel_shows_the_newest_rows_of_a_long_answer() {
+        let answer = (1..=30)
+            .map(|at| format!("line{at:02}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut turn = done_turn(Some("why?"));
+        turn.side = true;
+        turn.items.push(Item {
+            at: 0.0,
+            kind: Kind::Text(streamed(&answer)),
+        });
+        let mut canvas = Canvas::new(80, 24);
+        // Ten rows of room: the newest answer rows must be the ones showing.
+        assert!(side(&mut canvas, &turn, (0, 0, 13, 40)).is_some());
+        let shown = canvas.text(0, 0, 79, 23);
+        assert!(shown.contains("side question"), "{shown}");
+        assert!(shown.contains("line30"), "tail lost: {shown}");
+        assert!(!shown.contains("line05"), "head kept over tail: {shown}");
+    }
+
+    #[test]
+    fn wave4_a_single_command_carries_the_prompt_mark() {
+        let item = Item {
+            at: 0.0,
+            kind: Kind::Tool {
+                id: "c1".to_string(),
+                title: "bash".to_string(),
+                ran: Ran::Command,
+                status: ToolStatus::Failed,
+                input: "ls".to_string(),
+                output: None,
+                error: Some("boom".to_string()),
+                images: 0,
+            },
+        };
+        let lines = tool(&item, Fold::Item(0, 0), false, &Ui::default(), 60, 10.0);
+        let shown = shown_text(&lines);
+        assert!(shown.contains('>'), "{shown}");
+        assert!(!shown.contains("··"), "plain mark on a command: {shown}");
+        let mark = lines[0]
+            .glyphs
+            .iter()
+            .find(|glyph| glyph.ch == '>')
+            .expect("the prompt mark");
+        assert_eq!(mark.ink, Ink::danger().alpha(0.85));
+    }
+
+    #[test]
+    fn wave4_agent_surfaces_strip_copied_tags() {
+        // A notice.
+        let mut turn = done_turn(None);
+        turn.items.push(Item {
+            at: 0.0,
+            kind: Kind::Notice {
+                tone: Tone::Warning,
+                text: format!("careful {TAG} now"),
+            },
+        });
+        let shown = shown_text(&item_lines(&turn, 0, 0, &Ui::default(), 60, 10.0));
+        assert!(shown.contains("careful"), "{shown}");
+        assert!(!shown.contains("< acp"), "notice drew a tag: {shown}");
+
+        // A failed turn's error.
+        let mut turn = done_turn(None);
+        turn.state = TurnState::Failed(format!("failed {TAG}"));
+        let shown = shown_text(&turn_lines(&turn, 0, &Ui::default(), 60, 10.0));
+        assert!(shown.contains("failed"), "{shown}");
+        assert!(!shown.contains("< acp"), "failed error drew a tag: {shown}");
+
+        // A tool's title and its error.
+        let item = Item {
+            at: 0.0,
+            kind: Kind::Tool {
+                id: "t1".to_string(),
+                title: format!("bash {TAG}"),
+                ran: Ran::Other,
+                status: ToolStatus::Failed,
+                input: "input".to_string(),
+                output: None,
+                error: Some(format!("boom {TAG}")),
+                images: 0,
+            },
+        };
+        let shown = shown_text(&tool(
+            &item,
+            Fold::Item(0, 0),
+            false,
+            &Ui::default(),
+            80,
+            10.0,
+        ));
+        assert!(shown.contains("boom"), "{shown}");
+        assert!(
+            !shown.contains("< acp"),
+            "tool title/error drew a tag: {shown}"
+        );
+
+        // A cell's sheet: its code and what came out of it.
+        let code = format!("x = 1  # {TAG}");
+        let output = format!("result {TAG}");
+        let shown = shown_text(&sheet(&code, Some(&output), false, 80));
+        assert!(shown.contains("result"), "{shown}");
+        assert!(shown.contains("x = 1"), "{shown}");
+        assert!(!shown.contains("< acp"), "sheet drew a tag: {shown}");
+    }
+
+    #[test]
+    fn wave4_empty_turns_add_no_gap_and_no_length() {
+        let length = |turns: Vec<Turn>| {
+            let mut chat = Chat::default();
+            chat.turns = turns;
+            let ui = Ui::default();
+            let mut canvas = Canvas::new(80, 24);
+            let mut kept = Kept::default();
+            draw(&mut canvas, &mut chat, &ui, 10.0, &mut kept).length
+        };
+        assert_eq!(length(vec![done_turn(Some("hi"))]), 3);
+        assert_eq!(
+            length(vec![done_turn(Some("hi")), done_turn(None)]),
+            3,
+            "a trailing empty turn adds length"
+        );
+        assert_eq!(
+            length(vec![done_turn(None), done_turn(Some("hi"))]),
+            3,
+            "a leading empty turn adds a gap"
+        );
+        assert_eq!(
+            length(vec![
+                done_turn(Some("hi")),
+                done_turn(None),
+                done_turn(Some("yo"))
+            ]),
+            8,
+            "a middle empty turn doubles the gap"
+        );
+        assert_eq!(length(vec![done_turn(None)]), 0);
+    }
+
+    #[test]
+    fn wave4_a_late_item_is_not_kept_mid_fade() {
+        let mut turn = done_turn(Some("hi"));
+        turn.items.push(Item {
+            at: 10.0,
+            kind: Kind::Notice {
+                tone: Tone::Info,
+                text: "late".to_string(),
+            },
+        });
+        let mut chat = Chat::default();
+        chat.turns.push(turn);
+        let ui = Ui::default();
+        let mut kept = Kept::default();
+        // The turn ended long ago, but its newest item just landed: laid out
+        // fresh, not kept at the fade it lands with.
+        let parts = transcript(&chat, &ui, 40, 10.0, &mut kept);
+        assert!(parts[0].lines.is_some(), "late item kept mid-fade");
+        // Once the landing is long past, the turn is kept again.
+        let parts = transcript(&chat, &ui, 40, 13.0, &mut kept);
+        assert!(parts[0].lines.is_none(), "settled turn not kept");
+        assert!(kept.turns.contains_key(&0));
     }
 }
