@@ -122,7 +122,11 @@ impl WindowedSessionStore {
             // before the entry-ref format. This reader does not serve such a
             // session: decline here so the full reader answers with its
             // explicit refusal instead of a window of unref'd rows.
-            if kind != "session" && entry.seq().is_none() {
+            if kind != "session"
+                && entry
+                    .seq()
+                    .is_none_or(|seq| seq > uh_types::session::MAX_ENTRY_SEQ)
+            {
                 return Ok(None);
             }
             if kind == "session" {
@@ -228,13 +232,24 @@ impl WindowedSessionStore {
             }
         }
         let Some(FileEntry::Header {
-            header: SessionHeader {
-                version: Some(3), ..
-            },
+            header:
+                SessionHeader {
+                    version: Some(3),
+                    id: header_id,
+                    ..
+                },
         }) = &header
         else {
             return Ok(None);
         };
+        // The header id names `session-artifacts/<id>/` for every artifact
+        // write, so a crafted `../../..` id must never be adopted on this
+        // path (the full open refuses it in `set_session_file`). Decline to
+        // that reader, which refuses loudly, instead of serving a window
+        // over a traversal id.
+        if crate::session::validate_session_id(header_id).is_err() {
+            return Ok(None);
+        }
         if expected.is_some() {
             return Ok(None);
         }
@@ -279,10 +294,13 @@ impl WindowedSessionStore {
             .filter_map(|(index, row)| keep.contains(&index).then_some(row))
             .collect();
         for usage in older_usage.iter().rev().map(|(_, usage)| usage) {
-            older_path_stats.input += usage.input;
-            older_path_stats.output += usage.output;
-            older_path_stats.cache_read += usage.cache_read;
-            older_path_stats.cache_write += usage.cache_write;
+            older_path_stats.input = older_path_stats.input.saturating_add(usage.input);
+            older_path_stats.output = older_path_stats.output.saturating_add(usage.output);
+            older_path_stats.cache_read =
+                older_path_stats.cache_read.saturating_add(usage.cache_read);
+            older_path_stats.cache_write = older_path_stats
+                .cache_write
+                .saturating_add(usage.cache_write);
             older_path_stats.cost += usage.cost;
         }
         let first_user_message = first_user_line
@@ -359,14 +377,30 @@ impl WindowedSessionStore {
         // original `file` is seeked to the retained suffix afterwards.
         let mut header = Vec::new();
         {
+            // Bounded: the header is one small row, and a file that grew a
+            // giant first line after the sidecar was certified must decline
+            // to the reverse-scan path instead of allocating it whole.
             let mut header_reader = std::io::BufReader::new(file.try_clone()?);
-            header_reader.read_until(b'\n', &mut header)?;
+            header_reader
+                .by_ref()
+                .take(MAX_WINDOW_BYTES + 1)
+                .read_until(b'\n', &mut header)?;
+            if header.len() as u64 > MAX_WINDOW_BYTES {
+                return Ok(None);
+            }
         }
         reads.jsonl_bytes += header.len() as u64;
         reads.jsonl_ranges.push((0, header.len() as u64));
         let Ok(canonical) = serde_json::from_slice::<FileEntry>(&header) else {
             return Ok(None);
         };
+        // Same adoption gate as the cold path: a snapshot over a crafted
+        // header id must decline to the full reader, never be served.
+        if let FileEntry::Header { header } = &canonical {
+            if crate::session::validate_session_id(&header.id).is_err() {
+                return Ok(None);
+            }
+        }
         let file_len = file.metadata()?.len();
         if serde_json::to_string(&canonical)? != snapshot.header
             || snapshot.start < header.len() as u64
@@ -382,8 +416,16 @@ impl WindowedSessionStore {
             return Ok(None);
         }
         file.seek(SeekFrom::Start(snapshot.start))?;
+        // Re-bound at the read itself: the file may have grown between the
+        // metadata check above and this read, so take at most cap+1 bytes
+        // and decline (to the bounded reverse scan) on overflow.
         let mut suffix = String::new();
-        file.read_to_string(&mut suffix)?;
+        file.by_ref()
+            .take(MAX_WINDOW_BYTES + 1)
+            .read_to_string(&mut suffix)?;
+        if suffix.len() as u64 > MAX_WINDOW_BYTES {
+            return Ok(None);
+        }
         reads.jsonl_bytes += suffix.len() as u64;
         reads
             .jsonl_ranges
@@ -403,10 +445,12 @@ impl WindowedSessionStore {
         // A cached snapshot can never describe a pre-ref session, but the
         // window contract is the same either way: rows without a `seq` go to
         // the full reader, which refuses them explicitly.
-        if entries
-            .iter()
-            .any(|entry| !matches!(entry, FileEntry::Header { .. }) && entry.seq().is_none())
-        {
+        if entries.iter().any(|entry| {
+            !matches!(entry, FileEntry::Header { .. })
+                && entry
+                    .seq()
+                    .is_none_or(|seq| seq > uh_types::session::MAX_ENTRY_SEQ)
+        }) {
             return Ok(None);
         }
         reads.cache_hit = true;

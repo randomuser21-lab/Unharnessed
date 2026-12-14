@@ -71,6 +71,62 @@ fn failed_retained_write_stays_in_the_served_context() {
 }
 
 #[test]
+fn a_failed_custom_retained_write_withholds_the_durable_leaf() {
+    // Mirror of `failed_retained_write_stays_in_the_served_context` for the
+    // custom-message arm: the row stays served in memory, but the durable
+    // tip must not name it (the next row would parent to a missing id).
+    let tmp = tempfile::tempdir().unwrap();
+    let sessions = tmp.path().join("sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+    let assistant = uh_types::session::AgentMessage::Assistant(uh_types::ai::AssistantMessage {
+        content: vec![],
+        api: "openai-completions".to_string(),
+        provider: "test".to_string(),
+        model: "m".to_string(),
+        response_model: None,
+        response_id: None,
+        diagnostics: None,
+        usage: uh_types::ai::Usage::default(),
+        stop_reason: uh_types::ai::StopReason::Stop,
+        stop_reason_raw: None,
+        error_message: None,
+        timestamp: 0,
+        rest: serde_json::Map::default(),
+    });
+    let mut manager = SessionManager::persisted(tmp.path(), &sessions);
+    manager.append_message(assistant).unwrap();
+    manager.flush_now().unwrap();
+    let file = manager.get_session_file().unwrap().to_path_buf();
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    let (id, error) = manager.append_custom_message_retained(
+        "operator_note",
+        uh_types::ai::UserContent::Text("kept in memory".to_string()),
+        true,
+        None,
+    );
+    assert!(error.is_some(), "the durable write failed");
+    assert!(
+        manager.get_leaf_id() != Some(id.as_str()),
+        "the durable tip is not the unpersisted row"
+    );
+    let context = manager.active_context();
+    assert!(
+        context.messages.iter().any(|message| matches!(
+            message,
+            uh_types::session::AgentMessage::Custom(custom) if custom.custom_type == "operator_note"
+        )),
+        "the disclosure stays in the served context"
+    );
+    // `flush_now` retries the retained row (it must not be cleared as
+    // persisted): with the file restored it becomes the durable tip.
+    std::fs::remove_dir(&file).unwrap();
+    std::fs::write(&file, "").unwrap();
+    manager.flush_now().unwrap();
+    assert_eq!(manager.get_leaf_id(), Some(id.as_str()));
+}
+
+#[test]
 fn generated_entry_ids_are_unique_and_link_to_previous_entry() {
     let mut manager = SessionManager::in_memory(Path::new("/tmp"));
     let mut previous = None;

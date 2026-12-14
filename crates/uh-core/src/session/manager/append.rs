@@ -68,6 +68,8 @@ impl SessionManager {
         // A newer durable row supersedes any retained-but-unpersisted tip
         // the served context was still reaching for.
         self.unpersisted_leaf_id = None;
+        let appended = &self.file_entries[index];
+        self.note_block_scan_appended(appended);
         tracing::debug!(
             event = "session_appended",
             session_id = %self.session_id,
@@ -146,9 +148,12 @@ impl SessionManager {
         let start = if self.seq_reserved_through == 0 {
             self.next_seq
         } else {
-            self.next_seq.max(self.seq_reserved_through + 1)
+            self.next_seq
+                .max(self.seq_reserved_through.saturating_add(1))
         };
-        let through = start + SEQ_RESERVATION - 1;
+        let Some(through) = start.checked_add(SEQ_RESERVATION - 1) else {
+            return;
+        };
         // The tail of the ref space (the last, partial chunk below
         // `MAX_ENTRY_SEQ`) is never claimed: a chunk is claimed whole, because
         // the row that claims it spends the chunk's top ordinal. The few last
@@ -259,6 +264,8 @@ impl SessionManager {
                 self.leaf_id = Some(id);
             }
             self.unpersisted_leaf_id = None;
+            let appended = &self.file_entries[index];
+            self.note_block_scan_appended(appended);
         } else {
             // Keep the row in the served context even though it is not a
             // durable parent: `active_context` walks from this id, while
@@ -401,7 +408,9 @@ impl SessionManager {
     /// The whole-file answer is memoized by **file length**: the call sits under
     /// the session lock and a refused `compress` batch never touches the file, so
     /// without the memo the second attempt paid a full parse to learn the same
-    /// number. The key is sound because the one thing the scan reads —
+    /// number. Appends this manager journals extend the certification (see
+    /// `note_block_scan_appended`), so its own writes do not invalidate it.
+    /// The key is sound because the one thing the scan reads —
     /// `compression_block` rows — is append-only: this manager never rewrites or
     /// drops one, an append always grows the file, and the crash repair (which
     /// does drop rows) rewrites the file shorter. A rewrite that keeps the length
@@ -440,24 +449,61 @@ impl SessionManager {
                 ),
             }
         }
-        format!("b{}", highest + 1)
+        format!("b{}", highest.saturating_add(1))
     }
 
-    /// The memoized whole-file block ordinal for a file of `length` bytes.
-    ///
-    /// The ordinal is stored before the length: a reader that observes the new
-    /// length therefore observes the ordinal that belongs to it, and a reader
-    /// that misses sees the old length and re-parses (the safe side).
+    /// The memoized whole-file block ordinal for a file of `length` bytes:
+    /// `Some` only when a scan (or a whole-file rewrite, or an append this
+    /// manager itself journaled) certified exactly this length.
     fn cached_block_ordinal(&self, length: u64) -> Option<u64> {
-        use std::sync::atomic::Ordering;
-        (self.block_id_scan_length.load(Ordering::Relaxed) == length)
-            .then(|| self.block_id_scan_highest.load(Ordering::Relaxed))
+        let scan = self
+            .block_id_scan
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        (scan.0 != 0 && scan.0 == length).then_some(scan.1)
     }
 
-    fn cache_block_ordinal(&self, length: u64, highest: u64) {
-        use std::sync::atomic::Ordering;
-        self.block_id_scan_highest.store(highest, Ordering::Relaxed);
-        self.block_id_scan_length.store(length, Ordering::Relaxed);
+    pub(super) fn cache_block_ordinal(&self, length: u64, highest: u64) {
+        let mut scan = self
+            .block_id_scan
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *scan = (length, highest);
+    }
+
+    /// Extend a certified scan over a row this manager just appended: the
+    /// file grew by exactly that row, and its claimed ordinal (if it is a
+    /// block row) is folded in, so the next allocation need not re-parse
+    /// the whole file merely because its own append changed the length.
+    /// An uncertified scan stays uncertified (the first allocation scans).
+    fn note_block_scan_appended(&self, entry: &FileEntry) {
+        let Some(path) = self.session_file.as_deref() else {
+            return;
+        };
+        let claimed = crate::context::claimed_block_id(entry)
+            .and_then(crate::context::CompressionBlock::ordinal)
+            .unwrap_or(0);
+        let mut scan = self
+            .block_id_scan
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if scan.0 == 0 {
+            return;
+        }
+        scan.1 = scan.1.max(claimed);
+        if let Ok(metadata) = std::fs::metadata(path) {
+            scan.0 = metadata.len();
+        }
+    }
+
+    /// Invalidate the certified scan (a whole-entry replacement makes it
+    /// describe a different file than the one now held).
+    pub(super) fn invalidate_block_scan(&self) {
+        let mut scan = self
+            .block_id_scan
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *scan = (0, 0);
     }
 
     /// Journal a block transition (`expanded` / `retired`): a block is never
@@ -534,19 +580,27 @@ impl SessionManager {
         });
         let index = self.file_entries.len() - 1;
         let write_error = self.persist_entry(index).err();
-        // A disclosure row must stay reachable in memory even when the
-        // durable append fails: a context rebuild walks from this leaf and
-        // would otherwise drop the outcome the operator was told about.
-        // This keeps the pre-existing disclosure contract pinned by
-        // `record_survives_a_failed_disk_write`; the ordinary-message
-        // append path above keeps the stricter durable-leaf rule.
-        let entry = &self.file_entries[index];
-        if let Some(window) = &mut self.window {
-            window.append_entry(entry);
+        // Mirror `append_message_retained`: a disclosure row stays in
+        // `file_entries` (so a context rebuild does not drop the outcome
+        // the operator was told about), but on a failed write the durable
+        // leaf/id index and window snapshot are withheld and the row is
+        // marked unpersisted instead. Indexing it as durable would let the
+        // next row parent to an id absent on disk (a `BrokenParent` hole
+        // on reload) and would clear the marker `flush_now` retries from,
+        // so the gap could never heal.
+        if write_error.is_none() {
+            let entry = &self.file_entries[index];
+            if let Some(window) = &mut self.window {
+                window.append_entry(entry);
+            }
+            self.by_id.insert(id.clone(), index);
+            self.leaf_id = Some(id.clone());
+            self.unpersisted_leaf_id = None;
+            let appended = &self.file_entries[index];
+            self.note_block_scan_appended(appended);
+        } else {
+            self.unpersisted_leaf_id = Some(id.clone());
         }
-        self.by_id.insert(id.clone(), index);
-        self.leaf_id = Some(id.clone());
-        self.unpersisted_leaf_id = None;
         (id, write_error)
     }
 

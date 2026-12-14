@@ -139,12 +139,12 @@ pub struct SessionManager {
     /// the attribution point, so a session writes one reservation per chunk
     /// instead of one per row.
     seq_reserved_through: u64,
-    /// The whole-file block-ordinal scan, memoized by file length (see
-    /// [`Self::next_compression_block_id`]). Atomics because the allocator is a
-    /// `&self` read taken under the session lock: a torn pair only costs a
-    /// re-parse, never an answer from a stale scan.
-    block_id_scan_length: std::sync::atomic::AtomicU64,
-    block_id_scan_highest: std::sync::atomic::AtomicU64,
+    /// The whole-file block-ordinal scan, memoized as `(certified file
+    /// length, highest ordinal)` behind one mutex (see
+    /// [`Self::next_compression_block_id`]): the allocator is a `&self` read
+    /// taken under the session lock, and one lock keeps the pair from ever
+    /// being observed torn. A certified length of 0 means "not certified".
+    block_id_scan: std::sync::Mutex<(u64, u64)>,
     persist_listeners: Vec<SessionPersistListener>,
     /// The last [`build_session_context`](super::build_session_context)
     /// result and the entry/leaf state it was built from: the usage report

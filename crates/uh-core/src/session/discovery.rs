@@ -137,6 +137,14 @@ pub fn scan_session_headers(session_dir: &Path) -> Vec<SessionHeaderInfo> {
         if path.extension().and_then(|ext| ext.to_str()) != Some("jsonl") {
             continue;
         }
+        // A FIFO named `*.jsonl` would block the header read forever and a
+        // symlink would follow the scan outside the session dir: only
+        // regular files that are not symlinks are read (the same guard the
+        // path-like selector applies, reused here where the scan is blind).
+        match entry.file_type() {
+            Ok(kind) if kind.is_file() && !kind.is_symlink() => {}
+            _ => continue,
+        }
         if let Some(header) = read_session_header(&path) {
             if header.id.is_empty() || header.cwd.is_empty() {
                 continue;
@@ -180,13 +188,39 @@ pub fn session_file_loadable(path: &Path) -> bool {
 /// nothing was written to yet (or a tail this read cannot reach, which leaves
 /// the question to the open).
 fn first_entry_line(path: &Path) -> Option<String> {
-    use std::io::BufRead;
+    use std::io::{BufRead, Read};
+    // Same non-regular guard as the scan: opening a FIFO here would block.
+    let metadata = std::fs::symlink_metadata(path).ok()?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return None;
+    }
     let file = std::fs::File::open(path).ok()?;
-    std::io::BufReader::new(file)
-        .lines()
-        .skip(1)
-        .map_while(Result::ok)
-        .find(|line| !line.trim().is_empty())
+    let mut reader = std::io::BufReader::new(file);
+    // Bounded line reads: a huge second line must not allocate without
+    // limit just to answer "does this file carry a seq".
+    const MAX_LINE_BYTES: u64 = 1024 * 1024;
+    let mut line = Vec::new();
+    // Skip the header line (bounded the same way).
+    reader
+        .by_ref()
+        .take(MAX_LINE_BYTES + 1)
+        .read_until(b'\n', &mut line)
+        .ok()?;
+    loop {
+        line.clear();
+        let read = reader
+            .by_ref()
+            .take(MAX_LINE_BYTES + 1)
+            .read_until(b'\n', &mut line)
+            .ok()?;
+        if read == 0 || line.len() as u64 > MAX_LINE_BYTES {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&line);
+        if !text.trim().is_empty() {
+            return Some(text.into_owned());
+        }
+    }
 }
 
 /// The sessions started in `cwd`, the newest first.
@@ -381,17 +415,32 @@ fn find_closest_session_id(
     unique_ids.dedup();
 
     let normalized_selector: Vec<char> = normalized_selector.chars().collect();
+    let maximum_distance = (normalized_selector.len() / 5).max(1);
     let mut closest: Option<(String, usize)> = None;
     let mut tied = false;
-    for id in unique_ids {
-        let normalized_id: Vec<char> = normalize_session_id(&id).chars().collect();
-        let length = normalized_selector.len().min(normalized_id.len());
-        let prefix_distance =
-            strsim::generic_levenshtein(&normalized_selector, &normalized_id[..length].to_vec());
-        let suffix_distance = strsim::generic_levenshtein(
-            &normalized_selector,
-            &normalized_id[normalized_id.len() - length..].to_vec(),
-        );
+    // Cap the work: an uncapped scan directory could hold unbounded ids,
+    // each costing two Levenshtein passes over the selector length.
+    const MAX_SUGGESTION_CANDIDATES: usize = 1024;
+    for id in unique_ids.into_iter().take(MAX_SUGGESTION_CANDIDATES) {
+        let normalized_id = normalize_session_id(&id);
+        // Lower bound: the compared slices are `min(selector, id)` chars
+        // long, so a much shorter id cannot come within tolerance.
+        let id_chars = normalized_id.chars().count();
+        if normalized_selector.len().saturating_sub(id_chars) > maximum_distance {
+            continue;
+        }
+        let length = normalized_selector.len().min(id_chars);
+        let prefix: Vec<char> = normalized_id.chars().take(length).collect();
+        let suffix: Vec<char> = normalized_id
+            .chars()
+            .rev()
+            .take(length)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        let prefix_distance = strsim::generic_levenshtein(&normalized_selector, &prefix);
+        let suffix_distance = strsim::generic_levenshtein(&normalized_selector, &suffix);
         let distance = prefix_distance.min(suffix_distance);
         match closest {
             Some((_, best)) if distance > best => {}
@@ -403,7 +452,6 @@ fn find_closest_session_id(
         }
     }
 
-    let maximum_distance = (normalized_selector.len() / 5).max(1);
     match closest {
         Some((id, distance)) if !tied && distance <= maximum_distance => Some(id),
         _ => None,

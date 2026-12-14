@@ -32,7 +32,16 @@ impl ReverseLines {
 
     /// The backward walk; `pieces` collects the line's chunks, oldest last.
     fn walk(&mut self, pieces: &mut Vec<Vec<u8>>) -> io::Result<bool> {
+        // One huge line must not accumulate without bound in `scratch` /
+        // `pieces`: past the cap the walk declines (`Ok(false)`), which
+        // makes the windowed open fall back to the full reader instead of
+        // allocating the line whole here.
+        const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
         loop {
+            let buffered: usize = self.pending.len() + pieces.iter().map(Vec::len).sum::<usize>();
+            if buffered > MAX_LINE_BYTES {
+                return Ok(false);
+            }
             if let Some(index) = self.pending.iter().rposition(|byte| *byte == b'\n') {
                 self.scratch.extend_from_slice(&self.pending[index + 1..]);
                 for piece in pieces.iter().rev() {

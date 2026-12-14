@@ -12,16 +12,39 @@ fn git_probe_args<'a>(args: &'a [&'a str]) -> Vec<&'a str> {
     full
 }
 
+/// Bound on one git probe: a hung probe (a wedged repo, a FUSE stall) must
+/// not block `new_session` forever; on expiry the child is killed and the
+/// probe reads as absent, like any other failure.
+const GIT_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// One quiet git probe: `--no-optional-locks`, stdio ignore/pipe/ignore,
 /// `None` on any failure or empty output (TS `runGit` in utils/git.ts).
 fn run_git_probe(cwd: &Path, args: &[&str]) -> Option<String> {
-    std::process::Command::new("git")
+    let mut child = std::process::Command::new("git")
         .args(git_probe_args(args))
         .current_dir(cwd)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
-        .output()
+        .spawn()
+        .ok()?;
+    let deadline = std::time::Instant::now() + GIT_PROBE_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            Err(_) => return None,
+        }
+    }
+    child
+        .wait_with_output()
         .ok()
         .filter(|output| output.status.success())
         .and_then(|output| String::from_utf8(output.stdout).ok())
@@ -33,19 +56,26 @@ fn run_git_probe(cwd: &Path, args: &[&str]) -> Option<String> {
 /// `None`, but spawned through tokio so the three probes of one capture can
 /// run concurrently.
 async fn run_git_probe_async(cwd: &Path, args: &[&str]) -> Option<String> {
-    let output = tokio::process::Command::new("git")
-        .args(git_probe_args(args))
-        .current_dir(cwd)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .await
-        .ok()
-        .filter(|output| output.status.success())
-        .and_then(|output| String::from_utf8(output.stdout).ok())
-        .map(|stdout| stdout.trim().to_string())
-        .filter(|value| !value.is_empty());
+    let output = match tokio::time::timeout(
+        GIT_PROBE_TIMEOUT,
+        tokio::process::Command::new("git")
+            .args(git_probe_args(args))
+            .current_dir(cwd)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .output(),
+    )
+    .await
+    {
+        Ok(output) => output,
+        Err(_) => return None,
+    }
+    .ok()
+    .filter(|output| output.status.success())
+    .and_then(|output| String::from_utf8(output.stdout).ok())
+    .map(|stdout| stdout.trim().to_string())
+    .filter(|value| !value.is_empty());
     output
 }
 

@@ -23,6 +23,7 @@ impl SessionManager {
         // The index rebuild follows a whole-file replacement (open, adopt,
         // hydrate): the memoized context describes the replaced entries.
         self.invalidate_context_cache();
+        self.invalidate_block_scan();
         self.by_id.clear();
         self.leaf_id = None;
         // A whole-file replacement invalidates any retained-but-unpersisted
@@ -53,7 +54,7 @@ impl SessionManager {
             .filter(|entry| crate::session::seq_watermark_through(entry).is_none())
             .filter_map(uh_types::session::FileEntry::seq)
             .max()
-            .map_or(1, |seq| seq + 1);
+            .map_or(1, |seq| seq.saturating_add(1));
         // Ride the surviving reservation: the ordinals it claimed are spent,
         // so the attribution point re-claims only once it crosses the chunk.
         self.seq_reserved_through = self
@@ -87,7 +88,7 @@ impl SessionManager {
             .filter_map(crate::session::seq_watermark_through)
             .max()
             .unwrap_or(0);
-        self.next_seq = self.next_seq.max(watermark + 1);
+        self.next_seq = self.next_seq.max(watermark.saturating_add(1));
         self.seq_reserved_through = self.seq_reserved_through.max(watermark);
     }
 
@@ -120,6 +121,12 @@ impl SessionManager {
             std::fs::create_dir_all(parent)?;
         }
         atomic_write_durable(session_file, &content)?;
+        // The file on disk is exactly `file_entries` now, so the whole-file
+        // block ordinal is known without a re-read: certify it.
+        self.cache_block_ordinal(
+            content.len() as u64,
+            crate::context::max_block_ordinal(self.file_entries.iter()),
+        );
         tracing::info!(
             event = "session_persisted",
             session_id = %self.session_id,
@@ -135,7 +142,21 @@ impl SessionManager {
             return;
         };
         for listener in &self.persist_listeners {
-            listener(session_file);
+            // The doc on `SessionPersistListener` promises panics are
+            // contained: this runs after the row reached disk but before
+            // the append arms index it, so a listener panic would orphan
+            // the on-disk row from the in-memory tip. Catch per listener
+            // and keep notifying the rest.
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                listener(session_file);
+            }));
+            if result.is_err() {
+                tracing::warn!(
+                    event = "session_persist_listener_panicked",
+                    path = %session_file.display(),
+                    "a session persist listener panicked; the write stands and later listeners still run"
+                );
+            }
         }
     }
     pub fn on_persist(&mut self, listener: SessionPersistListener) {

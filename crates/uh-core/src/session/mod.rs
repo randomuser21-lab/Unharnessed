@@ -346,6 +346,17 @@ pub fn validate_entry_refs(entries: &[FileEntry]) -> Result<(), String> {
                  (delete the session file and start a new session)"
             ));
         };
+        // A crafted ordinal past the ref space would overflow the `seq + 1`
+        // seeding on load and renders a ref no tool can target: refuse it
+        // here, with the same delete-and-restart remedy.
+        if seq > uh_types::session::MAX_ENTRY_SEQ {
+            let id = entry.id().unwrap_or("<no id>");
+            return Err(format!(
+                "session entry {id} carries seq {seq}, past the last addressable ordinal \
+                 m{:05} (delete the session file and start a new session)",
+                uh_types::session::MAX_ENTRY_SEQ
+            ));
+        }
         // A `seq_watermark` row is bookkeeping, not content: it is not
         // addressable by a ref, and a reservation retried after a failed fsync
         // (`append_seq_reservation`) can leave the same row on disk twice.
@@ -2223,6 +2234,16 @@ mod validate_refs_tests {
              \"timestamp\":\"2024-01-01T00:00:00.000Z\",\"seq\":7}",
         );
         assert!(validate_entry_refs(&[header(), message("a1", 7), foreign]).is_err());
+    }
+
+    #[test]
+    fn a_row_past_the_ref_space_is_refused() {
+        let error = validate_entry_refs(&[
+            header(),
+            message("a1", uh_types::session::MAX_ENTRY_SEQ + 1),
+        ])
+        .expect_err("an ordinal past the ref space is refused");
+        assert!(error.contains("a1"), "names the row: {error}");
     }
 
     #[test]

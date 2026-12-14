@@ -158,7 +158,10 @@ impl SessionManager {
                 let full = usage.cost.input.as_f64() * usage.cache_read as f64 / usage.input as f64;
                 saved += (full - usage.cost.cache_read.as_f64()).max(0.0);
             }
-            let sent = usage.input + usage.cache_read + usage.cache_write;
+            let sent = usage
+                .input
+                .saturating_add(usage.cache_read)
+                .saturating_add(usage.cache_write);
             // A reply with no usage (an abort, a failure) leaves the chain as is.
             if !reply || sent == 0 {
                 continue;
@@ -374,6 +377,12 @@ impl SessionManager {
     /// TS `getSessionArtifactDir`); only persisted sessions have one.
     #[must_use]
     pub fn get_session_artifact_dir(&self) -> Option<std::path::PathBuf> {
+        // Defense in depth: an id that is not one directory-name component
+        // must never be joined onto the artifact root (the adoption gates
+        // refuse such ids, but an in-memory id can still be caller-set).
+        if crate::session::validate_session_id(&self.session_id).is_err() {
+            return None;
+        }
         self.persist
             .then(|| {
                 self.session_dir

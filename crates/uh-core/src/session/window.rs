@@ -121,6 +121,13 @@ impl WindowedSessionStore {
     /// immediately dropped. An attached window still keeps its own copy.
     pub fn append_entry(&mut self, entry: &FileEntry) {
         update_snapshot(&mut self.snapshot, entry);
+        // Keep the served fields in step with the snapshot the fold just
+        // updated (they were seeded once at open and went stale on append).
+        self.message_count = self.snapshot.message_count;
+        if self.first_user_message.is_none() {
+            self.first_user_message
+                .clone_from(&self.snapshot.first_user);
+        }
         self.settings
             .thinking_level
             .clone_from(&self.snapshot.thinking);
@@ -154,12 +161,16 @@ impl WindowedSessionStore {
 
     #[must_use]
     pub fn message_count(&self) -> usize {
-        self.message_count
+        // Derived from the snapshot, which `append_entry` folds every row
+        // into; the plain field was seeded at open and never advanced.
+        self.snapshot.message_count
     }
 
     #[must_use]
     pub fn first_user_message(&self) -> Option<&serde_json::Value> {
-        self.first_user_message.as_ref()
+        self.first_user_message
+            .as_ref()
+            .or(self.snapshot.first_user.as_ref())
     }
 
     #[must_use]
