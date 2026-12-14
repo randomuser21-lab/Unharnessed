@@ -4,6 +4,29 @@
 //! `auxiliaryModel` selector.
 use super::*;
 
+/// The summarizer request estimate counts CJK at 1:1 like the shared
+/// message estimator: 100 CJK chars are 100 tokens, not 25 — the old
+/// chars/4 under-read CJK-heavy requests 4x and routed them to an
+/// auxiliary window that could not fit them.
+#[test]
+fn summarizer_request_estimate_counts_cjk_one_to_one() {
+    let cjk = "\u{4e2d}".repeat(100);
+    let request = vec![AgentMessage::User(uh_types::ai::UserMessage {
+        content: uh_types::ai::UserContent::Text(cjk),
+        timestamp: 0,
+        rest: serde_json::Map::default(),
+    })];
+    assert_eq!(summarization::summarizer_request_tokens(&request), 100);
+    // A maximal persisted reserve saturates instead of wrapping the
+    // required window back to a tiny routing number.
+    let required =
+        summarization::required_summary_request_tokens(Some(&request), None, u64::MAX);
+    // No wrap: the saturated budget (floor(0.8 * MAX)) plus the small
+    // bodies stays in that neighbourhood, never a tiny routing number.
+    assert!(required >= u64::MAX / 5, "required wrapped: {required}");
+    assert!(required < u64::MAX / 4, "required overshot: {required}");
+}
+
 /// An aux context whose settings pin one `auxiliaryModel` selector.
 fn aux_context(
     dir: &std::path::Path,

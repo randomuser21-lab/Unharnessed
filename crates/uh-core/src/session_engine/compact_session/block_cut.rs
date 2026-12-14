@@ -65,26 +65,42 @@ pub(super) fn resolve_cut_around_blocks(
     cut: CutPointResult,
     boundary_start: usize,
     ceiling: u64,
-) -> BlockCutPlan {
+) -> anyhow::Result<BlockCutPlan> {
     let unchanged = |cut: CutPointResult| BlockCutPlan {
         cut,
         retired: Vec::new(),
     };
-    let Some(first_kept) = entries
+    let first_kept = entries
         .get(cut.first_kept_entry_index)
         .and_then(FileEntry::id)
-    else {
-        return unchanged(cut);
+        .filter(|id| !id.is_empty());
+    let Some(first_kept) = first_kept else {
+        // A cut naming no kept row (missing or empty id): proceeding would
+        // persist a boundary the rebuild reads as "drop the whole tail".
+        // Refuse here, before anything is summarized or written.
+        anyhow::bail!(
+            "compaction cut at index {} names no first kept entry; refusing to compact",
+            cut.first_kept_entry_index
+        );
     };
     let stranded = crate::session::blocks_stranded_by_cut(entries, first_kept);
     if stranded.is_empty() {
-        return unchanged(cut);
+        return Ok(unchanged(cut));
     }
     // An unfoldable journal masks nothing (`blocks_stranded_by_cut` says so by
     // returning nothing), so this walk cannot be reached from a broken journal;
     // `None` simply keeps the natural cut.
-    let Ok(journal) = crate::context::BlockJournal::scan(entries) else {
-        return unchanged(cut);
+    let journal = match crate::context::BlockJournal::scan(entries) {
+        Ok(journal) => journal,
+        Err(error) => {
+            // Stranded blocks are known, but the journal that would retire
+            // or re-anchor them does not scan: keeping the natural cut would
+            // strand them active with no fold lineserved. Refuse the run
+            // (nothing persisted) instead of diverging journal and context.
+            anyhow::bail!(
+                "compaction cut would strand active blocks {stranded:?} but the                  block journal does not scan ({error}); refusing to compact"
+            );
+        }
     };
     let by_id: HashMap<&str, usize> = entries
         .iter()
@@ -124,12 +140,12 @@ pub(super) fn resolve_cut_around_blocks(
                 && has_summarizable_row(entries, boundary_start, history_end)
                 && retained_tokens(entries, shifted.first_kept_entry_index) <= ceiling
             {
-                return unchanged(shifted);
+                return Ok(unchanged(shifted));
             }
         }
     }
-    BlockCutPlan {
+    Ok(BlockCutPlan {
         cut,
         retired: stranded,
-    }
+    })
 }

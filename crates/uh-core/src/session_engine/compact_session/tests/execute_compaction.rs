@@ -407,6 +407,53 @@ async fn execute_compaction_fails_on_an_error_summarizer_response() {
     registration.unregister();
 }
 
+/// A Length-stopped summarizer reply is truncated by max_tokens: its tail
+/// sections (Next Steps / Critical Context) are missing, so persisting it
+/// as a complete summary would lose them silently. The run must fail and
+/// persist nothing.
+#[tokio::test]
+async fn execute_compaction_fails_on_a_length_stopped_summarizer_response() {
+    let registration = faux_registration();
+    let model = registration.get_model();
+    registration.set_responses(vec![uh_ai::faux::FauxResponseStep::Message(
+        uh_ai::faux::faux_assistant_text_message(
+            "## Goal\npartial summary cut off mid-template",
+            uh_ai::faux::FauxAssistantMessageOptions {
+                stop_reason: Some(uh_types::ai::StopReason::Length),
+                ..Default::default()
+            },
+        ),
+    )]);
+    let tmp = tempfile::tempdir().unwrap();
+    let mut session = session_with_turns(tmp.path(), 3);
+    let error = execute_compaction(
+        &mut session,
+        CompactOptions {
+            model,
+            api_key: None,
+            custom_instructions: None,
+            settings: super::super::compaction::CompactionSettings {
+                keep_recent_tokens: 20,
+                ..Default::default()
+            },
+            abort: None,
+            auxiliary: None,
+            summary_delta: None,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("Length"),
+        "unexpected error: {error}"
+    );
+    assert!(session
+        .get_entries()
+        .iter()
+        .all(|entry| !matches!(entry, FileEntry::Compaction { .. })));
+    registration.unregister();
+}
+
 /// The durable row carries the full TS `CompactionEntry` record:
 /// `fromHook: false` (the built-in origin), the summarizer usage, and
 /// the file-operation details — not just the summary boundary.

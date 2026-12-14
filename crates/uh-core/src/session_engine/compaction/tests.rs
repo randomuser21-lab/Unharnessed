@@ -135,6 +135,95 @@ fn estimate_context_tokens_anchors_on_the_last_valid_usage() {
     assert_eq!(estimate.tokens, 2);
 }
 
+fn fold_line_message(block: &str, timestamp: u64) -> AgentMessage {
+    AgentMessage::Custom(uh_types::session::CustomMessage {
+        custom_type: crate::context::CONTEXT_FOLD.to_string(),
+        content: uh_types::ai::UserContent::Text(format!(
+            "<context-fold {block} m00001>\n\n<context-fold-summary>\nfolded summary\n</context-fold-summary>"
+        )),
+        display: false,
+        details: None,
+        timestamp,
+        rest: serde_json::Map::default(),
+    })
+}
+
+/// Fold-after-anchor savings are subtracted PER fold line after the
+/// anchor, never for fold lines at/before it (the old band-aid subtracted
+/// every block's saving when the LAST fold line was after the anchor,
+/// double-counting pre-anchor folds).
+#[test]
+fn fold_savings_apply_only_after_the_anchor() {
+    let pre = fold_line_message("b1", 1);
+    let post = fold_line_message("b2", 3);
+    let messages = vec![
+        pre.clone(),
+        assistant_message(10_000, 2),
+        post.clone(),
+        user_message("12345678", 4),
+    ];
+    let masked = vec![("b1".to_string(), 4_000u64), ("b2".to_string(), 6_000u64)];
+    let base = estimate_context_tokens(&messages).tokens;
+    let corrected = estimate_tokens_with_fold_savings(&messages, &masked).tokens;
+    let post_line = estimate_tokens(&post);
+    assert_eq!(corrected, base.saturating_sub(6_000u64.saturating_sub(post_line)));
+    // The pre-anchor fold (b1, 4000) must NOT be subtracted again.
+    assert!(corrected > base.saturating_sub(10_000));
+    // No anchor: the estimate is the served sum, nothing subtracted.
+    let no_anchor = vec![post.clone(), user_message("12345678", 4)];
+    assert_eq!(
+        estimate_tokens_with_fold_savings(&no_anchor, &masked).tokens,
+        estimate_context_tokens(&no_anchor).tokens
+    );
+    let _ = pre;
+}
+
+/// The threshold arm sees the fold-corrected size: a context a fold just
+/// brought from ~120k to ~60k must not re-trigger a base compaction.
+#[test]
+fn threshold_due_uses_fold_savings_after_the_anchor() {
+    let messages = vec![
+        assistant_message(120_000, 2),
+        fold_line_message("b2", 3),
+        user_message("12345678", 4),
+    ];
+    let masked = vec![("b2".to_string(), 60_000u64)];
+    let settings = CompactionSettings::default();
+    assert!(threshold_compaction_due(&messages, 128_000, 0, &settings));
+    assert!(!threshold_compaction_due_with_fold_savings(
+        &messages, &masked, 128_000, 0, &settings
+    ));
+}
+
+/// A persisted `retained_message_count` of u64::MAX saturates at the
+/// message count instead of overflowing into a panicking slice.
+#[test]
+fn post_compaction_tokens_saturates_a_huge_retained_count() {
+    let summary = AgentMessage::CompactionSummary(uh_types::session::CompactionSummaryMessage {
+        summary: "s".to_string(),
+        tokens_before: 0,
+        retained_message_count: Some(u64::MAX),
+        custom_instructions: None,
+        timestamp: 1,
+        harness_digest: None,
+        harness_state_fingerprint: None,
+    });
+    let messages = vec![summary.clone(), user_message("12345678", 2)];
+    let expected = estimate_tokens(&summary) + estimate_tokens(&messages[1]);
+    assert_eq!(post_compaction_tokens(&messages), Some(expected));
+}
+
+/// Persisted usage values are untrusted u64s: anchor + trailing saturates
+/// at u64::MAX instead of wrapping to a tiny estimate (or panicking).
+#[test]
+fn estimate_context_tokens_saturates_on_huge_usage() {
+    let messages = vec![
+        assistant_message(u64::MAX, 1),
+        user_message("12345678", 2),
+    ];
+    assert_eq!(estimate_context_tokens(&messages).tokens, u64::MAX);
+}
+
 #[test]
 fn threshold_crosses_the_reserve_headroom() {
     // The f14 battery shape: 126_010 tokens on a 128k window with a
