@@ -91,7 +91,13 @@ fn serialize_tagged_row<T: Serialize, S: serde::Serializer>(
     };
     let mut map = serde_json::Map::with_capacity(entries.len() + 1);
     map.insert("role".to_string(), Value::String(tag.to_string()));
-    map.extend(entries);
+    // Entries move in after the tag, but an entry carrying the tag key
+    // itself (a `rest` field named "role") must not overwrite it.
+    for (key, value) in entries {
+        if key != "role" {
+            map.insert(key, value);
+        }
+    }
     Value::Object(map).serialize(serializer)
 }
 

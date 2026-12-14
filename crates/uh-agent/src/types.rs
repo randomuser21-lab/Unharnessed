@@ -276,7 +276,13 @@ fn serialize_tagged_block<T: Serialize, S: serde::Serializer>(
         "type".to_string(),
         serde_json::Value::String(tag.to_string()),
     );
-    map.extend(entries);
+    // Entries move in after the tag, but an entry carrying the tag key
+    // itself (a `rest` field named "type") must not overwrite it.
+    for (key, value) in entries {
+        if key != "type" {
+            map.insert(key, value);
+        }
+    }
     serde_json::Value::Object(map).serialize(serializer)
 }
 
