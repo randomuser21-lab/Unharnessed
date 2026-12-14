@@ -53,7 +53,8 @@ const OUTPUT_ROWS: usize = 12;
 /// What the message box asks for while nothing is written in it.
 const PLACEHOLDER: &str = "Ask Unharnessed";
 /// What the screen says once the agent is gone, over the message box and in
-/// its placeholder: the one action that still works.
+/// its placeholder: the one action that still works. Where the phrase does
+/// not fit its row, both say only that action (`/new starts a new chat`).
 pub(crate) const GONE: &str = "The agent is gone · /new starts a new chat";
 /// The mark that stops the agent: a click on it does.
 const STOP: char = '■';
