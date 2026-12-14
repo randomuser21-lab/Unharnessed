@@ -526,7 +526,25 @@ pub fn render_command_help(path: &[&str]) -> Option<String> {
 /// sits at the top. `None` when the argv asks for no page — `unharnessed help`
 /// is a message, and a flag meant as a value still spells `--flag=-h`.
 #[must_use]
+/// Cheap gate for the probe parse: a help request must spell `-h`,
+/// a short cluster containing `h`, `--help`, or `--help=...` somewhere
+/// in the argv. Without such a token the full clap tree + relaxed probe
+/// parse would only answer `None`, so skip building it on every launch.
+/// (False positives from value positions still run the probe, which
+/// answers correctly.)
+fn help_token_present(args: &[String]) -> bool {
+    args.iter().any(|arg| {
+        arg == "-h"
+            || arg.starts_with("--help=")
+            || arg == "--help"
+            || (arg.starts_with('-') && !arg.starts_with("--") && arg[1..].contains('h'))
+    })
+}
+
 pub(crate) fn help_request(args: &[String]) -> Option<Vec<String>> {
+    if !help_token_present(args) {
+        return None;
+    }
     // Ask clap, do not re-read the argv: it knows that `-ph` is a cluster of
     // `-p` and `-h`, that `--` ends the flags, and which subcommand a page
     // belongs to. A probe parse keeps one tokenizer in the crate.

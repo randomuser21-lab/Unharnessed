@@ -376,32 +376,67 @@ fn main_impl(args: &[String]) -> Result<i32, String> {
 /// The expansion is a pure function of the parsed options, so deferring it
 /// to `run_interactive` - the one mode that starts an agent - produces
 /// exactly what the eager version did.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct AgentLaunchArgs {
-    parsed: Box<args::Args>,
+    // Only the fields `args::agent_args` reads. Capturing the whole
+    // `Args` cloned messages/@files/prompts on every launch (the defer
+    // intent); this slim capture copies just the agent options.
+    model: Option<String>,
+    provider: Option<String>,
+    thinking: Option<uh_types::ai::ModelThinkingLevel>,
+    cwd: Option<String>,
+    session_dir: Option<String>,
+    system_prompt: Option<String>,
+    append_system_prompt: Vec<String>,
+    background_wait_ms: Option<u64>,
+    continue_: bool,
+    resume: Option<String>,
+    fork: Option<String>,
+    no_session: bool,
 }
 
 impl AgentLaunchArgs {
-    /// Capture what the expansion reads. An empty capture (the `Default` a
-    /// `RunOptions` literal gets) expands to the bare `--mode acp` the agent
-    /// always needs.
+    /// Capture what the expansion reads (see the field note).
     #[must_use]
     pub fn capture(parsed: &args::Args) -> Self {
         Self {
-            parsed: Box::new(parsed.clone()),
+            model: parsed.model.clone(),
+            provider: parsed.provider.clone(),
+            thinking: parsed.thinking,
+            cwd: parsed.cwd.clone(),
+            session_dir: parsed.session_dir.clone(),
+            system_prompt: parsed.system_prompt.clone(),
+            append_system_prompt: parsed.append_system_prompt.clone(),
+            background_wait_ms: parsed.background_wait_ms,
+            continue_: parsed.continue_,
+            resume: parsed.resume.clone(),
+            fork: parsed.fork.clone(),
+            no_session: parsed.no_session,
         }
     }
 
-    /// The argv the terminal UI starts its agent with (`--mode acp`): the
-    /// launch's own options, then the same for another conversation than
-    /// the launch's - a new one, and a saved one (the terminal UI adds the
-    /// internal `--unharnessed-resume=<file>` selector to that copy).
+    /// The argv the terminal UI starts its agent with (`--mode acp`).
     #[must_use]
     pub fn expand(&self) -> (Vec<String>, Vec<String>, Vec<String>) {
+        let parsed = args::Args {
+            model: self.model.clone(),
+            provider: self.provider.clone(),
+            thinking: self.thinking,
+            cwd: self.cwd.clone(),
+            session_dir: self.session_dir.clone(),
+            system_prompt: self.system_prompt.clone(),
+            append_system_prompt: self.append_system_prompt.clone(),
+            background_wait_ms: self.background_wait_ms,
+            continue_: self.continue_,
+            resume: self.resume.clone(),
+            fork: self.fork.clone(),
+            no_session: self.no_session,
+            ..args::Args::default()
+        };
         (
-            args::agent_args(&self.parsed, args::AgentOn::Launch),
-            args::agent_args(&self.parsed, args::AgentOn::New),
-            args::agent_args(&self.parsed, args::AgentOn::Saved),
+            args::agent_args(&parsed, args::AgentOn::Launch),
+            args::agent_args(&parsed, args::AgentOn::New),
+            args::agent_args(&parsed, args::AgentOn::Saved),
         )
     }
 }

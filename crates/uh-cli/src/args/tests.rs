@@ -297,3 +297,18 @@ fn bare_dash_rejected_only_before_the_separator() {
         parsed.diagnostics
     );
 }
+
+#[test]
+fn help_token_prescan_shapes() {
+    let v = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    assert!(!help_token_present(&v(&["hello"])));
+    assert!(!help_token_present(&v(&["--model", "x"])));
+    assert!(!help_token_present(&v(&["--model=-h"])));
+    assert!(help_token_present(&v(&["--help"])));
+    assert!(help_token_present(&v(&["-h"])));
+    assert!(help_token_present(&v(&["-ph"])));
+    assert!(help_token_present(&v(&["--help=true"])));
+    // Help still routes through the probe when present.
+    assert_eq!(help_request(&v(&["--help"])), Some(Vec::<String>::new()));
+    assert_eq!(help_request(&v(&["hello"])), None);
+}
