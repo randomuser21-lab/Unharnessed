@@ -106,7 +106,7 @@ impl Canvas {
             let bg = self.cells[at - 1].bg;
             self.set(at - 1, Cell::blank(bg));
         }
-        if self.at(x + 1, y).is_some_and(|next| self.cells[next].tail) {
+        if usize::from(x) + 1 < usize::from(self.width) && self.cells[at + 1].tail {
             let bg = self.cells[at + 1].bg;
             self.set(at + 1, Cell::blank(bg));
         }
@@ -114,11 +114,35 @@ impl Canvas {
         self.set(at, Cell::blank(bg));
     }
 
+    /// `from..to` of row `y`, widened to whole glyphs: a range that begins
+    /// or ends inside a wide glyph takes the whole of it, so neither cell
+    /// of the pair is left holding the other's half — a blank head beside
+    /// a tinted tail, or a tail blanked over the head's old ground.
+    fn glyph_range(&self, y: u16, from: u16, to: u16) -> (u16, u16) {
+        let to = to.min(self.width);
+        let from = from.min(to);
+        if from >= to {
+            return (from, to);
+        }
+        let mut from = from;
+        let mut to = to;
+        if self.at(from, y).is_some_and(|at| self.cells[at].tail) && from > 0 {
+            from -= 1;
+        }
+        if self.at(to - 1, y).is_some_and(|at| !self.cells[at].tail)
+            && self.at(to, y).is_some_and(|at| self.cells[at].tail)
+        {
+            to += 1;
+        }
+        (from, to)
+    }
+
     /// Cells `from..to` of row `y` come back blank, the page behind them:
     /// what is drawn there next lies over what was.
     pub(crate) fn wipe(&mut self, y: u16, from: u16, to: u16) {
         self.blank = false;
-        for x in from..to.min(self.width) {
+        let (from, to) = self.glyph_range(y, from, to);
+        for x in from..to {
             self.clear(x, y);
             if let Some(at) = self.at(x, y) {
                 self.set(at, Cell::blank(BG));
@@ -129,7 +153,8 @@ impl Canvas {
     /// Cells `from..to` of row `y` take `rgb` behind them, at `alpha` over what was there.
     pub(crate) fn fill(&mut self, y: u16, from: u16, to: u16, rgb: Rgb, alpha: f32) {
         self.blank = false;
-        for x in from..to.min(self.width) {
+        let (from, to) = self.glyph_range(y, from, to);
+        for x in from..to {
             if let Some(at) = self.at(x, y) {
                 self.cells[at].bg = self.cells[at].bg.mix(rgb, alpha);
             }
@@ -143,11 +168,14 @@ impl Canvas {
         let end = end.min(self.width);
         let mut x = x;
         for glyph in glyphs {
-            let cells = u16::from(glyph.width);
+            // No glyph fills more than two cells (see `Glyph::width`): a
+            // wider claim is drawn in the two a terminal can give it,
+            // tail and all, never with stale cells left under it.
+            let cells = u16::from(glyph.width).min(2);
             if cells == 0 {
                 continue;
             }
-            if x + cells > end {
+            if usize::from(x) + usize::from(cells) > usize::from(end) {
                 break;
             }
             self.clear(x, y);
@@ -334,8 +362,8 @@ mod tests {
     use ratatui::style::Style;
 
     use super::Canvas;
-    use crate::text::{glyphs, Ink};
-    use crate::theme::Depth;
+    use crate::text::{glyphs, Glyph, Ink};
+    use crate::theme::{Depth, BG, INK};
 
     fn page() -> Canvas {
         let mut canvas = Canvas::new(8, 3);
@@ -392,5 +420,47 @@ mod tests {
         stale.set_string(0, 0, "XXXXXXXX", Style::default());
         next.render(&mut stale, Depth::True);
         assert_eq!(stale, full, "a stale buffer takes the whole page");
+    }
+
+    // A surface operation that begins or ends inside a wide glyph closes
+    // the pair: tinting the tail's half tints the head too, wiping from
+    // the tail wipes the head, and what is written over either half next
+    // inherits one ground, not a notch of the old one.
+    #[test]
+    fn a_wide_glyph_is_never_split_by_a_surface() {
+        let mut canvas = Canvas::new(8, 3);
+        canvas.put(2, 0, 8, &glyphs("\u{4e2d}", Ink::text(), 0), 1.0);
+        let head = canvas.at(2, 0).expect("the head");
+        assert!(canvas.cells[head + 1].tail, "the second cell is its tail");
+        canvas.fill(0, 3, 5, INK, 1.0);
+        assert_eq!(canvas.cells[head].bg, INK, "the head took the tint");
+        assert_eq!(canvas.cells[head + 1].bg, INK, "and its tail with it");
+
+        canvas.wipe(0, 3, 6);
+        assert_eq!(
+            canvas.cells[head].ch, ' ',
+            "the head is wiped with its tail"
+        );
+        assert_eq!(canvas.cells[head].bg, BG);
+        assert!(!canvas.cells[head].tail);
+        assert_eq!(canvas.cells[head + 1].bg, BG);
+        assert!(!canvas.cells[head + 1].tail);
+    }
+
+    #[test]
+    fn a_glyph_wider_than_two_cells_is_drawn_in_two() {
+        let mut canvas = Canvas::new(8, 3);
+        let wide = Glyph {
+            ch: 'X',
+            more: None,
+            width: 3,
+            ink: Ink::text(),
+            src: 0,
+        };
+        canvas.put(0, 0, 8, std::slice::from_ref(&wide), 1.0);
+        let head = canvas.at(0, 0).expect("the glyph");
+        assert_eq!(canvas.cells[head].ch, 'X');
+        assert!(canvas.cells[head + 1].tail, "its second cell is its tail");
+        assert_eq!(canvas.cells[head + 2].ch, ' ', "no third cell is taken");
     }
 }
