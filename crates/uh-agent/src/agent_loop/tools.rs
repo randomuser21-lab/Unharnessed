@@ -6,7 +6,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use crate::abort::AbortSignal;
+use crate::abort::{is_abort_error, AbortSignal};
 use crate::types::AgentToolUpdateCallback;
 use crate::types::{
     AgentContext, AgentEvent, AgentTool, AgentToolResult, AssistantMessage, ToolCall,
@@ -53,6 +53,18 @@ pub(crate) async fn execute_tool_calls(
         .into_iter()
         .cloned()
         .collect::<Vec<ToolCall>>();
+    // Duplicate tool-call ids corrupt id-keyed bookkeeping on both paths
+    // (the parallel batch map and the agent's `pending_tool_calls` set), so
+    // reject the batch before any start event in sequential mode too, not
+    // only in parallel dispatch.
+    {
+        let mut seen_ids: HashSet<&str> = HashSet::with_capacity(tool_calls.len());
+        for tool_call in &tool_calls {
+            if !seen_ids.insert(tool_call.id.as_str()) {
+                return Err(anyhow::anyhow!("duplicate tool call id {}", tool_call.id));
+            }
+        }
+    }
     let has_sequential_tool_call = tool_calls.iter().any(|tc| {
         current_context
             .tools
@@ -155,6 +167,13 @@ async fn execute_tool_calls_sequential(
 /// `tool_execution_end` is emitted in completion order (from inside the
 /// concurrent tasks), while tool-result message events are emitted afterwards
 /// in assistant source order, matching the TS reference.
+///
+/// A tool failure, panic, or abort in one spawned task becomes that call's
+/// error outcome (exactly like the single-call path in `tool_call.rs`):
+/// collection races every handle against the abort signal, aborts and joins
+/// the task when the abort wins, and synthesizes the missing tool-result
+/// message instead of propagating an `Err` that would drop every result in
+/// the batch and leave the assistant message's calls dangling.
 #[allow(clippy::too_many_lines)]
 async fn execute_tool_calls_parallel(
     current_context: &Arc<AgentContext>,
@@ -165,25 +184,26 @@ async fn execute_tool_calls_parallel(
     emit: &AgentEventSink,
 ) -> anyhow::Result<ExecutedToolCallBatch> {
     enum TaskOrOutcome {
-        Task(tokio::task::JoinHandle<anyhow::Result<FinalizedToolCallOutcome>>),
+        Task {
+            handle: tokio::task::JoinHandle<FinalizedToolCallOutcome>,
+            prepared: PreparedToolCall,
+        },
         // Boxed: the finalized outcome holds the tool call's ordered
         // argument map (insertion-ordered for wire parity), which dwarfs
         // the join handle and would trip `large_enum_variant`.
         Outcome(Box<FinalizedToolCallOutcome>),
         /// One coalesced batch returning finalized outcomes with their source
-        /// indexes (several tool calls share one physical execution).
-        Batch(tokio::task::JoinHandle<anyhow::Result<Vec<(usize, FinalizedToolCallOutcome)>>>),
+        /// indexes (several tool calls share one physical execution). The
+        /// prepared calls ride along so a panic/abort in the batch task can
+        /// synthesize one error outcome per call.
+        Batch {
+            handle: tokio::task::JoinHandle<Vec<(usize, FinalizedToolCallOutcome)>>,
+            prepared: Vec<(usize, PreparedToolCall)>,
+        },
     }
 
-    // Prepare-time validation: parallel dispatch maps batch results back by
-    // tool call id (coalescing builds an id-keyed map), so a duplicate id
-    // would silently collapse entries. Reject before any start event.
-    let mut seen_ids: HashSet<&str> = HashSet::with_capacity(tool_calls.len());
-    for tool_call in tool_calls {
-        if !seen_ids.insert(tool_call.id.as_str()) {
-            return Err(anyhow::anyhow!("duplicate tool call id {}", tool_call.id));
-        }
-    }
+    // Duplicate-id rejection happens in `execute_tool_calls`, before either
+    // dispatch mode runs, so id-keyed batch mapping stays sound here.
 
     let mut entries: Vec<Option<TaskOrOutcome>> = (0..tool_calls.len()).map(|_| None).collect();
     let mut pending: Vec<(usize, PreparedToolCall)> = Vec::new();
@@ -255,46 +275,59 @@ async fn execute_tool_calls_parallel(
                 .iter()
                 .map(|(_, prepared)| (prepared.tool_call.id.clone(), prepared.args.clone()))
                 .collect::<Vec<_>>();
-            let prepared_map = group
-                .iter()
-                .map(|(index, prepared)| {
-                    (prepared.tool_call.id.clone(), (*index, prepared.clone()))
-                })
-                .collect::<HashMap<_, _>>();
             let semaphore = Arc::clone(&semaphore);
-            let expected = calls.len();
+            let group_for_task = group.clone();
             let handle = tokio::spawn(async move {
                 let no_updates: AgentToolUpdateCallback = Arc::new(|_| {});
-                let results = {
-                    let _permit = semaphore.acquire().await?;
-                    tool.execute_batch(calls, signal, no_updates).await?
+                let batch_outcome = match semaphore.acquire().await {
+                    Ok(_permit) => {
+                        tool.execute_batch(calls, signal.clone(), no_updates).await
+                    }
+                    Err(error) => Err(anyhow::anyhow!(
+                        "Parallel tool batch semaphore closed: {error}"
+                    )),
                 };
-                // Finalize-time coverage: the batch must return exactly one
-                // result per call, with no id repeated (a repeated id would
-                // mask a missing one).
-                anyhow::ensure!(
-                    results.len() == expected,
-                    "batch returned {} results for {expected} calls",
-                    results.len()
-                );
-                let mut finalizeds = Vec::new();
-                let mut seen_ids: HashSet<String> = HashSet::with_capacity(results.len());
-                for (id, result) in results {
-                    anyhow::ensure!(
-                        seen_ids.insert(id.clone()),
-                        "duplicate batch result for call {id}"
-                    );
-                    let (index, prepared) = prepared_map
-                        .get(&id)
-                        .ok_or_else(|| anyhow::anyhow!("batch result for unknown call {id}"))?;
+                // Per-call coverage, like the single-call path: a batch
+                // `Err`, a missing result, a repeated id, or an unknown id
+                // becomes a missing-call error outcome instead of failing
+                // the whole batch (and every other call with it). The first
+                // result for an id wins; results for unknown ids are
+                // dropped (their call is not in this group).
+                let mut results_by_id: HashMap<String, AgentToolResult> = HashMap::new();
+                if let Ok(results) = &batch_outcome {
+                    for (id, result) in results {
+                        results_by_id.entry(id.clone()).or_insert_with(|| result.clone());
+                    }
+                }
+                let mut finalizeds = Vec::with_capacity(group_for_task.len());
+                for (index, prepared) in &group_for_task {
+                    let result = results_by_id
+                        .remove(&prepared.tool_call.id)
+                        .unwrap_or_else(|| match &batch_outcome {
+                            Ok(_) => AgentToolResult::error(format!(
+                                "Batch tool returned no result for call {}",
+                                prepared.tool_call.id
+                            )),
+                            Err(error) => AgentToolResult::error(batch_error_text(
+                                &signal,
+                                error,
+                            )),
+                        });
                     let finalized =
                         finalize_executed_tool_call(prepared, outcome_from_result(result));
-                    emit_tool_execution_end(&finalized, &sink).await?;
+                    // Best effort inside the task: the collector still
+                    // builds the tool-result messages, and a dead sink
+                    // surfaces there instead of losing the outcomes here.
+                    let _ = emit_tool_execution_end(&finalized, &sink).await;
                     finalizeds.push((*index, finalized));
                 }
-                Ok(finalizeds)
+                finalizeds
             });
-            entries[group[0].0] = Some(TaskOrOutcome::Batch(handle));
+            let first_index = group[0].0;
+            entries[first_index] = Some(TaskOrOutcome::Batch {
+                handle,
+                prepared: group,
+            });
             cursor = end;
             continue;
         }
@@ -303,69 +336,127 @@ async fn execute_tool_calls_parallel(
         let sink = Arc::clone(emit);
         let signal = signal.cloned().unwrap_or_default();
         let semaphore = Arc::clone(&semaphore);
+        let prepared_for_task = prepared.clone();
         let handle = tokio::spawn(async move {
-            let executed = {
-                let _permit = semaphore.acquire().await?;
-                execute_prepared_tool_call(&prepared, Some(&signal), &sink).await
+            let executed = match semaphore.acquire().await {
+                Ok(_permit) => {
+                    execute_prepared_tool_call(&prepared, Some(&signal), &sink).await
+                }
+                Err(error) => outcome_from_result(AgentToolResult::error(format!(
+                    "Parallel tool execution semaphore closed: {error}"
+                ))),
             };
             let finalized = finalize_executed_tool_call(&prepared, executed);
-            emit_tool_execution_end(&finalized, &sink).await?;
-            Ok(finalized)
+            let _ = emit_tool_execution_end(&finalized, &sink).await;
+            finalized
         });
-        entries[index] = Some(TaskOrOutcome::Task(handle));
+        entries[index] = Some(TaskOrOutcome::Task {
+            handle,
+            prepared: prepared_for_task,
+        });
         cursor += 1;
     }
 
-    // Promise.all semantics: await every entry; results stay in source order.
-    // Drain every handle before propagating any error: an early return here
-    // used to drop the remaining entries, detaching their tasks so their
-    // results were lost mid-flight. Record the first error, keep collecting
-    // into source-indexed slots, and only then propagate.
+    // Await every entry in source order; results stay in source order.
+    // Every handle is raced against the abort signal (mirroring the
+    // single-call path): when the abort wins, the task is aborted and
+    // joined so it cannot hang collection or outlive the batch, and the
+    // call gets an aborted error outcome. A panicked task likewise becomes
+    // a per-call error outcome. Tool failures never propagate out of here:
+    // they are tool results the model must see, not a lost batch.
     let mut by_index: Vec<Option<FinalizedToolCallOutcome>> =
         (0..tool_calls.len()).map(|_| None).collect();
-    let mut first_error: Option<anyhow::Error> = None;
     for (index, entry) in entries.into_iter().enumerate() {
         match entry {
             None => {}
             Some(TaskOrOutcome::Outcome(finalized)) => {
                 by_index[index] = Some(*finalized);
             }
-            Some(TaskOrOutcome::Task(handle)) => match handle.await {
-                Ok(Ok(finalized)) => by_index[index] = Some(finalized),
-                Ok(Err(error)) => record_first_error(&mut first_error, error),
-                Err(error) => record_first_error(
-                    &mut first_error,
-                    anyhow::anyhow!("Parallel tool execution task failed: {error}"),
-                ),
-            },
-            Some(TaskOrOutcome::Batch(handle)) => match handle.await {
-                Ok(Ok(batch)) => {
-                    for (batch_index, finalized) in batch {
-                        if batch_index >= by_index.len() {
-                            record_first_error(
-                                &mut first_error,
-                                anyhow::anyhow!("batch result index {batch_index} out of range"),
+            Some(TaskOrOutcome::Task {
+                mut handle,
+                prepared,
+            }) => {
+                let abort_handle = handle.abort_handle();
+                match wait_for_handle(&mut handle, signal).await {
+                    Ok(Ok(finalized)) => by_index[index] = Some(finalized),
+                    Ok(Err(join_error)) => {
+                        let finalized = finalize_executed_tool_call(
+                            &prepared,
+                            outcome_from_result(AgentToolResult::error(format!(
+                                "Parallel tool execution task failed: {}",
+                                join_error_text(join_error)
+                            ))),
+                        );
+                        emit_tool_execution_end(&finalized, emit).await?;
+                        by_index[index] = Some(finalized);
+                    }
+                    Err(_aborted) => {
+                        abort_handle.abort();
+                        let _ = (&mut handle).await;
+                        let finalized = finalize_executed_tool_call(
+                            &prepared,
+                            outcome_from_result(AgentToolResult::error(
+                                "Tool execution aborted",
+                            )),
+                        );
+                        emit_tool_execution_end(&finalized, emit).await?;
+                        by_index[index] = Some(finalized);
+                    }
+                }
+            }
+            Some(TaskOrOutcome::Batch { mut handle, prepared }) => {
+                let abort_handle = handle.abort_handle();
+                match wait_for_handle(&mut handle, signal).await {
+                    Ok(Ok(batch)) => {
+                        for (batch_index, finalized) in batch {
+                            if batch_index >= by_index.len() {
+                                tracing::warn!(
+                                    event = "tool_batch_outcome_out_of_range",
+                                    batch_index,
+                                    "parallel tool batch returned an out-of-range outcome index"
+                                );
+                            } else if by_index[batch_index].is_some() {
+                                tracing::warn!(
+                                    event = "tool_batch_duplicate_outcome",
+                                    batch_index,
+                                    "parallel tool batch returned a duplicate outcome index"
+                                );
+                            } else {
+                                by_index[batch_index] = Some(finalized);
+                            }
+                        }
+                    }
+                    Ok(Err(join_error)) => {
+                        let text = format!(
+                            "Parallel tool batch failed: {}",
+                            join_error_text(join_error)
+                        );
+                        for (batch_index, prepared_call) in &prepared {
+                            let finalized = finalize_executed_tool_call(
+                                prepared_call,
+                                outcome_from_result(AgentToolResult::error(text.clone())),
                             );
-                        } else if by_index[batch_index].is_some() {
-                            record_first_error(
-                                &mut first_error,
-                                anyhow::anyhow!("duplicate batch outcome for index {batch_index}"),
+                            emit_tool_execution_end(&finalized, emit).await?;
+                            by_index[*batch_index] = Some(finalized);
+                        }
+                    }
+                    Err(_aborted) => {
+                        abort_handle.abort();
+                        let _ = (&mut handle).await;
+                        for (batch_index, prepared_call) in &prepared {
+                            let finalized = finalize_executed_tool_call(
+                                prepared_call,
+                                outcome_from_result(AgentToolResult::error(
+                                    "Tool execution aborted",
+                                )),
                             );
-                        } else {
-                            by_index[batch_index] = Some(finalized);
+                            emit_tool_execution_end(&finalized, emit).await?;
+                            by_index[*batch_index] = Some(finalized);
                         }
                     }
                 }
-                Ok(Err(error)) => record_first_error(&mut first_error, error),
-                Err(error) => record_first_error(
-                    &mut first_error,
-                    anyhow::anyhow!("Parallel tool batch failed: {error}"),
-                ),
-            },
+            }
         }
-    }
-    if let Some(error) = first_error {
-        return Err(error);
     }
 
     // Coverage: every source index must yield exactly one outcome. A batch
@@ -403,6 +494,50 @@ async fn execute_tool_calls_parallel(
     })
 }
 
+/// Await a spawned tool task, racing the abort signal like the single-call
+/// path. `Ok(Ok(value))` is the task's return, `Ok(Err(join_error))` is a
+/// panic/cancellation, and `Err(_)` is the abort winning — the caller then
+/// aborts the handle and joins it, so no task outlives the batch and no
+/// tool that ignores its signal can hang collection forever.
+async fn wait_for_handle<T>(
+    handle: &mut tokio::task::JoinHandle<T>,
+    signal: Option<&AbortSignal>,
+) -> anyhow::Result<Result<T, tokio::task::JoinError>> {
+    match signal {
+        Some(signal) => crate::abort::race_with_abort(async { (&mut *handle).await }, signal).await,
+        None => Ok((&mut *handle).await),
+    }
+}
+
+/// The text of a failed join: a panic keeps its payload (like
+/// `tool_task_outcome` in the single-call path), other failures use the
+/// `JoinError` display.
+fn join_error_text(error: tokio::task::JoinError) -> String {
+    if error.is_panic() {
+        let payload = error.into_panic();
+        let message = payload
+            .downcast_ref::<&str>()
+            .copied()
+            .map(str::to_owned)
+            .or_else(|| payload.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| String::from("unknown panic payload"));
+        format!("panicked: {message}")
+    } else {
+        error.to_string()
+    }
+}
+
+/// The per-call error text for a failed batch execution: an abort keeps the
+/// TS abort message, everything else keeps the tool's own error (mirroring
+/// `error_tool_result` in the single-call path).
+fn batch_error_text(signal: &AbortSignal, error: &anyhow::Error) -> String {
+    if signal.is_aborted() && is_abort_error(error) {
+        "Tool execution aborted".to_string()
+    } else {
+        format!("{error:#}")
+    }
+}
+
 pub(crate) enum Preparation {
     Prepared(PreparedToolCall),
     Immediate {
@@ -416,14 +551,6 @@ pub(crate) struct PreparedToolCall {
     pub(crate) tool_call: ToolCall,
     pub(crate) tool: Arc<dyn AgentTool>,
     pub(crate) args: serde_json::Value,
-}
-
-/// Keep the first parallel-collection error; later ones are drained and
-/// dropped so every spawned task is awaited before any error propagates.
-fn record_first_error(slot: &mut Option<anyhow::Error>, error: anyhow::Error) {
-    if slot.is_none() {
-        *slot = Some(error);
-    }
 }
 
 /// Port of `shouldTerminateToolBatch`.
