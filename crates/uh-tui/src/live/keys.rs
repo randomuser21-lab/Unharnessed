@@ -1,6 +1,6 @@
 use super::{
     clipboard, message, Attached, Came, Clip, Edited, Editing, Instant, Job, KeyCode, KeyEvent,
-    KeyModifiers, Message, Session, CLIP_STALE, MOST,
+    KeyModifiers, Message, Session, Stage, CLIP_STALE, MOST,
 };
 
 impl Session {
@@ -10,8 +10,27 @@ impl Session {
     /// on an empty box and Ctrl+Q always. While a menu of the files or of
     /// the commands is open, the arrows, Enter, Tab and Esc are its own.
     pub(super) fn key(&mut self, key: KeyEvent) -> bool {
+        // Cmd/Meta chords are this screen's own (paste the clipboard
+        // image) or nothing: a letter of one must not be written as
+        // if it were typed, in the box or in any menu's search.
+        if key
+            .modifiers
+            .intersects(KeyModifiers::SUPER | KeyModifiers::META)
+        {
+            if key.code == KeyCode::Char('v') {
+                self.clip(None);
+            }
+            return true;
+        }
         if self.desk.ui.history.is_some() {
             return self.history_key(key);
+        }
+        // Step through earlier messages to change, menu or no menu:
+        // the menus take the plain arrows for their rows.
+        let shift = key.modifiers == KeyModifiers::SHIFT;
+        if shift && matches!(key.code, KeyCode::Up | KeyCode::Down) {
+            self.edit_step(if key.code == KeyCode::Up { -1 } else { 1 });
+            return true;
         }
         if self.desk.ui.pick.is_some() {
             return self.pick_key(key);
@@ -42,14 +61,14 @@ impl Session {
             return true;
         }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        let plain = !key
-            .modifiers
-            .intersects(KeyModifiers::ALT | KeyModifiers::SHIFT | KeyModifiers::CONTROL);
+        let plain = !key.modifiers.intersects(
+            KeyModifiers::ALT
+                | KeyModifiers::SHIFT
+                | KeyModifiers::CONTROL
+                | KeyModifiers::SUPER
+                | KeyModifiers::META,
+        );
         let ui = &self.desk.ui;
-        let working = self.chat.busy()
-            || !ui.waiting.is_empty()
-            || !ui.rushed.is_empty()
-            || self.edit.is_some();
         let (editing, empty) = (ui.editing.is_some(), ui.draft.is_empty());
         let shift = key.modifiers == KeyModifiers::SHIFT;
         match key.code {
@@ -61,9 +80,13 @@ impl Session {
             }
             KeyCode::Char('c') if ctrl => {
                 if !empty || !ui.images.is_empty() {
+                    self.attach_gen = self.attach_gen.wrapping_add(1);
                     self.desk.ui.draft.take();
                     self.desk.ui.images.clear();
-                } else if working {
+                } else if self.chat.busy() || self.edit.is_some() {
+                    // Nothing to stop when the line is only paused
+                    // (nothing runs): a paused line alone must not
+                    // make Ctrl+C a key that never leaves.
                     self.halt();
                 } else {
                     return false;
@@ -73,7 +96,7 @@ impl Session {
             // The messages sent before, one by one, to change one.
             KeyCode::Up if shift => self.edit_step(-1),
             KeyCode::Down if shift => self.edit_step(1),
-            KeyCode::Char('v') if ctrl || key.modifiers.contains(KeyModifiers::SUPER) => {
+            KeyCode::Char('v') if ctrl => {
                 self.clip(None);
             }
             // On an empty message, the last image goes.
@@ -81,11 +104,24 @@ impl Session {
                 self.desk.ui.images.pop();
             }
             KeyCode::Enter if plain => return self.submit(false),
-            KeyCode::Enter if key.modifiers == KeyModifiers::CONTROL => return self.submit(true),
+            // Ctrl+Enter rushes, with Shift too; Alt/Cmd+Enter do not.
+            KeyCode::Enter
+                if ctrl
+                    && !key.modifiers.intersects(
+                        KeyModifiers::ALT | KeyModifiers::SUPER | KeyModifiers::META,
+                    ) =>
+            {
+                return self.submit(true)
+            }
             KeyCode::Char('o') if ctrl => self.desk.ui.folds.toggle_all(),
             KeyCode::Char('t') if ctrl => self.effort(),
             _ => {
-                self.desk.write(key);
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::SUPER | KeyModifiers::META)
+                {
+                    self.desk.write(key);
+                }
             }
         }
         true
@@ -107,12 +143,116 @@ impl Session {
             text,
             images: images.clone(),
         };
-        self.desk.edit(Edited::Turn(turn), written);
+        if self.save_editing(Edited::Turn(turn)) {
+            self.desk.edit(Edited::Turn(turn), written);
+        }
+    }
+
+    /// Before another message comes to be changed, the one being
+    /// changed is not simply overwritten in the box. One that waits
+    /// takes what was written into it (an emptied one leaves the
+    /// line); one sent before keeps its changes only by sending or
+    /// leaving them, so a change being made refuses the switch and
+    /// says so, rather than losing it silently.
+    /// Answers whether the switch may happen.
+    fn save_editing(&mut self, to: Edited) -> bool {
+        let Some(editing) = self.desk.ui.editing.as_ref().map(|editing| editing.of) else {
+            return true;
+        };
+        if editing == to {
+            // Re-coming to the same sent message: a change being
+            // made to it stays in the box; there is nothing to switch.
+            if let Edited::Turn(turn) = editing {
+                let same = self.chat.turns.get(turn).is_some_and(|turn| {
+                    turn.prompt.as_deref() == Some(self.desk.ui.draft.text())
+                        && turn.images == self.desk.ui.images
+                });
+                if !same {
+                    let ui = &mut self.desk.ui;
+                    ui.said = Some((
+                        ui.wall,
+                        "This message is being changed: send it or leave it (Esc) before changing another."
+                            .to_string(),
+                    ));
+                    return false;
+                }
+                return true;
+            }
+            // Re-coming to the same waiting message: its changes are
+            // saved into what waits, then held again as saved.
+            if let Edited::Waiting(id) = editing {
+                if let Some(changed) = self.desk.keep() {
+                    let ui = &mut self.desk.ui;
+                    if changed.text.trim().is_empty() && changed.images.is_empty() {
+                        ui.waiting.retain(|waiting| waiting.id != id);
+                    } else if let Some(waiting) =
+                        ui.waiting.iter_mut().find(|waiting| waiting.id == id)
+                    {
+                        waiting.message = changed;
+                    }
+                }
+            }
+            return true;
+        }
+        match editing {
+            Edited::Waiting(id) => {
+                if let Some(changed) = self.desk.keep() {
+                    let ui = &mut self.desk.ui;
+                    if changed.text.trim().is_empty() && changed.images.is_empty() {
+                        ui.waiting.retain(|waiting| waiting.id != id);
+                    } else if let Some(waiting) =
+                        ui.waiting.iter_mut().find(|waiting| waiting.id == id)
+                    {
+                        waiting.message = changed;
+                    }
+                }
+                true
+            }
+            Edited::Turn(turn) => {
+                let unchanged = self.chat.turns.get(turn).is_some_and(|turn| {
+                    turn.prompt.as_deref() == Some(self.desk.ui.draft.text().trim())
+                        && turn.images.len() == self.desk.ui.images.len()
+                });
+                if unchanged
+                    || self
+                        .chat
+                        .turns
+                        .get(turn)
+                        .is_some_and(|turn| turn.prompt.is_none())
+                {
+                    self.desk.keep();
+                    return true;
+                }
+                // Compare against the untrimmed original too: the box
+                // holds the message as sent, changed or not.
+                let same = self.chat.turns.get(turn).is_some_and(|turn| {
+                    turn.prompt.as_deref() == Some(self.desk.ui.draft.text())
+                        && turn.images == self.desk.ui.images
+                });
+                if same {
+                    self.desk.keep();
+                    return true;
+                }
+                let ui = &mut self.desk.ui;
+                ui.said = Some((
+                    ui.wall,
+                    "This message is being changed: send it or leave it (Esc) before changing another."
+                        .to_string(),
+                ));
+                false
+            }
+        }
     }
 
     /// The message that waits numbered `id` comes back to the message box
     /// to be changed; the line waits at it.
     pub(super) fn hold(&mut self, id: u64) {
+        // Saving first may remove or rewrite the waiting message
+        // being come to only when it is the one being changed and
+        // was emptied; then there is nothing to hold.
+        if !self.save_editing(Edited::Waiting(id)) {
+            return;
+        }
         let found = (self.desk.ui.waiting.iter()).find(|waiting| waiting.id == id);
         if let Some(written) = found.map(|waiting| waiting.message.clone()) {
             self.desk.edit(Edited::Waiting(id), written);
@@ -159,7 +299,20 @@ impl Session {
 
     /// The images at `paths`, or what was read of the clipboard, join the
     /// message: as many as it still takes, each refused one said with why.
-    pub(super) fn attach(&mut self, found: Vec<Result<Attached, String>>) {
+    pub(super) fn attach(&mut self, found: Vec<Result<Attached, String>>, gen: u64) {
+        // A read that finished for a draft since sent, cleared or
+        // left behind by another conversation attaches nowhere, and
+        // says so: neither silently into the next message nor while
+        // a conversation waits for its agent.
+        if gen != self.attach_gen || self.stage == Stage::Waiting {
+            let ui = &mut self.desk.ui;
+            ui.said = Some((
+                ui.wall,
+                "Images finished reading after their message was sent or left behind, so they were not attached; paste them again."
+                    .to_string(),
+            ));
+            return;
+        }
         let settings = &self.chat.settings;
         let ui = &mut self.desk.ui;
         let mut said = None;
@@ -209,10 +362,11 @@ impl Session {
             ));
         }
         let at = Instant::now();
+        let gen = self.attach_gen;
         self.reading.clip_at = Some(at);
         let tell = self.tell.clone();
         std::thread::spawn(move || {
-            let _ = tell.send(Came::Clip(clipboard::image(), asked, at));
+            let _ = tell.send(Came::Clip(clipboard::image(), asked, at, gen));
         });
     }
 
@@ -222,6 +376,7 @@ impl Session {
         read: Result<Clip, String>,
         asked: Option<String>,
         at: Instant,
+        gen: u64,
     ) {
         // A late answer from a read that was forgotten must not clear the flag
         // of the one that replaced it.
@@ -230,6 +385,15 @@ impl Session {
         }
         self.reading.clipboard = false;
         self.reading.clip_at = None;
+        if gen != self.attach_gen || self.stage == Stage::Waiting {
+            let ui = &mut self.desk.ui;
+            ui.said = Some((
+                ui.wall,
+                "The clipboard finished reading after its message was sent or left behind, so it was not attached; paste it again."
+                    .to_string(),
+            ));
+            return;
+        }
         let shrinks = self.shrinks();
         // The file (or the bytes) are read and coded on the thread that does
         // that, as a paste's are: a screenshot is not small.
@@ -239,19 +403,19 @@ impl Session {
                     .file_name()
                     .is_some_and(|name| name.to_string_lossy() == text) =>
             {
-                Job::Paths(vec![path], shrinks)
+                Job::Paths(vec![path], shrinks, gen)
             }
             (_, Some(text)) => {
                 self.desk.paste(&text);
                 return;
             }
-            (Ok(Clip::File(path)), None) => Job::Paths(vec![path], shrinks),
+            (Ok(Clip::File(path)), None) => Job::Paths(vec![path], shrinks, gen),
             (Ok(Clip::Image(bytes)), None) => {
                 let name = message::unnamed(&self.desk.ui.images);
-                Job::Bytes(name, bytes, shrinks)
+                Job::Bytes(name, bytes, shrinks, gen)
             }
             (Err(why), None) => {
-                self.attach(vec![Err(why)]);
+                self.attach(vec![Err(why)], gen);
                 return;
             }
         };

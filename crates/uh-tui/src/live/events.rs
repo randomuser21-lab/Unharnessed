@@ -29,17 +29,25 @@ impl Session {
             Came::Screen(_) => {}
             // What an agent let go of still says is no longer the session's.
             Came::Agent(run, _) if run != self.run => {}
+            // The same run, let go of or ended: while its conversation
+            // waits for the next agent (or there is none), its late
+            // frames and words are not the new chat's.
+            Came::Agent(_, _) if self.agent.is_none() => {}
             Came::Agent(_, Told::Frame(frame)) => self.frame(&frame),
             Came::Agent(_, Told::Said(line)) => {
                 self.said.push(line);
                 let extra = self.said.len().saturating_sub(SAID);
                 self.said.drain(..extra);
             }
-            Came::Agent(_, Told::Closed) => return self.closed(),
+            Came::Agent(_, Told::Closed) => {
+                // No menu outlives the agent it acts on.
+                (self.desk.ui.pick, self.effort_at) = (None, None);
+                return self.closed();
+            }
             Came::Left(run) => self.left(run),
             Came::Files(files) => self.listed(files),
-            Came::Clip(read, asked, at) => self.clipped(read, asked, at),
-            Came::Images(read) => self.attach(read),
+            Came::Clip(read, asked, at, gen) => self.clipped(read, asked, at, gen),
+            Came::Images(read, gen) => self.attach(read, gen),
             Came::Gone => return false,
         }
         if content {
@@ -101,7 +109,7 @@ impl Session {
             match message::images(text, home.as_deref()) {
                 Some(paths) => {
                     let shrinks = self.shrinks();
-                    if !self.read_images(Job::Paths(paths, shrinks)) {
+                    if !self.read_images(Job::Paths(paths, shrinks, self.attach_gen)) {
                         let now = self.now();
                         self.chat.told(
                             now,
@@ -129,6 +137,9 @@ impl Session {
             if crate::desk::signalled() != 0 {
                 return Ok(());
             }
+            // What an agent that stopped reading held back goes as
+            // soon as it takes frames again.
+            self.flush_out();
             self.tick();
             let now = self.now();
             self.desk.ui.wall = now;

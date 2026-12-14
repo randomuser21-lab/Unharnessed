@@ -39,6 +39,46 @@ pub enum Told {
 /// is refused (and said) rather than queued without bound behind an
 /// agent that stopped reading.
 const QUEUE_MOST: usize = 64;
+/// The most bytes of one line of the agent's output held: a line past it
+/// is let go whole rather than held without bound behind an agent that
+/// writes without a line end.
+const OUT_MOST: usize = 16 * 1024 * 1024;
+
+/// What became of a frame handed to [`Agent::send`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// The agent's writer took it.
+    Sent,
+    /// Its queue is full: the agent stopped reading. The frame was not
+    /// taken; the caller decides what becomes of it, on its own thread,
+    /// rather than this one saying so by a send that can wait for room
+    /// the caller itself must make (the screen's own loop is the only
+    /// reader of the queue a `tell` writes to).
+    Full,
+    /// The agent is gone: its writer is, or its output closed. The
+    /// frame was not taken.
+    Gone,
+}
+
+/// Says the agent ended, once, whichever of its threads noticed first.
+fn tell_closed(tell: &Arc<dyn Fn(Told) + Send + Sync>, claimed: &AtomicBool) {
+    if !claimed.swap(true, Ordering::AcqRel) {
+        tell(Told::Closed);
+    }
+}
+
+/// Waits until both flags say their threads are done, up to `patience`:
+/// the output's last frames and the errors' last lines are told before
+/// the ending they belong to, unless a thread is wedged past the wait.
+fn wait_both(first: &AtomicBool, second: &AtomicBool, patience: Duration) {
+    let began = Instant::now();
+    while !(first.load(Ordering::Acquire) && second.load(Ordering::Acquire)) {
+        if began.elapsed() >= patience {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
 /// The most bytes of one line of the agent's errors kept: a line past it
 /// is cut there, and the rest of it is read and let go.
 const SAID_MOST: usize = 8192;
@@ -50,8 +90,33 @@ pub struct Agent {
     /// What comes from the agent, kept so a frame that cannot be sent says
     /// so where the agent's own words are shown.
     tell: Arc<dyn Fn(Told) + Send + Sync>,
-    /// The input is known closed: its closing is told once.
-    dead: AtomicBool,
+    /// The input is known closed: no frame is offered to it again.
+    dead: Arc<AtomicBool>,
+    /// The agent's ending was told once, whichever thread noticed.
+    closed_told: Arc<AtomicBool>,
+    /// A refusal for a full queue was said for this episode of it.
+    full_told: Arc<AtomicBool>,
+    /// The output and the errors are drained: what they still hold is
+    /// told before the ending it belongs to.
+    stdout_done: Arc<AtomicBool>,
+    stderr_done: Arc<AtomicBool>,
+}
+
+impl Drop for Agent {
+    /// Let go of without a stop: the input closes, which is the agent's
+    /// own way out (it saves and exits on that), and what is still
+    /// running is put down with it rather than left to the parent's
+    /// exit — a caller that goes on in this process would otherwise
+    /// keep a live agent it no longer owns. An agent already reaped
+    /// (by `stop`) is left alone: its pid may be another's by now.
+    fn drop(&mut self) {
+        self.lines = None;
+        if matches!(self.child.try_wait(), Ok(None)) {
+            kill_group(&self.child, "TERM");
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
 }
 
 /// The lines of a reader made text lossily, one [`Told::Said`] each: a line
@@ -94,6 +159,80 @@ fn drain_lines<R: BufRead>(mut reader: R, most: usize, mut say: impl FnMut(Strin
     }
     if !line.is_empty() || over {
         emit(&mut line);
+    }
+}
+
+/// The lines of the agent's output, one frame each: what is a JSON
+/// object is a frame. What is true of the errors is truer here — a line
+/// that is not UTF-8 is read lossily, one past `most` bytes is let go
+/// whole (said once, not held), and a line that is no frame is said,
+/// cut to what an error line keeps, rather than dropped: a fatal
+/// sentence in plain text on the output is the only saying of why it
+/// ended there is.
+fn drain_frames<R: BufRead>(
+    mut reader: R,
+    most: usize,
+    mut frame: impl FnMut(Value),
+    mut other: impl FnMut(String),
+) {
+    let mut line: Vec<u8> = Vec::new();
+    let mut over = false;
+    let mut emit = |line: &mut Vec<u8>, over: bool| {
+        if over {
+            other("The agent wrote a line too large to show, and it was let go.".to_string());
+            line.clear();
+            return;
+        }
+        if line.is_empty() {
+            return;
+        }
+        let text = String::from_utf8_lossy(line).into_owned();
+        line.clear();
+        let text = match text.strip_suffix('\r') {
+            Some(stripped) => stripped.to_string(),
+            None => text,
+        };
+        if text.trim().is_empty() {
+            return;
+        }
+        match serde_json::from_str::<Value>(&text) {
+            Ok(value) if value.is_object() => frame(value),
+            _ => {
+                let mut shown = text;
+                let mut cut = SAID_MOST.min(shown.len());
+                while cut > 0 && !shown.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                shown.truncate(cut);
+                other(shown);
+            }
+        }
+    };
+    let mut chunk = [0_u8; 8192];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(got) => {
+                for &byte in &chunk[..got] {
+                    if byte == b'\n' {
+                        emit(&mut line, over);
+                        over = false;
+                    } else if !over {
+                        if line.len() < most {
+                            line.push(byte);
+                        } else {
+                            over = true;
+                            line.clear();
+                        }
+                    }
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
+    if !line.is_empty() || over {
+        emit(&mut line, over);
     }
 }
 
@@ -140,7 +279,15 @@ impl Agent {
         // thread, not the screen. The queue to it is bounded, so an agent
         // stopped for good cannot grow it without bound behind it.
         let (lines, written) = mpsc::sync_channel::<String>(QUEUE_MOST);
+        let dead = Arc::new(AtomicBool::new(false));
+        let closed_told = Arc::new(AtomicBool::new(false));
+        let stdout_done = Arc::new(AtomicBool::new(false));
+        let stderr_done = Arc::new(AtomicBool::new(false));
         let told = Arc::clone(&tell);
+        let writer_dead = Arc::clone(&dead);
+        let writer_closed = Arc::clone(&closed_told);
+        let writer_stdout = Arc::clone(&stdout_done);
+        let writer_stderr = Arc::clone(&stderr_done);
         std::thread::spawn(move || {
             for line in written {
                 if input
@@ -150,39 +297,55 @@ impl Agent {
                 {
                     // The agent is gone from its input's side: say so,
                     // rather than let every later frame vanish into a
-                    // queue nobody reads.
+                    // queue nobody reads. Its ending is told by the
+                    // thread that claimed it once the output and the
+                    // errors are drained, not ahead of the frames and
+                    // lines they still hold.
+                    writer_dead.store(true, Ordering::Release);
                     told(Told::Said(
                         "The agent's input closed: what was sent to it could not be written."
                             .to_string(),
                     ));
-                    told(Told::Closed);
+                    wait_both(&writer_stdout, &writer_stderr, Duration::from_secs(2));
+                    tell_closed(&told, &writer_closed);
                     break;
                 }
             }
         });
         let said = Arc::clone(&tell);
+        let stderr_done_thread = Arc::clone(&stderr_done);
         std::thread::spawn(move || {
             // A line that is not UTF-8 is read lossily, not the end of the
             // output, and a long one is cut: the pipe is always drained.
             drain_lines(BufReader::new(errors), SAID_MOST, |line| {
                 said(Told::Said(line));
             });
+            stderr_done_thread.store(true, Ordering::Release);
         });
         let stdout_tell = Arc::clone(&tell);
+        let stdout_done_thread = Arc::clone(&stdout_done);
+        let stdout_stderr = Arc::clone(&stderr_done);
+        let stdout_closed = Arc::clone(&closed_told);
+        let stdout_dead = Arc::clone(&dead);
         std::thread::spawn(move || {
-            for line in BufReader::new(output).lines().filter_map(|line| match line {
-                Ok(line) => Some(line),
-                Err(error) => {
-                    tracing::error!(event = "tui_error", error = %error, "the agent's output is not UTF-8");
-                    None
-                }
-            }) {
-                // What is not a frame is not for the conversation.
-                if let Ok(frame) = serde_json::from_str::<Value>(&line) {
-                    stdout_tell(Told::Frame(frame));
-                }
-            }
-            stdout_tell(Told::Closed);
+            // Bounded, lossy, and said when it is no frame (see
+            // `drain_frames`): the pipe is always drained.
+            let framed = Arc::clone(&stdout_tell);
+            let spoken = Arc::clone(&stdout_tell);
+            drain_frames(
+                BufReader::new(output),
+                OUT_MOST,
+                move |frame| framed(Told::Frame(frame)),
+                move |line| spoken(Told::Said(line)),
+            );
+            stdout_done_thread.store(true, Ordering::Release);
+            stdout_dead.store(true, Ordering::Release);
+            // The errors drain with the output: give the last of them
+            // their moment to be told before the ending, bounded so an
+            // agent that closed its output and writes on cannot hold
+            // its own ending hostage.
+            wait_both(&stdout_done_thread, &stdout_stderr, Duration::from_secs(1));
+            tell_closed(&stdout_tell, &stdout_closed);
         });
         tracing::info!(
             event = "tui_start",
@@ -193,34 +356,64 @@ impl Agent {
             child,
             lines: Some(lines),
             tell,
-            dead: AtomicBool::new(false),
+            dead,
+            closed_told,
+            full_told: Arc::new(AtomicBool::new(false)),
+            stdout_done,
+            stderr_done,
         })
     }
 
-    /// A frame for the agent, if it is still there to take it: refused,
-    /// with a word said where the agent's own are shown, when the queue to
-    /// it is full (an agent that stopped reading) or its writer is gone.
-    pub fn send(&self, frame: &Value) {
+    /// A frame for the agent, if it is still there to take it: answers
+    /// what became of it, and says so in a thread of its own when the
+    /// queue to it is full (an agent that stopped reading) — never on
+    /// the caller's thread by a send that waits for the caller, who is
+    /// in the live session the only reader of the queue a `tell` writes
+    /// to: a full queue on both sides would park the screen on itself.
+    /// The frame a full queue refused is the caller's to keep and send
+    /// again; one whose writer is gone is gone with the agent.
+    pub fn send(&self, frame: &Value) -> Outcome {
         if self.dead.load(Ordering::Relaxed) {
-            return;
+            return Outcome::Gone;
         }
         let Some(lines) = &self.lines else {
-            return;
+            return Outcome::Gone;
         };
         let mut line = frame.to_string();
         line.push('\n');
         match lines.try_send(line) {
-            Ok(()) => {}
+            Ok(()) => {
+                self.full_told.store(false, Ordering::Relaxed);
+                Outcome::Sent
+            }
             Err(TrySendError::Full(_)) => {
                 tracing::error!(event = "tui_error", "the agent's input queue is full");
-                (self.tell)(Told::Said(
-                    "The agent is not reading: a frame for it was not sent.".to_string(),
-                ));
+                if !self.full_told.swap(true, Ordering::Relaxed) {
+                    let tell = Arc::clone(&self.tell);
+                    std::thread::spawn(move || {
+                        tell(Told::Said(
+                            "The agent is not reading: a frame for it was not sent.".to_string(),
+                        ));
+                    });
+                }
+                Outcome::Full
             }
             Err(TrySendError::Disconnected(_)) => {
                 if !self.dead.swap(true, Ordering::Relaxed) {
-                    (self.tell)(Told::Closed);
+                    // The writer thread says its ending itself once the
+                    // output is drained; this is only its backstop, for
+                    // a writer that went away without saying it. Either
+                    // way the ending is told once.
+                    let tell = Arc::clone(&self.tell);
+                    let claimed = Arc::clone(&self.closed_told);
+                    let stdout_done = Arc::clone(&self.stdout_done);
+                    let stderr_done = Arc::clone(&self.stderr_done);
+                    std::thread::spawn(move || {
+                        wait_both(&stdout_done, &stderr_done, Duration::from_secs(2));
+                        tell_closed(&tell, &claimed);
+                    });
                 }
+                Outcome::Gone
             }
         }
     }
@@ -230,6 +423,7 @@ impl Agent {
     /// it ended, when it did by itself.
     #[must_use]
     pub fn stop(mut self, patience: Duration) -> Option<ExitStatus> {
+        self.dead.store(true, Ordering::Release);
         self.lines = None;
         let began = Instant::now();
         loop {
@@ -272,12 +466,20 @@ fn kill_group(child: &Child, signal: &str) {
     #[cfg(unix)]
     {
         let group = format!("-{}", child.id());
-        let _ = Command::new("kill")
-            .args(["-s", signal, &group])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        // A `PATH` without `kill` must not cost the group its signal:
+        // the usual places are tried in turn, and only a program that
+        // could not be started at all falls through to the next.
+        for program in ["kill", "/bin/kill", "/usr/bin/kill"] {
+            let started = Command::new(program)
+                .args(["-s", signal, &group])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            if started.is_ok() {
+                break;
+            }
+        }
     }
     #[cfg(not(unix))]
     {
@@ -290,7 +492,7 @@ mod tests {
     use std::io::Cursor;
     use std::sync::Mutex;
 
-    use super::{drain_lines, Agent, Launch, Told, QUEUE_MOST};
+    use super::{drain_frames, drain_lines, Agent, Launch, Outcome, Told, QUEUE_MOST};
 
     fn drained(bytes: &[u8], most: usize) -> Vec<String> {
         let mut said = Vec::new();
@@ -312,6 +514,37 @@ mod tests {
         assert_eq!(drained(b"a\r\n\nb\n", 8192), ["a", "", "b"]);
         assert_eq!(drained(b"", 8192), Vec::<String>::new());
         assert_eq!(drained(b"no newline", 8192), ["no newline"]);
+    }
+
+    fn drained_frames(bytes: &[u8], most: usize) -> (Vec<serde_json::Value>, Vec<String>) {
+        let mut frames = Vec::new();
+        let mut said = Vec::new();
+        drain_frames(
+            Cursor::new(bytes),
+            most,
+            |frame| frames.push(frame),
+            |line| said.push(line),
+        );
+        (frames, said)
+    }
+
+    // How the agent's output can fail to be read as frames: a line past
+    // the bound held without end (a writer with no line end), a fatal
+    // sentence in plain text on the output dropped with the garbage
+    // around it, bytes that are not UTF-8 ending the output, a last
+    // frame with no line end lost.
+    #[test]
+    fn output_is_bounded_and_plain_words_are_said() {
+        let (frames, said) = drained_frames(b"{\"id\":1}\nnot json\n\xffbad\n\n{\"id\":2}", 8192);
+        assert_eq!(
+            frames,
+            [serde_json::json!({"id": 1}), serde_json::json!({"id": 2})]
+        );
+        assert_eq!(said, ["not json", "\u{fffd}bad"]);
+        let (frames, said) = drained_frames(b"123456789\n{\"id\":3}\n", 8);
+        assert_eq!(frames, [serde_json::json!({"id": 3})]);
+        assert_eq!(said.len(), 1);
+        assert!(said[0].contains("too large"), "said: {said:?}");
     }
 
     // How a frame for the agent can fail to be sent: a queue without bound
@@ -347,11 +580,39 @@ mod tests {
                 .iter()
                 .any(|line| line.contains("not reading"));
             if refused || std::time::Instant::now() >= deadline {
-                assert!(refused, "a refused frame is said: {:?}", said.lock().unwrap());
+                assert!(
+                    refused,
+                    "a refused frame is said: {:?}",
+                    said.lock().unwrap()
+                );
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
+        let _ = agent.stop(std::time::Duration::ZERO);
+    }
+
+    // How a refused frame can be lost by its caller: the refusal was
+    // only said into a buffer, and the frame was recorded as sent
+    // before it. The send answers, so the caller can hold the frame
+    // and send it again once the agent reads.
+    #[test]
+    fn a_refused_frame_is_answered_as_refused() {
+        let agent = Agent::start(
+            &Launch {
+                program: "sleep".into(),
+                args: vec!["30".to_string()],
+                dir: std::env::temp_dir(),
+            },
+            |_| {},
+        )
+        .expect("sleep starts");
+        let big = serde_json::json!({ "data": "x".repeat(64 * 1024) });
+        let mut refused = false;
+        for _ in 0..(QUEUE_MOST * 4) {
+            refused |= agent.send(&big) == Outcome::Full;
+        }
+        assert!(refused, "a full queue refuses and answers so");
         let _ = agent.stop(std::time::Duration::ZERO);
     }
 
@@ -360,7 +621,8 @@ mod tests {
     // the session's files when only the leader is killed.
     #[test]
     fn stopping_the_agent_signals_its_whole_group() {
-        let pid_file = std::env::temp_dir().join(format!("uh-tui-agent-child-{}", std::process::id()));
+        let pid_file =
+            std::env::temp_dir().join(format!("uh-tui-agent-child-{}", std::process::id()));
         let script = format!("sleep 30 & echo $! > {}; wait", pid_file.display());
         let agent = Agent::start(
             &Launch {
