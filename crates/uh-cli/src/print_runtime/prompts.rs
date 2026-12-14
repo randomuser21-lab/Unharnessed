@@ -168,9 +168,13 @@ pub(super) async fn run_prompts_and_emit(
                     Err(e) if e.kind() == ErrorKind::BrokenPipe => {
                         stdout_dead.store(true, Ordering::Relaxed);
                     }
-                    // Success and any other write error are the same here:
-                    // the header is best-effort and has no second attempt.
-                    Ok(()) | Err(_) => {}
+                    Err(e) => {
+                        // Non-BrokenPipe (e.g. /dev/full): latch the exit
+                        // code via the shared stdout latch and stop emitting.
+                        crate::note_stdout_write_error(e.kind());
+                        stdout_dead.store(true, Ordering::Relaxed);
+                    }
+                    Ok(()) => {}
                 }
             }
         }
@@ -189,10 +193,11 @@ pub(super) async fn run_prompts_and_emit(
                                     Err(e) if e.kind() == ErrorKind::BrokenPipe => {
                                         stdout_dead.store(true, Ordering::Relaxed);
                                     }
-                                    // As for the header: a successful or
-                                    // otherwise failed event write ends the
-                                    // same way.
-                                    Ok(()) | Err(_) => {}
+                                    Err(e) => {
+                                        crate::note_stdout_write_error(e.kind());
+                                        stdout_dead.store(true, Ordering::Relaxed);
+                                    }
+                                    Ok(()) => {}
                                 }
                             }
                         }
@@ -356,7 +361,9 @@ pub(super) async fn run_prompts_and_emit(
             }
             if exit_code == 0 {
                 let text = primary.stdout_text();
-                crate::stdout_line(&text);
+                // `stdout_line` latches non-BrokenPipe failures into the
+                // process exit code (previously a /dev/full write left 0).
+                let _ = crate::stdout_line(&text);
             }
         }
         for outcome in result.compaction_outcomes {

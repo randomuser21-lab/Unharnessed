@@ -78,18 +78,47 @@ pub fn init_logging() -> Option<PathBuf> {
 /// Write one rendered page. clap's `render_help` already ends with a newline,
 /// so a page is written as-is: [`stdout_line`] would leave a blank line under
 /// every page.
+/// Latched when a stdout write fails for a reason other than BrokenPipe
+/// (e.g. /dev/full): the run's answer/JSON was lost, so the exit code must
+/// not stay 0. BrokenPipe keeps the historical exit-0 policy (`| head -1`).
+static STDOUT_WRITE_FAILED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Record a stdout write error in the exit-code latch (no-op for BrokenPipe).
+pub(crate) fn note_stdout_write_error(kind: std::io::ErrorKind) {
+    if kind != std::io::ErrorKind::BrokenPipe {
+        STDOUT_WRITE_FAILED.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn stdout_write_failed() -> bool {
+    STDOUT_WRITE_FAILED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub(crate) fn stdout_page(text: &str) -> bool {
     use std::io::Write as _;
     let stdout = std::io::stdout();
     let mut lock = stdout.lock();
-    lock.write_all(text.as_bytes()).is_ok()
+    match lock.write_all(text.as_bytes()) {
+        Ok(()) => true,
+        Err(error) => {
+            note_stdout_write_error(error.kind());
+            false
+        }
+    }
 }
 
 pub(crate) fn stdout_line(text: &str) -> bool {
     use std::io::Write as _;
     let stdout = std::io::stdout();
     let mut lock = stdout.lock();
-    writeln!(lock, "{text}").is_ok()
+    match writeln!(lock, "{text}") {
+        Ok(()) => true,
+        Err(error) => {
+            note_stdout_write_error(error.kind());
+            false
+        }
+    }
 }
 
 /// Write one line to stderr, dropping the error when stderr is closed:
@@ -104,7 +133,8 @@ pub(crate) fn stderr_line(text: &str) {
 /// Entry point shared by the binary and the integration tests. Returns the
 /// process exit code.
 pub fn main_with_runtime(args: &[String]) -> i32 {
-    let code = match std::panic::catch_unwind(|| main_impl(args)) {
+    STDOUT_WRITE_FAILED.store(false, std::sync::atomic::Ordering::Relaxed);
+    let mut code = match std::panic::catch_unwind(|| main_impl(args)) {
         Ok(Ok(code)) => code,
         Ok(Err(error)) => {
             crate::stderr_line(&format!("Error: {error}"));
@@ -124,6 +154,10 @@ pub fn main_with_runtime(args: &[String]) -> i32 {
             std::panic::resume_unwind(payload);
         }
     };
+    if code == 0 && stdout_write_failed() {
+        crate::stderr_line("Error: cannot write to stdout");
+        code = 1;
+    }
     tracing::info!(target: "harness.cli", event = "cli_exit", code);
     code
 }

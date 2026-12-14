@@ -25,6 +25,15 @@ pub(crate) async fn latest_assistant_row(
 /// The wire shape of one durable custom row for the json event stream: the
 /// custom message in the shared message wire form.
 pub(crate) fn custom_row_wire_value(row: &CustomMessage) -> serde_json::Value {
-    serde_json::to_value(uh_types::session::AgentMessage::Custom(row.clone()))
-        .unwrap_or(serde_json::Value::Null)
+    match serde_json::to_value(uh_types::session::AgentMessage::Custom(row.clone())) {
+        Ok(value) => value,
+        Err(error) => {
+            tracing::error!(
+                target: "harness.cli",
+                event = "cli_row_serialize_failed",
+                error_len = error.to_string().len(),
+            );
+            serde_json::Value::Null
+        }
+    }
 }

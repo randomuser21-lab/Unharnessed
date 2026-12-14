@@ -243,16 +243,23 @@ async fn build_headless_engine_with(
 /// included): a `set_model` picker write to the slot lands only when the
 /// settle clears the armed target, exactly when TS's next dispatch would
 /// re-evaluate against the new selection.
-fn route_authoritative_stream_fn(
+pub(super) fn route_authoritative_stream_fn(
     provider_target: ProviderTargetSlot,
     armed_target: std::sync::Arc<parking_lot::Mutex<Option<ProviderTarget>>>,
 ) -> StreamFn {
     std::sync::Arc::new(
         move |_requested: AgentModel, context: LlmContext, options: StreamRequestOptions| {
             let armed = armed_target.lock().clone();
-            let target = armed
-                .or_else(|| read_provider_target(&provider_target))
-                .expect("provider target set before the first stream");
+            let Some(target) = armed.or_else(|| read_provider_target(&provider_target)) else {
+                // No provider target: encode a stream error turn instead
+                // of panicking the run (the agent loop treats Err as a
+                // run failure).
+                return Box::pin(async move {
+                    Err(anyhow::anyhow!(
+                        "provider target not set before the first stream"
+                    ))
+                });
+            };
             let ProviderTarget {
                 api_key,
                 model,
