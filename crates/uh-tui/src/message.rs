@@ -14,8 +14,9 @@ pub(crate) const MOST: usize = 10;
 /// The base64 payload the agent takes of an image while `images.autoResize`
 /// is on (`crates/uh-daemon/src/acp/prompt.rs`).
 const LARGEST: usize = 4_500_000;
-/// The largest file read as an image, in bytes.
-const READ_MOST: u64 = 64 * 1024 * 1024;
+/// The largest file read as an image, in bytes: no image past it is read,
+/// held, or coded, from a file or off the clipboard alike.
+pub(crate) const READ_MOST: u64 = 64 * 1024 * 1024;
 /// What an image the conversation gives back without its name is called.
 pub(crate) const UNNAMED: &str = "image";
 /// What an image without a name (the clipboard's) is called, numbered.
@@ -79,11 +80,26 @@ pub(crate) fn base64(bytes: &[u8]) -> String {
 ///
 /// A sentence to show: the bytes are no image the providers read, or the
 /// image is too large.
+/// Whether `length` bytes are refused as an image: past the largest read
+/// whatever the agent expects, or — while it expects large images shrunk —
+/// past what its limit takes in base64.
+fn refused(length: usize, shrinks: bool, read_most: u64, largest: usize) -> bool {
+    u64::try_from(length).is_ok_and(|length| length > read_most)
+        || (shrinks
+            && length
+                .div_ceil(3)
+                .checked_mul(4)
+                .is_none_or(|coded| coded > largest))
+}
+
 pub(crate) fn attach(name: &str, bytes: &[u8], shrinks: bool) -> Result<Attached, String> {
     let Some(mime) = kind(bytes) else {
         return Err(format!("{name} is not a PNG, JPEG, GIF or WebP image."));
     };
-    if shrinks && bytes.len().div_ceil(3) * 4 > LARGEST {
+    if u64::try_from(bytes.len()).is_ok_and(|length| length > READ_MOST) {
+        return Err(format!("{name} is too large to send."));
+    }
+    if shrinks && refused(bytes.len(), true, READ_MOST, LARGEST) {
         let mega = bytes.len() as f64 / 1e6;
         return Err(format!(
             "{name} is too large to send ({mega:.1} MB): shrink it first."
@@ -112,7 +128,10 @@ pub(crate) fn read(path: &Path, shrinks: bool) -> Result<Attached, String> {
     if std::fs::metadata(path).is_ok_and(|file| file.len() > READ_MOST) {
         return Err(format!("{name} is too large to send."));
     }
-    let bytes = std::fs::read(path).map_err(|error| match error.kind() {
+    // Read no more than the largest, one byte past it to tell: a file
+    // that grew since it was measured is not read whole to find out.
+    use std::io::Read as _;
+    let file = std::fs::File::open(path).map_err(|error| match error.kind() {
         std::io::ErrorKind::NotFound if staged(path) => {
             format!("{name} was gone before it could be read: macOS had already put it away.")
         }
@@ -121,6 +140,10 @@ pub(crate) fn read(path: &Path, shrinks: bool) -> Result<Attached, String> {
         }
         _ => format!("{name} could not be read."),
     })?;
+    let mut bytes = Vec::new();
+    file.take(READ_MOST + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| format!("{name} could not be read."))?;
     attach(&name, &bytes, shrinks)
 }
 
@@ -516,5 +539,19 @@ mod tests {
         assert!(attach("big.png", &bytes, false).is_ok());
         bytes.truncate(3_000_000);
         assert!(attach("ok.png", &bytes, true).is_ok());
+    }
+
+    // How an image's size can be taken wrong: past the largest read it
+    // goes unshrunk because the agent does not shrink, the base64 length
+    // computed past the end of a slice, a size at the limit refused.
+    #[test]
+    fn the_size_limit_holds_whether_or_not_the_agent_shrinks() {
+        assert!(!refused(100, false, 100, 40), "at the read limit");
+        assert!(refused(101, false, 100, 40), "past it, unshrunk");
+        assert!(refused(101, true, 100, 4_000), "past it, shrunk");
+        assert!(!refused(30, true, 100, 40), "base64 of 30 is 40");
+        assert!(refused(31, true, 100, 40), "base64 of 31 is 44");
+        assert!(!refused(31, false, 100, 40), "unshrunk under the read limit");
+        assert!(refused(usize::MAX, true, 100, 40), "no overflow wraps under");
     }
 }
