@@ -68,15 +68,88 @@ impl AssistantMessageEventExt for AssistantMessageEvent {
 // -- Shared state ------------------------------------------------------------
 
 /// Maximum number of events buffered between the producer and the consumer.
-/// A full queue drops the oldest non-terminal event (see [`Shared::push`]) so
+/// A full queue drops the oldest queued delta (see [`Shared::push`]) so
 /// memory stays O(capacity) instead of O(events produced); terminal events
 /// always pass, preserving termination.
 const MAX_QUEUED_EVENTS: usize = 10_000;
+
+/// Maximum approximate snapshot bytes retained across queued events'
+/// partials. A [`PartialAssistantMessage`](crate::types::PartialAssistantMessage)
+/// snapshot is the whole message so far, so retaining one per unconsumed
+/// delta makes a slow consumer hold O(n^2) bytes of one growing output.
+/// Past this budget, unconsumed consecutive deltas for a block coalesce
+/// into the queued tail (their text concatenates; the tail carries the
+/// newest snapshot), bounding retained snapshots to roughly one budget
+/// plus the latest snapshot.
+const MAX_QUEUED_BYTES: usize = 1024 * 1024;
+
+/// Approximate bytes an event retains in the queue: its delta text plus
+/// the text/thinking/tool identity carried by its partial snapshot (or
+/// terminal message). String lengths only -- no serialization walk.
+fn event_retained_bytes(event: &AssistantMessageEvent) -> usize {
+    fn message_bytes(message: &crate::types::AssistantMessage) -> usize {
+        message.content.iter().fold(0usize, |acc, block| {
+            let len = match block {
+                crate::types::AssistantContent::Text(text) => text.text.len(),
+                crate::types::AssistantContent::Thinking(thinking) => thinking.thinking.len(),
+                crate::types::AssistantContent::ToolCall(tool) => {
+                    tool.id.len().saturating_add(tool.name.len())
+                }
+                crate::types::AssistantContent::Raw(value) => value.to_string().len(),
+            };
+            acc.saturating_add(len)
+        })
+    }
+    match event {
+        AssistantMessageEvent::Start { partial } => message_bytes(partial),
+        AssistantMessageEvent::TextStart { partial, .. } => message_bytes(partial),
+        AssistantMessageEvent::TextDelta {
+            delta, partial, ..
+        } => delta.len().saturating_add(message_bytes(partial)),
+        AssistantMessageEvent::TextEnd {
+            content, partial, ..
+        } => content.len().saturating_add(message_bytes(partial)),
+        AssistantMessageEvent::ThinkingStart { partial, .. } => message_bytes(partial),
+        AssistantMessageEvent::ThinkingDelta {
+            delta, partial, ..
+        } => delta.len().saturating_add(message_bytes(partial)),
+        AssistantMessageEvent::ThinkingEnd {
+            content, partial, ..
+        } => content.len().saturating_add(message_bytes(partial)),
+        AssistantMessageEvent::ToolcallStart { partial, .. } => message_bytes(partial),
+        AssistantMessageEvent::ToolcallDelta {
+            delta, partial, ..
+        } => delta.len().saturating_add(message_bytes(partial)),
+        AssistantMessageEvent::ToolcallEnd { partial, .. } => message_bytes(partial),
+        AssistantMessageEvent::Done { message, .. } => message_bytes(message),
+        AssistantMessageEvent::Error { error, .. } => message_bytes(error),
+    }
+}
+
+/// The coalescing identity of a delta event: (kind, content index).
+/// `None` for non-delta events, which never coalesce.
+fn delta_key(event: &AssistantMessageEvent) -> Option<(u8, u64)> {
+    match event {
+        AssistantMessageEvent::TextDelta {
+            content_index, ..
+        } => Some((0, *content_index)),
+        AssistantMessageEvent::ThinkingDelta {
+            content_index, ..
+        } => Some((1, *content_index)),
+        AssistantMessageEvent::ToolcallDelta {
+            content_index, ..
+        } => Some((2, *content_index)),
+        _ => None,
+    }
+}
 
 #[derive(Default)]
 struct SharedState {
     done: bool,
     queue: VecDeque<AssistantMessageEvent>,
+    /// Sum of [`event_retained_bytes`] over the queue (kept in step on
+    /// every enqueue, pop, eviction, and coalesce).
+    queued_bytes: usize,
     waker: Option<Waker>,
     waiters: Vec<tokio::sync::oneshot::Sender<AssistantMessage>>,
 }
@@ -146,19 +219,124 @@ impl Shared {
                 }
             }
             // Bound the queue so a producer that outruns its consumer cannot
-            // grow memory without limit (O(events produced) -> O(capacity)).
-            // When full, drop the oldest queued event; it is always
-            // non-terminal because a terminal event sets `done` above and no
-            // later event is admitted. The incoming event is still enqueued,
-            // so a terminal (Done/Error) always passes and the stream still
-            // terminates -- only the oldest non-terminal delta is lost.
+            // grow memory without limit (O(events produced) -> O(capacity),
+            // and O(n^2) retained snapshot bytes for one growing output).
+            //
+            // Under pressure, coalesce first: an unconsumed tail delta for
+            // the same block absorbs the incoming delta (text concatenates,
+            // newest snapshot wins), so no new snapshot is retained.
+            // Otherwise evict the oldest queued *delta* -- never a
+            // structural event (Start/*Start/*End carry the block lifecycle
+            // a consumer needs) -- and only as a last resort, when a
+            // terminal event must pass a queue of nothing but structural
+            // events, drop the front. A non-terminal incoming event that
+            // still cannot fit is itself dropped. Terminal events always
+            // pass, preserving termination; a consumer still recovers the
+            // dropped delta text from the next partial snapshot / *End.
+            let event_bytes = event_retained_bytes(&event);
+            let incoming_terminal = event.is_terminal();
             let mut dropped = None;
-            if state.queue.len() >= MAX_QUEUED_EVENTS {
-                if let Some(front) = state.queue.pop_front() {
-                    dropped = Some(front.event_type());
+            let mut coalesced = false;
+            let pressure = state.queue.len() >= MAX_QUEUED_EVENTS
+                || state.queued_bytes >= MAX_QUEUED_BYTES;
+            if pressure {
+                if let (Some(key), Some(back)) =
+                    (delta_key(&event), state.queue.back_mut())
+                {
+                    if delta_key(back) == Some(key) {
+                        let old_bytes = event_retained_bytes(back);
+                        match (&mut *back, &event) {
+                            (
+                                AssistantMessageEvent::TextDelta {
+                                    delta: queued_delta,
+                                    partial: queued_partial,
+                                    ..
+                                },
+                                AssistantMessageEvent::TextDelta {
+                                    delta: new_delta,
+                                    partial: new_partial,
+                                    ..
+                                },
+                            )
+                            | (
+                                AssistantMessageEvent::ThinkingDelta {
+                                    delta: queued_delta,
+                                    partial: queued_partial,
+                                    ..
+                                },
+                                AssistantMessageEvent::ThinkingDelta {
+                                    delta: new_delta,
+                                    partial: new_partial,
+                                    ..
+                                },
+                            )
+                            | (
+                                AssistantMessageEvent::ToolcallDelta {
+                                    delta: queued_delta,
+                                    partial: queued_partial,
+                                    ..
+                                },
+                                AssistantMessageEvent::ToolcallDelta {
+                                    delta: new_delta,
+                                    partial: new_partial,
+                                    ..
+                                },
+                            ) => {
+                                queued_delta.push_str(new_delta);
+                                *queued_partial = new_partial.clone();
+                            }
+                            _ => {}
+                        }
+                        let new_bytes = event_retained_bytes(back);
+                        state.queued_bytes = state
+                            .queued_bytes
+                            .saturating_sub(old_bytes)
+                            .saturating_add(new_bytes);
+                        coalesced = true;
+                    }
                 }
             }
-            state.queue.push_back(event);
+            if coalesced {
+                if let Some(waker) = state.waker.take() {
+                    waker.wake();
+                }
+                return;
+            }
+            // Evict oldest queued deltas until the queue fits again.
+            while state.queue.len() >= MAX_QUEUED_EVENTS
+                || state.queued_bytes > MAX_QUEUED_BYTES
+            {
+                let Some(pos) = state.queue.iter().position(|queued| delta_key(queued).is_some())
+                else {
+                    break;
+                };
+                if let Some(evicted) = state.queue.remove(pos) {
+                    state.queued_bytes = state
+                        .queued_bytes
+                        .saturating_sub(event_retained_bytes(&evicted));
+                    dropped = Some(evicted.event_type());
+                } else {
+                    break;
+                }
+            }
+            let mut drop_incoming = false;
+            if state.queue.len() >= MAX_QUEUED_EVENTS {
+                if incoming_terminal {
+                    if let Some(front) = state.queue.pop_front() {
+                        state.queued_bytes = state
+                            .queued_bytes
+                            .saturating_sub(event_retained_bytes(&front));
+                        dropped = Some(front.event_type());
+                    }
+                } else {
+                    drop_incoming = true;
+                    dropped = Some(event.event_type());
+                }
+            }
+            if !drop_incoming {
+                state.queued_bytes = state.queued_bytes.saturating_add(event_bytes);
+                state.queue.push_back(event);
+            }
             if let Some(waker) = state.waker.take() {
                 waker.wake();
             }
@@ -294,6 +472,9 @@ impl AssistantMessageEventStream {
     ) -> Poll<Option<AssistantMessageEvent>> {
         let mut state = self.shared.lock_state();
         if let Some(event) = state.queue.pop_front() {
+            state.queued_bytes = state
+                .queued_bytes
+                .saturating_sub(event_retained_bytes(&event));
             return Poll::Ready(Some(event));
         }
         if state.done {
