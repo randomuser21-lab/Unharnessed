@@ -152,8 +152,7 @@ impl SessionManager {
             next_seq: 1,
             reserving_seq: false,
             seq_reserved_through: 0,
-            block_id_scan_length: std::sync::atomic::AtomicU64::new(0),
-            block_id_scan_highest: std::sync::atomic::AtomicU64::new(0),
+            block_id_scan: std::sync::Mutex::new((0, 0)),
             persist_listeners: Vec::new(),
             context_cache: std::sync::OnceLock::new(),
         };

@@ -23,6 +23,7 @@ impl SessionManager {
         // The index rebuild follows a whole-file replacement (open, adopt,
         // hydrate): the memoized context describes the replaced entries.
         self.invalidate_context_cache();
+        self.invalidate_block_scan();
         self.by_id.clear();
         self.leaf_id = None;
         // A whole-file replacement invalidates any retained-but-unpersisted
@@ -120,6 +121,12 @@ impl SessionManager {
             std::fs::create_dir_all(parent)?;
         }
         atomic_write_durable(session_file, &content)?;
+        // The file on disk is exactly `file_entries` now, so the whole-file
+        // block ordinal is known without a re-read: certify it.
+        self.cache_block_ordinal(
+            content.len() as u64,
+            crate::context::max_block_ordinal(self.file_entries.iter()),
+        );
         tracing::info!(
             event = "session_persisted",
             session_id = %self.session_id,
