@@ -158,7 +158,10 @@ impl SessionManager {
                 let full = usage.cost.input.as_f64() * usage.cache_read as f64 / usage.input as f64;
                 saved += (full - usage.cost.cache_read.as_f64()).max(0.0);
             }
-            let sent = usage.input + usage.cache_read + usage.cache_write;
+            let sent = usage
+                .input
+                .saturating_add(usage.cache_read)
+                .saturating_add(usage.cache_write);
             // A reply with no usage (an abort, a failure) leaves the chain as is.
             if !reply || sent == 0 {
                 continue;

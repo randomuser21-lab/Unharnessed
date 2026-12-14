@@ -53,7 +53,7 @@ impl SessionManager {
             .filter(|entry| crate::session::seq_watermark_through(entry).is_none())
             .filter_map(uh_types::session::FileEntry::seq)
             .max()
-            .map_or(1, |seq| seq + 1);
+            .map_or(1, |seq| seq.saturating_add(1));
         // Ride the surviving reservation: the ordinals it claimed are spent,
         // so the attribution point re-claims only once it crosses the chunk.
         self.seq_reserved_through = self
@@ -87,7 +87,7 @@ impl SessionManager {
             .filter_map(crate::session::seq_watermark_through)
             .max()
             .unwrap_or(0);
-        self.next_seq = self.next_seq.max(watermark + 1);
+        self.next_seq = self.next_seq.max(watermark.saturating_add(1));
         self.seq_reserved_through = self.seq_reserved_through.max(watermark);
     }
 

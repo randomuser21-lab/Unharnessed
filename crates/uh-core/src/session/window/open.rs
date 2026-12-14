@@ -122,7 +122,11 @@ impl WindowedSessionStore {
             // before the entry-ref format. This reader does not serve such a
             // session: decline here so the full reader answers with its
             // explicit refusal instead of a window of unref'd rows.
-            if kind != "session" && entry.seq().is_none() {
+            if kind != "session"
+                && entry
+                    .seq()
+                    .is_none_or(|seq| seq > uh_types::session::MAX_ENTRY_SEQ)
+            {
                 return Ok(None);
             }
             if kind == "session" {
@@ -290,10 +294,13 @@ impl WindowedSessionStore {
             .filter_map(|(index, row)| keep.contains(&index).then_some(row))
             .collect();
         for usage in older_usage.iter().rev().map(|(_, usage)| usage) {
-            older_path_stats.input += usage.input;
-            older_path_stats.output += usage.output;
-            older_path_stats.cache_read += usage.cache_read;
-            older_path_stats.cache_write += usage.cache_write;
+            older_path_stats.input = older_path_stats.input.saturating_add(usage.input);
+            older_path_stats.output = older_path_stats.output.saturating_add(usage.output);
+            older_path_stats.cache_read =
+                older_path_stats.cache_read.saturating_add(usage.cache_read);
+            older_path_stats.cache_write = older_path_stats
+                .cache_write
+                .saturating_add(usage.cache_write);
             older_path_stats.cost += usage.cost;
         }
         let first_user_message = first_user_line
@@ -409,8 +416,16 @@ impl WindowedSessionStore {
             return Ok(None);
         }
         file.seek(SeekFrom::Start(snapshot.start))?;
+        // Re-bound at the read itself: the file may have grown between the
+        // metadata check above and this read, so take at most cap+1 bytes
+        // and decline (to the bounded reverse scan) on overflow.
         let mut suffix = String::new();
-        file.read_to_string(&mut suffix)?;
+        file.by_ref()
+            .take(MAX_WINDOW_BYTES + 1)
+            .read_to_string(&mut suffix)?;
+        if suffix.len() as u64 > MAX_WINDOW_BYTES {
+            return Ok(None);
+        }
         reads.jsonl_bytes += suffix.len() as u64;
         reads
             .jsonl_ranges
@@ -430,10 +445,12 @@ impl WindowedSessionStore {
         // A cached snapshot can never describe a pre-ref session, but the
         // window contract is the same either way: rows without a `seq` go to
         // the full reader, which refuses them explicitly.
-        if entries
-            .iter()
-            .any(|entry| !matches!(entry, FileEntry::Header { .. }) && entry.seq().is_none())
-        {
+        if entries.iter().any(|entry| {
+            !matches!(entry, FileEntry::Header { .. })
+                && entry
+                    .seq()
+                    .is_none_or(|seq| seq > uh_types::session::MAX_ENTRY_SEQ)
+        }) {
             return Ok(None);
         }
         reads.cache_hit = true;

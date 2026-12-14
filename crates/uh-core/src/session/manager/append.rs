@@ -146,9 +146,12 @@ impl SessionManager {
         let start = if self.seq_reserved_through == 0 {
             self.next_seq
         } else {
-            self.next_seq.max(self.seq_reserved_through + 1)
+            self.next_seq
+                .max(self.seq_reserved_through.saturating_add(1))
         };
-        let through = start + SEQ_RESERVATION - 1;
+        let Some(through) = start.checked_add(SEQ_RESERVATION - 1) else {
+            return;
+        };
         // The tail of the ref space (the last, partial chunk below
         // `MAX_ENTRY_SEQ`) is never claimed: a chunk is claimed whole, because
         // the row that claims it spends the chunk's top ordinal. The few last
