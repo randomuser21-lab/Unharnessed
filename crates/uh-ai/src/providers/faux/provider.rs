@@ -4,7 +4,9 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
-use crate::event_stream::{create_assistant_message_event_stream, AssistantMessageEventStream};
+use crate::event_stream::{
+    create_assistant_message_event_stream, linked_cancellation, AssistantMessageEventStream,
+};
 use crate::registry::{register_api_provider, Provider};
 use crate::types::{
     zero_model_cost, AssistantMessageEvent, Context, ErrorStopReason, Model, ModelInput,
@@ -66,6 +68,14 @@ pub fn register_faux_provider(options: RegisterFauxProviderOptions) -> FauxProvi
             let max_token_size = self.max_token_size;
             let tokens_per_second = self.tokens_per_second;
 
+            // Dropping the reader cancels the faux stream too (linked
+            // with the caller's signal), so an abandoned test/tooling
+            // stream stops pacing chunks nobody reads.
+            let signal = linked_cancellation(
+                Some(writer.cancellation_token()),
+                options.as_ref().and_then(|options| options.signal.clone()),
+            );
+
             tokio::spawn(async move {
                 if let Some(options) = options.as_ref() {
                     if let Some(on_response) = &options.on_response {
@@ -97,6 +107,7 @@ pub fn register_faux_provider(options: RegisterFauxProviderOptions) -> FauxProvi
                         error: message.clone(),
                     });
                     writer.end(Some(message));
+                    signal.cancel();
                     return;
                 };
 
@@ -112,16 +123,9 @@ pub fn register_faux_provider(options: RegisterFauxProviderOptions) -> FauxProvi
                         if delay_ms > 0 {
                             let hold =
                                 tokio::time::sleep(std::time::Duration::from_millis(delay_ms));
-                            let cancelled = if let Some(signal) =
-                                options.as_ref().and_then(|options| options.signal.clone())
-                            {
-                                tokio::select! {
-                                    () = hold => false,
-                                    () = signal.cancelled() => true,
-                                }
-                            } else {
-                                hold.await;
-                                false
+                            let cancelled = tokio::select! {
+                                () = hold => false,
+                                () = signal.cancelled() => true,
                             };
                             if cancelled {
                                 // The real providers' abort path: the request
@@ -130,6 +134,7 @@ pub fn register_faux_provider(options: RegisterFauxProviderOptions) -> FauxProvi
                                 let mut partial = message.clone();
                                 partial.content = Vec::new();
                                 abort_or(&writer, &partial);
+                                signal.cancel();
                                 return;
                             }
                         }
@@ -156,7 +161,7 @@ pub fn register_faux_provider(options: RegisterFauxProviderOptions) -> FauxProvi
                             min_token_size,
                             max_token_size,
                             tokens_per_second,
-                            options.as_ref().and_then(|options| options.signal.as_ref()),
+                            Some(&signal),
                         )
                         .await;
                     }
@@ -169,6 +174,7 @@ pub fn register_faux_provider(options: RegisterFauxProviderOptions) -> FauxProvi
                         writer.end(Some(message));
                     }
                 }
+                signal.cancel();
             });
 
             reader

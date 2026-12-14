@@ -15,6 +15,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 use arc_swap::ArcSwapOption;
+use tokio_util::sync::CancellationToken;
 use std::task::{Context as TaskContext, Poll, Waker};
 
 use crate::types::{AssistantMessage, AssistantMessageEvent, StopReason};
@@ -81,6 +82,10 @@ struct SharedState {
 }
 
 struct Shared {
+    /// Cancelled when the reader ([`AssistantMessageEventStream`]) is
+    /// dropped: a producer racing this token stops its request instead of
+    /// running to completion for a consumer that has gone away.
+    reader_gone: CancellationToken,
     state: Mutex<SharedState>,
     /// Lock-free final-result slot: readers `load()` without taking the state
     /// mutex; the first writer `store()`s once (serialized by the state lock).
@@ -89,6 +94,17 @@ struct Shared {
 }
 
 impl Shared {
+    /// Lock the shared state, recovering from poisoning: a producer that
+    /// panicked while holding the lock (or while pushing) must not poison
+    /// every later lock into a panic that hangs the reader forever -- the
+    /// recovered guard is the only way a panicking producer can still
+    /// terminate the stream through the error path.
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, SharedState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// Push a terminal event's message as the final result. First writer wins.
     /// The caller holds the state lock, which serializes writers.
     fn resolve(&self, state: &mut SharedState, message: AssistantMessage) {
@@ -119,7 +135,7 @@ impl Shared {
         });
         let started_at = self.started_at;
         let dropped_type = {
-            let mut state = self.state.lock().unwrap();
+            let mut state = self.lock_state();
             if state.done {
                 return;
             }
@@ -173,7 +189,7 @@ impl Shared {
     }
 
     fn end(&self, result: Option<AssistantMessage>) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.lock_state();
         state.done = true;
         if let Some(result) = result {
             self.resolve(&mut state, result);
@@ -205,7 +221,23 @@ impl AssistantMessageEventWriter {
     }
 
     pub fn is_done(&self) -> bool {
-        self.shared.state.lock().unwrap().done
+        self.shared.lock_state().done
+    }
+
+    /// Token cancelled when the reader side is dropped. Producers race
+    /// their request/reads against it (directly or through
+    /// [`Self::linked_signal`]) so dropping the stream stops the work
+    /// instead of letting it run to completion unseen.
+    #[must_use]
+    pub fn cancellation_token(&self) -> CancellationToken {
+        self.shared.reader_gone.clone()
+    }
+
+    /// True once the reader was dropped (or the stream reader finished):
+    /// no consumer will read further events.
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.shared.reader_gone.is_cancelled()
     }
 }
 
@@ -221,6 +253,7 @@ impl AssistantMessageEventStream {
     #[must_use]
     pub fn new() -> (AssistantMessageEventWriter, Self) {
         let shared = Arc::new(Shared {
+            reader_gone: CancellationToken::new(),
             state: Mutex::new(SharedState::default()),
             resolved: ArcSwapOption::empty(),
             started_at: std::time::Instant::now(),
@@ -259,7 +292,7 @@ impl AssistantMessageEventStream {
         &mut self,
         cx: &mut TaskContext<'_>,
     ) -> Poll<Option<AssistantMessageEvent>> {
-        let mut state = self.shared.state.lock().unwrap();
+        let mut state = self.shared.lock_state();
         if let Some(event) = state.queue.pop_front() {
             return Poll::Ready(Some(event));
         }
@@ -287,7 +320,7 @@ impl AssistantMessageEventStream {
         }
         let (tx, rx) = tokio::sync::oneshot::channel();
         {
-            let mut state = self.shared.state.lock().unwrap();
+            let mut state = self.shared.lock_state();
             if let Some(message) = self.shared.resolved.load().as_deref() {
                 return message.clone();
             }
@@ -335,6 +368,16 @@ fn unresolved_terminal_message() -> AssistantMessage {
     }
 }
 
+impl Drop for AssistantMessageEventStream {
+    /// Dropping the consumer cancels the shared token: a producer still
+    /// running discovers it at its next checkpoint / raced read and stops
+    /// the request, instead of burning tokens and a connection to finish
+    /// a stream nobody reads.
+    fn drop(&mut self) {
+        self.shared.reader_gone.cancel();
+    }
+}
+
 impl Default for AssistantMessageEventStream {
     fn default() -> Self {
         Self::new().1
@@ -345,6 +388,31 @@ impl Default for AssistantMessageEventStream {
 pub(crate) fn create_assistant_message_event_stream(
 ) -> (AssistantMessageEventWriter, AssistantMessageEventStream) {
     AssistantMessageEventStream::new()
+}
+
+/// A token cancelled when either `primary` or `secondary` is cancelled.
+///
+/// Providers accept one caller signal; the reader-drop token from the
+/// writer is the other cancellation source, so the producer races the
+/// linked token. Each forwarder also exits when the linked token is
+/// cancelled (the producer cancels it on completion), so no forwarder
+/// outlives its stream. Must be called inside a tokio runtime (it spawns
+/// the forwarders), like the `tokio::spawn` producer sites that use it.
+pub(crate) fn linked_cancellation(
+    primary: Option<CancellationToken>,
+    secondary: Option<CancellationToken>,
+) -> CancellationToken {
+    let linked = CancellationToken::new();
+    for source in [primary, secondary].into_iter().flatten() {
+        let linked_for_source = linked.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                () = source.cancelled() => linked_for_source.cancel(),
+                () = linked_for_source.cancelled() => {},
+            }
+        });
+    }
+    linked
 }
 
 /// Initial assistant message shape shared by every provider (the stream
