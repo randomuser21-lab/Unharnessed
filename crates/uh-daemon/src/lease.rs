@@ -71,7 +71,19 @@ pub fn canonical_session_path(path: &Path) -> PathBuf {
         Ok(canonical) => canonical,
         Err(_) => match path.parent().map(std::path::Path::canonicalize) {
             Some(Ok(parent)) => parent.join(path.file_name().unwrap_or_default()),
-            _ => path.to_path_buf(),
+            // Absolutize against the cwd: a relative fallback would mint
+            // a different sha lease key for the same file reached via a
+            // different relative form (or a different cwd).
+            _ => std::env::current_dir().map_or_else(
+                |_| path.to_path_buf(),
+                |cwd| {
+                    if path.is_absolute() {
+                        path.to_path_buf()
+                    } else {
+                        cwd.join(path)
+                    }
+                },
+            ),
         },
     }
 }
@@ -147,6 +159,79 @@ fn owner_alive(owner: &LeaseOwner) -> bool {
     }
 }
 
+/// How long a candidate/stale directory must sit untouched before a sweep
+/// may remove it. A live acquire creates its candidate and renames it in
+/// milliseconds, and `reclaim_stale` removes its rename target at once, so
+/// anything this old is a crash orphan.
+const ORPHANED_CANDIDATE_AGE: Duration = Duration::from_secs(60);
+
+/// Minimum interval between whole-table sweeps triggered by an acquire.
+/// The sweep reads and liveness-probes every lease; doing it on every
+/// acquire made session opens O(table) each. The acquiring path still
+/// reclaims its own contested directory inline, so throttling only delays
+/// cleanup of *other* sessions' orphans.
+const SWEEP_INTERVAL: Duration = Duration::from_secs(60);
+
+fn sweep_due(agent_dir: &Path) -> bool {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static LAST_SWEEP: OnceLock<Mutex<HashMap<PathBuf, std::time::Instant>>> = OnceLock::new();
+    let last = LAST_SWEEP.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = last
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let now = std::time::Instant::now();
+    match map.get(agent_dir) {
+        Some(at) if now.duration_since(*at) < SWEEP_INTERVAL => false,
+        _ => {
+            map.insert(agent_dir.to_path_buf(), now);
+            true
+        }
+    }
+}
+
+/// Remove crash-orphaned candidate/stale directories older than
+/// [`ORPHANED_CANDIDATE_AGE`] whose encoded owner pid is not alive.
+fn sweep_orphaned_candidates(root: &Path) -> usize {
+    let Ok(entries) = fs::read_dir(root) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let directory = entry.path();
+        let Some(name) = directory
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+        else {
+            continue;
+        };
+        let (marker, marker_len) = if let Some(at) = name.find(".lock.candidate-") {
+            (at, ".lock.candidate-".len())
+        } else if let Some(at) = name.find(".lock.stale-") {
+            (at, ".lock.stale-".len())
+        } else {
+            continue;
+        };
+        let rest = &name[marker + marker_len..];
+        let pid: Option<u32> = rest.split('-').next().and_then(|pid| pid.parse().ok());
+        if pid.is_some_and(|pid| matches!(is_process_alive(pid), Ok(true))) {
+            continue;
+        }
+        let aged = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .is_ok_and(|modified| {
+                modified
+                    .elapsed()
+                    .is_ok_and(|age| age >= ORPHANED_CANDIDATE_AGE)
+            });
+        if aged && fs::remove_dir_all(&directory).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
 /// Reclaim every lease in `agent_dir` whose owner is provably gone.
 ///
 /// `release()` only knows its own token and `acquire_runtime_session_lease`
@@ -159,10 +244,10 @@ fn owner_alive(owner: &LeaseOwner) -> bool {
 #[must_use]
 pub fn reclaim_orphaned_leases(agent_dir: &Path) -> usize {
     let root = agent_dir.join("session-leases");
+    let mut reclaimed = sweep_orphaned_candidates(&root);
     let Ok(entries) = fs::read_dir(&root) else {
-        return 0;
+        return reclaimed;
     };
-    let mut reclaimed = 0;
     for entry in entries.flatten() {
         let directory = entry.path();
         // Only settled leases (`<hash>.lock`) are owners. Candidate and
@@ -429,10 +514,14 @@ pub fn acquire_runtime_session_lease(
     let canonical = canonical_session_path(session_path);
     let root = agent_dir.join("session-leases");
     fs::create_dir_all(&root)?;
-    // Every acquisition sweeps the shared table: a crashed session's lease
-    // is not reclaimed by its own dead `release()`, so without this pass
-    // the directory accumulates forever. Never reclaims a live owner.
-    let _ = reclaim_orphaned_leases(agent_dir);
+    // Acquisitions sweep the shared table (throttled): a crashed session's
+    // lease is not reclaimed by its own dead `release()`, so without this
+    // pass the directory accumulates forever. Never reclaims a live owner,
+    // and this path's own contested directory is still reclaimed inline
+    // below, so throttling cannot block a relaunch.
+    if sweep_due(agent_dir) {
+        let _ = reclaim_orphaned_leases(agent_dir);
+    }
     let directory = lease_directory(agent_dir, &canonical);
 
     // The open path outlasts the stale window: a guard left by a holder

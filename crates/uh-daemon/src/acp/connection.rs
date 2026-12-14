@@ -59,8 +59,13 @@ async fn write_frames(
                     let value = parked
                         .or_else(|| frame.get("result").or_else(|| frame.get("error")).cloned())
                         .unwrap_or(Value::Null);
-                    sdk_copies.insert(key);
-                    let _ = responder.respond(value);
+                    sdk_copies.insert(key.clone());
+                    if responder.respond(value).is_err() {
+                        // The SDK copy will never come back through the
+                        // queue; forgetting it keeps the set from
+                        // leaking an entry for the connection's life.
+                        sdk_copies.remove(&key);
+                    }
                 }
             }
         }
@@ -75,6 +80,11 @@ async fn write_frames(
             break;
         }
     }
+    // The connection is gone: parked responders/values have no writer
+    // left to answer them, so drop them rather than pinning them in the
+    // shared maps until process exit.
+    pending.lock().await.clear();
+    responders.lock().await.clear();
 }
 
 /// Run the ACP stdio mode until stdin closes or SIGTERM comes. Returns the
@@ -216,10 +226,21 @@ pub async fn run_acp_mode(options: AcpOptions) -> Result<i32> {
     // its hold (release forgets it) for the dead-pid reclaim.
     let lease = Arc::clone(&mode.session_lease);
     let _ = tokio::task::spawn_blocking(move || {
-        lease
+        let mut lease = lease
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .release();
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if settled {
+            lease.release();
+        } else {
+            // A timed-out teardown may still have a detached turn
+            // writing the session file. The earlier
+            // `release_session_lease` was deliberately skipped above;
+            // this unconditional final release used to defeat that and
+            // admit a second writer in another process. Keep the hold
+            // (forgotten, for the dead-pid reclaim) instead.
+            lease.abandon();
+            lease.release();
+        }
     })
     .await;
     Ok(0)
@@ -294,6 +315,9 @@ async fn watch_models(
 async fn teardown(state: &Arc<Mutex<ConnectionState>>, mode: &AcpModeState) {
     let entry = {
         let mut state = state.lock().await;
+        if let Some(entry) = state.session.as_ref() {
+            entry.prompt_task_signal.notify_waiters();
+        }
         state.session.take()
     };
     let Some(mut entry) = entry else {
