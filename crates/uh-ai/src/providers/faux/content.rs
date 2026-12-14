@@ -197,7 +197,9 @@ pub(super) fn with_usage_estimate(
         cache_write,
         // `cache_write` is the uncached tail, already counted in `input`:
         // the total is the context size the compaction threshold reads.
-        total_tokens: input + output_tokens + cache_read,
+        total_tokens: input
+            .saturating_add(output_tokens)
+            .saturating_add(cache_read),
         cost: UsageCost::default(),
     };
     // Priced at the model's rates like a real provider's usage (a free
