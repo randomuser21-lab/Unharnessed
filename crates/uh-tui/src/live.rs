@@ -546,6 +546,12 @@ pub fn run(start: Start) -> i32 {
     {
         println!("To come back to this conversation: /resume in this terminal.");
     }
+    // Ended by a signal: the session closed on purpose above, and the
+    // process answers with the signal's own exit code.
+    let signalled = desk::signalled();
+    if signalled != 0 {
+        return 128 + signalled;
+    }
     match played {
         Ok(()) => 0,
         Err(error) => {

@@ -59,7 +59,50 @@ fn capture_mouse(value: Option<&str>) -> bool {
 /// # Errors
 ///
 /// The terminal refused the mouse or the pastes: it is given back first.
+/// The signal that ended the session, 0 while none has: recorded by a
+/// handler that only sets a flag (the safe `signal-hook` registration),
+/// read by the screen's loop, which then leaves by the ordinary way out
+/// — the terminal given back, the agent closed on purpose — instead of
+/// the process dying where it stands with the terminal in raw mode, the
+/// alternate screen up and the mouse captured.
+#[cfg(unix)]
+static SIGNALLED: std::sync::OnceLock<std::sync::Arc<std::sync::atomic::AtomicUsize>> =
+    std::sync::OnceLock::new();
+
+#[cfg(unix)]
+fn watch_signals() {
+    use std::sync::atomic::AtomicUsize;
+
+    let flag = SIGNALLED.get_or_init(|| {
+        std::sync::Arc::new(AtomicUsize::new(0))
+    });
+    for signal in [
+        signal_hook::consts::SIGTERM,
+        signal_hook::consts::SIGHUP,
+        signal_hook::consts::SIGINT,
+    ] {
+        let _ = signal_hook::flag::register_usize(signal, std::sync::Arc::clone(flag), signal as usize);
+    }
+}
+
+/// The signal that ended the session, 0 while none has.
+#[must_use]
+pub(crate) fn signalled() -> i32 {
+    #[cfg(unix)]
+    {
+        SIGNALLED.get().map_or(0, |flag| {
+            flag.load(std::sync::atomic::Ordering::Relaxed) as i32
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        0
+    }
+}
+
 pub(crate) fn enter() -> io::Result<ratatui::DefaultTerminal> {
+    #[cfg(unix)]
+    watch_signals();
     // The screen is the application's own: its surfaces are colours, so they
     // are drawn even where NO_COLOR asks command output to stay plain.
     ratatui::crossterm::style::force_color_output(true);

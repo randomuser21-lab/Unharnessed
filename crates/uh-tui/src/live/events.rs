@@ -123,6 +123,12 @@ impl Session {
         // is, so that the first frame of the session is drawn at once.
         let mut drawn_at = -1.0;
         loop {
+            // Ended from outside (SIGTERM, a hangup): leave by the
+            // ordinary way out, in `run`, rather than dying on the spot
+            // with the terminal taken.
+            if crate::desk::signalled() != 0 {
+                return Ok(());
+            }
             self.tick();
             let now = self.now();
             self.desk.ui.wall = now;
@@ -199,7 +205,10 @@ impl Session {
                 if self.desk.ui.history.is_some() {
                     Self::next_tick(wall)
                 } else {
-                    Duration::from_secs(3600)
+                    // A second at a time: long enough to cost nothing
+                    // idle, short enough that a signal ending the
+                    // session is seen promptly (it sets a flag only).
+                    Duration::from_secs(1)
                 }
             } else if due {
                 // The frame was drawn just now; the next is a pace away.

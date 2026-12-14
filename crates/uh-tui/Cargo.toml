@@ -29,5 +29,11 @@ uh-core = { path = "../uh-core" }
 # The ACP wire contract (`uh_types::acp`), typed on both ends of it.
 uh-types = { path = "../uh-types" }
 
+# Signals that end the session, recorded in a flag the screen's loop
+# reads: the terminal is then given back in the ordinary way out,
+# instead of being left in raw mode when the process is ended.
+[target.'cfg(unix)'.dependencies]
+signal-hook = { version = "0.3", default-features = false }
+
 [lints]
 workspace = true
