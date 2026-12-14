@@ -135,7 +135,21 @@ impl SessionManager {
             return;
         };
         for listener in &self.persist_listeners {
-            listener(session_file);
+            // The doc on `SessionPersistListener` promises panics are
+            // contained: this runs after the row reached disk but before
+            // the append arms index it, so a listener panic would orphan
+            // the on-disk row from the in-memory tip. Catch per listener
+            // and keep notifying the rest.
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                listener(session_file);
+            }));
+            if result.is_err() {
+                tracing::warn!(
+                    event = "session_persist_listener_panicked",
+                    path = %session_file.display(),
+                    "a session persist listener panicked; the write stands and later listeners still run"
+                );
+            }
         }
     }
     pub fn on_persist(&mut self, listener: SessionPersistListener) {

@@ -534,19 +534,27 @@ impl SessionManager {
         });
         let index = self.file_entries.len() - 1;
         let write_error = self.persist_entry(index).err();
-        // A disclosure row must stay reachable in memory even when the
-        // durable append fails: a context rebuild walks from this leaf and
-        // would otherwise drop the outcome the operator was told about.
-        // This keeps the pre-existing disclosure contract pinned by
-        // `record_survives_a_failed_disk_write`; the ordinary-message
-        // append path above keeps the stricter durable-leaf rule.
-        let entry = &self.file_entries[index];
-        if let Some(window) = &mut self.window {
-            window.append_entry(entry);
+        // Mirror `append_message_retained`: a disclosure row stays in
+        // `file_entries` (so a context rebuild does not drop the outcome
+        // the operator was told about), but on a failed write the durable
+        // leaf/id index and window snapshot are withheld and the row is
+        // marked unpersisted instead. Indexing it as durable would let the
+        // next row parent to an id absent on disk (a `BrokenParent` hole
+        // on reload) and would clear the marker `flush_now` retries from,
+        // so the gap could never heal.
+        if write_error.is_none() {
+            let entry = &self.file_entries[index];
+            if let Some(window) = &mut self.window {
+                window.append_entry(entry);
+            }
+            self.by_id.insert(id.clone(), index);
+            self.leaf_id = Some(id.clone());
+            self.unpersisted_leaf_id = None;
+            let appended = &self.file_entries[index];
+            self.note_block_scan_appended(appended);
+        } else {
+            self.unpersisted_leaf_id = Some(id.clone());
         }
-        self.by_id.insert(id.clone(), index);
-        self.leaf_id = Some(id.clone());
-        self.unpersisted_leaf_id = None;
         (id, write_error)
     }
 
