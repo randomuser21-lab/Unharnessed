@@ -131,13 +131,30 @@ impl Inner {
     }
 
     async fn do_start_inner(self: &Arc<Self>, options: &KernelStartOptions) -> anyhow::Result<()> {
-        {
-            let mut g = lock(&self.guarded);
-            if g.state != KernelState::Idle {
-                return Ok(());
+        // Claim the start, or JOIN the one in flight: a caller that finds
+        // `Starting` must wait for that start to settle instead of
+        // returning a spurious Ok while the kernel is not yet usable
+        // (the memo in `api::start` normally routes joiners around this
+        // path, but direct callers — protocol repair — land here).
+        loop {
+            let state = lock(&self.guarded).state;
+            match state {
+                KernelState::Running => return Ok(()),
+                KernelState::Shutdown => {
+                    return Err(anyhow!("Kernel was disposed during startup"));
+                }
+                KernelState::Starting => {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                KernelState::Idle => {
+                    let mut g = lock(&self.guarded);
+                    if g.state == KernelState::Idle {
+                        g.start_generation = g.start_generation.saturating_add(1);
+                        g.state = KernelState::Starting;
+                        break;
+                    }
+                }
             }
-            g.start_generation = g.start_generation.saturating_add(1);
-            g.state = KernelState::Starting;
         }
         // A previous child's stderr reader leaves this latch set at its EOF.
         // A fresh start needs a clean latch so `wait_for_ready` really drains
@@ -290,22 +307,20 @@ impl Inner {
                     error = %error
                 );
                 crate::kernel::bootstrap::invalidate_runtime_probe_cache();
-                let can_retry_startup = lock(&self.guarded).state != KernelState::Shutdown;
-                // Only the call that performed the cleanup may resurrect to
-                // idle; a concurrent kill()/teardown owns the state otherwise.
-                let performed = self
-                    .perform_shutdown(KernelShutdownOptions::default())
-                    .await;
-                if performed && can_retry_startup {
-                    lock(&self.guarded).state = KernelState::Idle;
-                }
+                self.teardown_failed_start(generation).await;
                 return Err(error);
             }
         };
         if self.start_stale(generation) {
             return Err(anyhow!("Kernel start superseded"));
         }
-        if let Some(startup_error) = lock(&self.guarded).startup_protocol_error.clone() {
+        let startup_error = lock(&self.guarded).startup_protocol_error.clone();
+        if let Some(startup_error) = startup_error {
+            // A corrupted greeting frame settles the handshake with an
+            // error the child may outlive: tear the child down and settle
+            // at idle instead of stranding it in `Starting` forever.
+            crate::kernel::bootstrap::invalidate_runtime_probe_cache();
+            self.teardown_failed_start(generation).await;
             return Err(anyhow!("{startup_error}"));
         }
         if protocol != REPL_PROTOCOL_VERSION as i64 {
@@ -323,6 +338,10 @@ impl Inner {
                 attempt = generation,
                 error = %message
             );
+            // Same teardown duty as the other startup failures: a
+            // protocol-mismatched child left wired in `Starting` would
+            // strand every later start behind it.
+            self.teardown_failed_start(generation).await;
             return Err(anyhow!("{message}"));
         }
         {
@@ -336,6 +355,29 @@ impl Inner {
             g.freshness_epoch += 1;
         }
         Ok(())
+    }
+
+    /// Tear down a start that failed AFTER the child was wired (ready
+    /// handshake failure, greeting-frame corruption, protocol mismatch):
+    /// kill the child and settle at idle so a retry starts clean instead
+    /// of stranding the manager in `Starting`. A superseded start never
+    /// tears down a newer start's kernel; only the call that performed
+    /// the cleanup may resurrect to idle, and only while its generation
+    /// is still current.
+    ///
+    /// Caller discipline: invoke only after a `start_stale` check passed,
+    /// so a newer start's child is never the one torn down here.
+    async fn teardown_failed_start(self: &Arc<Self>, generation: u64) {
+        let can_retry_startup = lock(&self.guarded).state != KernelState::Shutdown;
+        let performed = self
+            .perform_shutdown(KernelShutdownOptions::default())
+            .await;
+        if performed && can_retry_startup {
+            let mut g = lock(&self.guarded);
+            if g.start_generation == generation {
+                g.state = KernelState::Idle;
+            }
+        }
     }
 
     pub(crate) fn current_generation(&self) -> u64 {

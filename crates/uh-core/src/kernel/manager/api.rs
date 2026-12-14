@@ -44,20 +44,29 @@ impl ReplKernelManager {
                 return Err(anyhow!("Kernel startup aborted"));
             }
         }
-        // The guard is strictly scoped: a conditionally dropped non-Send
-        // MutexGuard would make the whole future non-Send.
-        let existing = lock(&self.inner.start_memo).as_ref().cloned();
-        if let Some(existing) = existing {
-            return existing
+        // One acquisition decides joiner-vs-owner: checking the memo and
+        // installing ours under two locks lets two concurrent callers both
+        // observe "no startup" and both spawn one (the second overwrites
+        // the first's slot, stranding its joiners on a slot nobody
+        // finishes owned). The guard stays scoped to this block: a
+        // conditionally dropped non-Send MutexGuard would make the whole
+        // future non-Send.
+        let (slot, is_joiner) = {
+            let mut memo = lock(&self.inner.start_memo);
+            match memo.as_ref() {
+                Some(existing) => (existing.clone(), true),
+                None => {
+                    let slot = MemoSlot::new();
+                    *memo = Some(slot.clone());
+                    (slot, false)
+                }
+            }
+        };
+        if is_joiner {
+            return slot
                 .wait_or_abort(options.signal.as_ref(), "Kernel startup aborted")
                 .await;
         }
-        let slot = {
-            let mut memo = lock(&self.inner.start_memo);
-            let slot = MemoSlot::new();
-            *memo = Some(slot.clone());
-            slot
-        };
         // Owner: run the startup to completion in a task so the caller\'s abort
         // signal can abandon the wait without killing the kernel for others.
         let inner = self.inner.clone();
@@ -430,17 +439,24 @@ impl ReplKernelManager {
     /// The current implementation never returns `Err`: a failed teardown
     /// task is swallowed and reported as `Ok(false)`.
     pub async fn shutdown(&self, opts: KernelShutdownOptions) -> anyhow::Result<bool> {
-        let existing = lock(&self.inner.shutdown_memo).as_ref().cloned();
-        if let Some(existing) = existing {
-            let _ = existing.wait().await;
+        // One acquisition decides joiner-vs-owner, exactly like `start`:
+        // two locks would let two concurrent teardowns both install and
+        // both run, each ignoring the other's snapshot/drain policy race.
+        let (slot, is_joiner) = {
+            let mut memo = lock(&self.inner.shutdown_memo);
+            match memo.as_ref() {
+                Some(existing) => (existing.clone(), true),
+                None => {
+                    let slot = MemoSlot::new();
+                    *memo = Some(slot.clone());
+                    (slot, false)
+                }
+            }
+        };
+        if is_joiner {
+            let _ = slot.wait().await;
             return Ok(false);
         }
-        let slot = {
-            let mut memo = lock(&self.inner.shutdown_memo);
-            let slot = MemoSlot::new();
-            *memo = Some(slot.clone());
-            slot
-        };
         lock(&self.inner.guarded).teardown_in_flight += 1;
         self.inner.supersede_protocol_repair();
         let inner = self.inner.clone();
