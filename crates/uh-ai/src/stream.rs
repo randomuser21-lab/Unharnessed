@@ -70,8 +70,13 @@ fn estimated_input_tokens(context: &Context) -> u64 {
     {
         return whole;
     }
-    let trailing: u64 = messages[index + 1..].iter().map(message_chars).sum();
-    let anchored = usage_tokens(&messages[index]).unwrap_or(0) + trailing.div_ceil(4);
+    let trailing: u64 = messages[index + 1..]
+        .iter()
+        .map(message_chars)
+        .fold(0u64, u64::saturating_add);
+    let anchored = usage_tokens(&messages[index])
+        .unwrap_or(0)
+        .saturating_add(trailing.div_ceil(4));
     anchored.max(whole)
 }
 
@@ -91,7 +96,11 @@ fn usage_tokens(message: &crate::types::Message) -> Option<u64> {
     let tokens = if usage.total_tokens > 0 {
         usage.total_tokens
     } else {
-        usage.input + usage.output + usage.cache_read + usage.cache_write
+        usage
+            .input
+            .saturating_add(usage.output)
+            .saturating_add(usage.cache_read)
+            .saturating_add(usage.cache_write)
     };
     (tokens > 0).then_some(tokens)
 }
@@ -247,6 +256,13 @@ fn json_chars(
 
 const TEXT_CHAR_CACHE_LIMIT: usize = 4096;
 
+/// Byte bounds for the text memo: entries retain the full prompt text for
+/// the process life, so cap both a single retained text and the total
+/// retained bytes. Oversized texts are still counted (never cached);
+/// eviction is arbitrary-entry, like the entry-count cap.
+const TEXT_CACHE_MAX_ENTRY_BYTES: usize = 64 * 1024;
+const TEXT_CACHE_MAX_TOTAL_BYTES: usize = 1024 * 1024;
+
 #[derive(Clone)]
 struct TextCharMemo {
     text: Box<str>,
@@ -282,28 +298,34 @@ fn text_chars_in(text: &str, cache: &Mutex<HashMap<u64, TextCharMemo>>) -> u64 {
         return chars;
     }
     let chars = text.chars().count() as u64;
+    if text.len() > TEXT_CACHE_MAX_ENTRY_BYTES {
+        return chars;
+    }
     if let Ok(mut cache) = cache.lock() {
-        if cache.len() >= TEXT_CHAR_CACHE_LIMIT {
-            // Arbitrary entry, not the oldest (see `json_chars`).
+        let serializations = cache
+            .remove(&key)
+            .map_or(1, |memo| memo.serializations.saturating_add(1));
+        let mut retained: usize = cache.values().map(|memo| memo.text.len()).sum();
+        while !cache.is_empty()
+            && (cache.len() >= TEXT_CHAR_CACHE_LIMIT
+                || retained.saturating_add(text.len()) > TEXT_CACHE_MAX_TOTAL_BYTES)
+        {
             if let Some(victim) = cache.keys().next().copied() {
-                cache.remove(&victim);
+                if let Some(old) = cache.remove(&victim) {
+                    retained = retained.saturating_sub(old.text.len());
+                }
+            } else {
+                break;
             }
         }
-        match cache.entry(key) {
-            std::collections::hash_map::Entry::Occupied(mut entry) => {
-                let memo = entry.get_mut();
-                memo.text = text.into();
-                memo.chars = chars;
-                memo.serializations += 1;
-            }
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                entry.insert(TextCharMemo {
-                    text: text.into(),
-                    chars,
-                    serializations: 1,
-                });
-            }
-        }
+        cache.insert(
+            key,
+            TextCharMemo {
+                text: text.into(),
+                chars,
+                serializations,
+            },
+        );
     }
     chars
 }
@@ -350,15 +372,14 @@ fn message_chars(message: &crate::types::Message) -> u64 {
                 // context estimate like any other payload.
                 crate::types::AssistantContent::Raw(value) => text_chars(&value.to_string()),
                 crate::types::AssistantContent::ToolCall(call) => {
-                    text_chars(&call.name)
-                        + json_chars(
+                    text_chars(&call.name).saturating_add(json_chars(
                             &call.arguments,
                             arguments_key(&call.arguments),
                             json_chars_cache(),
-                        )
+                        ))
                 }
             })
-            .sum(),
+            .fold(0u64, u64::saturating_add),
         crate::types::Message::ToolResult(result) => user_content_block_chars(&result.content),
     }
 }
@@ -376,7 +397,7 @@ fn user_content_block_chars(blocks: &[crate::types::UserOrToolContent]) -> u64 {
                 json_chars(value, value_key(value), json_chars_cache())
             }
         })
-        .sum()
+        .fold(0u64, u64::saturating_add)
 }
 
 /// Clamp the requested output budget against the model's combined
@@ -520,7 +541,21 @@ mod tests {
     /// R8 failure modes: repeated text is counted once; a mutated string (or
     /// a colliding key holding different content) recomputes; growth is
     /// capped. Each test uses its own cache so the global one is untouched.
-    #[test]
+        #[test]
+    fn text_cache_bounds_retained_bytes() {
+        let cache = Mutex::new(HashMap::new());
+        let large = "a".repeat(TEXT_CACHE_MAX_ENTRY_BYTES + 1);
+        assert_eq!(text_chars_in(&large, &cache), (TEXT_CACHE_MAX_ENTRY_BYTES + 1) as u64);
+        assert!(cache.lock().unwrap().is_empty(), "oversized texts must not be retained");
+        for i in 0..40u32 {
+            let text = format!("{i:04}{}", "x".repeat(32 * 1024));
+            assert_eq!(text_chars_in(&text, &cache), text.chars().count() as u64);
+        }
+        let retained: usize = cache.lock().unwrap().values().map(|m| m.text.len()).sum();
+        assert!(retained <= TEXT_CACHE_MAX_TOTAL_BYTES, "retained {retained}");
+    }
+
+#[test]
     fn text_chars_memoizes_and_recomputes_on_mutation() {
         let cache = Mutex::new(HashMap::new());
         let text = "r8-mémo".repeat(20);

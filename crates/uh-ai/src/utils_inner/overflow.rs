@@ -65,7 +65,11 @@ fn context_tokens(usage: &Usage) -> u64 {
     if usage.total_tokens > 0 {
         usage.total_tokens
     } else {
-        usage.input + usage.output + usage.cache_read + usage.cache_write
+        usage
+            .input
+            .saturating_add(usage.output)
+            .saturating_add(usage.cache_read)
+            .saturating_add(usage.cache_write)
     }
 }
 
@@ -157,6 +161,24 @@ mod tests {
             total_tokens: input + output + cache_read,
             cost: UsageCost::default(),
         }
+    }
+
+    #[test]
+    fn usage_sums_saturate_at_max() {
+        let m = message(
+            StopReason::Stop,
+            None,
+            Usage {
+                input: u64::MAX,
+                output: u64::MAX,
+                cache_read: u64::MAX,
+                cache_write: u64::MAX,
+                total_tokens: 0,
+                cost: UsageCost::default(),
+            },
+        );
+        assert!(is_context_overflow(&m, Some(1000)));
+        assert_eq!(context_tokens(&m.usage), u64::MAX);
     }
 
     #[test]

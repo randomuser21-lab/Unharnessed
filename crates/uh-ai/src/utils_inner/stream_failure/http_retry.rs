@@ -66,7 +66,9 @@ pub fn parse_retry_after_ms<S: std::hash::BuildHasher>(
             let now = now_ms() as i64;
             #[allow(clippy::cast_sign_loss)]
             let wait = date_ms.saturating_sub(now).max(0) as u64;
-            Some(wait)
+            // Same clamp as the numeric forms: a far-future HTTP-date
+            // (year up to 9999) must not bypass MAX_RETRY_AFTER_MS.
+            Some(wait.min(MAX_RETRY_AFTER_MS))
         }
         None => None,
     }
@@ -155,4 +157,21 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> Option<i64> {
     era.checked_mul(146_097)?
         .checked_add(doe)?
         .checked_sub(719_468)
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    #[test]
+    fn retry_after_http_date_is_clamped() {
+        let mut headers = HashMap::new();
+        headers.insert("retry-after".to_string(), "Wed, 01 Jan 9999 00:00:00 GMT".to_string());
+        assert_eq!(parse_retry_after_ms(&headers), Some(MAX_RETRY_AFTER_MS));
+        let mut past = HashMap::new();
+        past.insert("retry-after".to_string(), "Sun, 06 Nov 1994 08:49:37 GMT".to_string());
+        assert_eq!(parse_retry_after_ms(&past), Some(0));
+    }
 }

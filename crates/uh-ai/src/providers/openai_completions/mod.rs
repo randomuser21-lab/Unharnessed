@@ -28,6 +28,7 @@ mod params;
 mod service_tier;
 mod stream;
 
+pub(crate) use params::apply_bearer_authorization;
 pub(crate) use stream::stream_openai_completions;
 
 const API_OPENAI_COMPLETIONS: &str = "openai-completions";
@@ -76,38 +77,59 @@ pub(crate) struct ResolvedCompat {
     pub vercel_gateway_routing: Option<uh_types::ai::VercelGatewayRouting>,
 }
 
+/// Lowercase host of a base URL, or empty when unparseable/hostless.
+/// Detection must key on the parsed host, never a substring of the whole
+/// URL: a path or userinfo containing `api.openai.com` / `deepseek.com`
+/// must not misdetect the provider (and e.g. leak a prompt_cache_key).
+#[must_use]
+pub(crate) fn base_url_host(base_url: &str) -> String {
+    reqwest::Url::parse(base_url)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_ascii_lowercase))
+        .unwrap_or_default()
+}
+
+/// True when the base URL's host is `suffix` or a subdomain of it.
+#[must_use]
+pub(crate) fn base_url_host_suffix(base_url: &str, suffix: &str) -> bool {
+    let host = base_url_host(base_url);
+    host == suffix || host.ends_with(&format!(".{suffix}"))
+}
+
 /// Detect compatibility settings from provider and baseUrl for known providers.
 /// Provider takes precedence over URL-based detection since it's explicitly configured.
 fn detect_compat(model: &Model) -> ResolvedCompat {
     let provider = model.provider.as_str();
     let base_url = model.base_url.as_str();
 
-    let is_zai = provider == "zai" || base_url.contains("api.z.ai");
+    let host = base_url_host(base_url);
+    let has_suffix = |suffix: &str| host == suffix || host.ends_with(&format!(".{suffix}"));
+    let is_zai = provider == "zai" || has_suffix("api.z.ai");
     let is_moonshot = provider == "moonshotai"
         || provider == "moonshotai-cn"
-        || base_url.contains("api.moonshot.");
+        || host.starts_with("api.moonshot.");
     let is_cloudflare_workers_ai =
-        provider == "cloudflare-workers-ai" || base_url.contains("api.cloudflare.com");
+        provider == "cloudflare-workers-ai" || has_suffix("api.cloudflare.com");
     let is_cloudflare_ai_gateway =
-        provider == "cloudflare-ai-gateway" || base_url.contains("gateway.ai.cloudflare.com");
+        provider == "cloudflare-ai-gateway" || has_suffix("gateway.ai.cloudflare.com");
 
     let is_non_standard = provider == "cerebras"
-        || base_url.contains("cerebras.ai")
+        || has_suffix("cerebras.ai")
         || provider == "xai"
-        || base_url.contains("api.x.ai")
-        || base_url.contains("chutes.ai")
-        || base_url.contains("deepseek.com")
+        || has_suffix("api.x.ai")
+        || has_suffix("chutes.ai")
+        || has_suffix("deepseek.com")
         || is_zai
         || is_moonshot
         || provider == "opencode"
-        || base_url.contains("opencode.ai")
+        || has_suffix("opencode.ai")
         || is_cloudflare_workers_ai
         || is_cloudflare_ai_gateway;
 
-    let use_max_tokens = base_url.contains("chutes.ai") || is_moonshot || is_cloudflare_ai_gateway;
+    let use_max_tokens = has_suffix("chutes.ai") || is_moonshot || is_cloudflare_ai_gateway;
 
-    let is_grok = provider == "xai" || base_url.contains("api.x.ai");
-    let is_deep_seek = provider == "deepseek" || base_url.contains("deepseek.com");
+    let is_grok = provider == "xai" || has_suffix("api.x.ai");
+    let is_deep_seek = provider == "deepseek" || has_suffix("deepseek.com");
 
     ResolvedCompat {
         supports_store: !is_non_standard,
@@ -335,5 +357,22 @@ impl Provider for OpenAICompletionsProvider {
         options: Option<&SimpleStreamOptions>,
     ) -> AssistantMessageEventStream {
         stream_simple_openai_completions(model, context, options)
+    }
+}
+
+
+#[cfg(test)]
+mod host_tests {
+    use super::*;
+
+    #[test]
+    fn host_suffix_ignores_path_and_userinfo() {
+        assert!(base_url_host_suffix("https://api.openai.com/v1", "api.openai.com"));
+        assert!(base_url_host_suffix("https://user:deepseek.com@api.openai.com/v1?x=1", "api.openai.com"));
+        assert!(!base_url_host_suffix("https://api.openai.com.evil.test/v1", "api.openai.com"));
+        assert!(!base_url_host_suffix("https://example.test/api.openai.com/v1", "api.openai.com"));
+        assert!(!base_url_host_suffix("https://example.test/v1?next=deepseek.com", "deepseek.com"));
+        assert!(base_url_host_suffix("https://api.deepseek.com/v1", "deepseek.com"));
+        assert!(!base_url_host_suffix("not a url", "deepseek.com"));
     }
 }

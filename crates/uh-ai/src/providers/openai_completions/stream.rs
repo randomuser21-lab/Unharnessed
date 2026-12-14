@@ -8,8 +8,11 @@ use std::time::Duration;
 
 use serde_json::{json, Map, Value};
 
+use futures::FutureExt as _;
+
 use crate::event_stream::{
-    create_assistant_message_event_stream, AssistantMessageEventStream, AssistantMessageEventWriter,
+    create_assistant_message_event_stream, linked_cancellation, AssistantMessageEventStream,
+    AssistantMessageEventWriter,
 };
 use crate::providers::openai_completions::convert::{map_stop_reason, parse_chunk_usage};
 use crate::providers::openai_completions::errors::openai_http_error;
@@ -475,7 +478,9 @@ fn handle_chunk(
             }
             let explicit_index = detail.get("index").and_then(serde_json::Value::as_u64);
             let index = explicit_index.unwrap_or(state.next_reasoning_details_index);
-            state.next_reasoning_details_index = state.next_reasoning_details_index.max(index + 1);
+            state.next_reasoning_details_index = state
+                .next_reasoning_details_index
+                .max(index.saturating_add(1));
             if let Some((_, merged)) = state
                 .reasoning_details_by_index
                 .iter_mut()
@@ -625,6 +630,14 @@ pub(crate) fn stream_openai_completions(
     let model = model.clone();
     let context = context.clone();
     let (writer, reader) = create_assistant_message_event_stream();
+    // Cancellation follows the consumer: dropping the returned stream (or
+    // cancelling the caller's signal) cancels this linked token, which
+    // the request races -- the detached producer must not run to
+    // completion for a reader that has gone away.
+    let cancel = linked_cancellation(
+        Some(writer.cancellation_token()),
+        options.as_ref().and_then(|options| options.base.signal.clone()),
+    );
 
     tokio::spawn(async move {
         let mut output = AssistantMessage {
@@ -643,7 +656,35 @@ pub(crate) fn stream_openai_completions(
             rest: Map::default(),
         };
 
-        let result = run_stream(&model, &context, options.as_ref(), &mut output, &writer).await;
+        // A panic anywhere in the producer (a hook, a hostile index, ...)
+        // must still terminate the stream: without catch_unwind the task
+        // dies before `writer.end`, and the reader pends forever.
+        let result = std::panic::AssertUnwindSafe(run_stream(
+            &model,
+            &context,
+            options.as_ref(),
+            &mut output,
+            &writer,
+            &cancel,
+        ))
+        .catch_unwind()
+        .await;
+        let result = match result {
+            Ok(result) => result,
+            Err(_) => {
+                output.stop_reason = StopReason::Error;
+                output.error_message =
+                    Some("Provider stream panicked and was terminated".to_string());
+                let message = output.clone();
+                writer.push(AssistantMessageEvent::Error {
+                    reason: error_reason(StopReason::Error),
+                    error: message.clone(),
+                });
+                writer.end(Some(message));
+                cancel.cancel();
+                return;
+            }
+        };
         match result {
             Ok(()) => {
                 if let Some(reason) = done_reason(output.stop_reason) {
@@ -682,6 +723,9 @@ pub(crate) fn stream_openai_completions(
                 writer.end(Some(output));
             }
         }
+        // Release the linked-cancellation forwarders now that the
+        // producer is finished, whichever token fired (or neither).
+        cancel.cancel();
     });
 
     reader
@@ -733,6 +777,7 @@ async fn run_stream(
     options: Option<&OpenAICompletionsOptions>,
     output: &mut AssistantMessage,
     writer: &AssistantMessageEventWriter,
+    cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<(), ProviderError> {
     let base_options = options.map_or_default(|options| options.base.clone());
     // No direct env fallback here either (see stream_simple above).
@@ -771,7 +816,9 @@ async fn run_stream(
         url,
         headers,
         body: Some(params.to_string()),
-        signal: base_options.signal.clone(),
+        // The linked token (caller signal OR reader dropped): the send and
+        // every body read race it through HttpResponse.
+        signal: Some(cancel.clone()),
         timeout_ms: base_options.timeout_ms,
     })
     .await?;
@@ -923,11 +970,7 @@ async fn run_stream(
     // exemption beyond the either-signal rule above. An abort wins over this
     // verdict, matching the transport-error path.
     if sse_parse_failures > 0 || (!state.observed_finish_reason && !saw_done) {
-        if base_options
-            .signal
-            .as_ref()
-            .is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
-        {
+        if cancel.is_cancelled() {
             settle_state_on_error(&mut state, output);
             return Err(ProviderError::Aborted);
         }
@@ -962,11 +1005,7 @@ async fn run_stream(
     finish_blocks(&mut state, writer);
     *output = state.output.into();
 
-    if base_options
-        .signal
-        .as_ref()
-        .is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
-    {
+    if cancel.is_cancelled() {
         return Err(ProviderError::Aborted);
     }
     if output.stop_reason == StopReason::Aborted {
