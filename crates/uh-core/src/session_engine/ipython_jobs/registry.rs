@@ -47,20 +47,65 @@ impl IpythonJobRegistry {
         let Some(path) = &self.journal_path else {
             return;
         };
-        let Ok(text) = std::fs::read_to_string(path) else {
-            return;
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+            Err(error) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %error,
+                    "ipython job journal unreadable; starting with an empty journal"
+                );
+                return;
+            }
         };
-        let Ok(value) = serde_json::from_str::<Value>(&text) else {
-            return;
+        let value: Value = match serde_json::from_str(&text) {
+            Ok(value) => value,
+            Err(error) => {
+                // Quarantine the corrupt journal instead of silently
+                // resetting nextId to 0 (which would reuse handles a
+                // previous session may still reference). The corrupt
+                // bytes stay on disk for diagnosis, and the id counter
+                // restarts from a time-based floor no earlier small
+                // handle can collide with.
+                let quarantine = {
+                    let mut name = path.as_os_str().to_os_string();
+                    name.push(".corrupt");
+                    PathBuf::from(name)
+                };
+                if let Err(rename_error) = std::fs::rename(path, &quarantine) {
+                    tracing::warn!(
+                        path = %path.display(),
+                        quarantine = %quarantine.display(),
+                        error = %rename_error,
+                        "failed to quarantine corrupt ipython job journal"
+                    );
+                }
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %error,
+                    "ipython job journal is corrupt; quarantined it and restarted handle ids from a time-based floor"
+                );
+                let floor = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(1, |d| d.as_millis() as u64);
+                self.next_id.store(floor.max(1), Ordering::SeqCst);
+                return;
+            }
         };
-        let next = value.get("nextId").and_then(Value::as_u64).unwrap_or(0);
-        self.next_id.store(next, Ordering::SeqCst);
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut max_handle_id: u64 = 0;
         if let Some(jobs) = value.get("jobs").and_then(Value::as_object) {
             for (handle, row) in jobs {
+                if let Some(id) = handle
+                    .strip_prefix("bg:")
+                    .and_then(|n| n.parse::<u64>().ok())
+                {
+                    max_handle_id = max_handle_id.max(id);
+                }
                 let state_name = row.get("state").and_then(Value::as_str).unwrap_or("lost");
                 let parsed = JobState::parse(state_name);
                 let final_state = if parsed.is_terminal() || parsed == JobState::Consumed {
@@ -87,34 +132,86 @@ impl IpythonJobRegistry {
                 );
             }
         }
+        drop(state);
+        // A missing/invalid nextId must never go backwards past a handle
+        // the journal still names: that would reuse a live handle.
+        let stored = value.get("nextId").and_then(Value::as_u64).unwrap_or(0);
+        self.next_id
+            .store(stored.max(max_handle_id), Ordering::SeqCst);
     }
 
     fn persist(&self) {
         let Some(path) = &self.journal_path else {
             return;
         };
-        let state = self.state.lock().expect("registry state lock");
-        let mut jobs = serde_json::Map::new();
-        for (handle, job) in &state.jobs {
-            jobs.insert(
-                handle.clone(),
-                json!({
-                    "state": job.state.as_str(),
-                    "sourceIndex": job.source_index,
-                    "outputPath": job.output_path,
-                }),
-            );
-        }
-        let document = json!({
-            "nextId": self.next_id.load(Ordering::SeqCst),
-            "jobs": jobs,
-        });
+        // Snapshot under the lock, then release it BEFORE any filesystem
+        // IO: holding the registry mutex across create/write/rename
+        // stalls every job operation behind disk latency.
+        let document = {
+            let state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut jobs = serde_json::Map::new();
+            for (handle, job) in &state.jobs {
+                jobs.insert(
+                    handle.clone(),
+                    json!({
+                        "state": job.state.as_str(),
+                        "sourceIndex": job.source_index,
+                        "outputPath": job.output_path,
+                    }),
+                );
+            }
+            json!({
+                "nextId": self.next_id.load(Ordering::SeqCst),
+                "jobs": jobs,
+            })
+        };
+        let bytes = match serde_json::to_vec(&document) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %error,
+                    "failed to serialize ipython job journal"
+                );
+                return;
+            }
+        };
         if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+            if let Err(error) = std::fs::create_dir_all(parent) {
+                tracing::warn!(
+                    path = %parent.display(),
+                    error = %error,
+                    "failed to create ipython job journal directory"
+                );
+                return;
+            }
         }
-        let tmp = path.with_extension("tmp");
-        if std::fs::write(&tmp, serde_json::to_vec(&document).unwrap_or_default()).is_ok() {
-            let _ = std::fs::rename(&tmp, path);
+        // A fixed `.tmp` name races when two processes share one journal
+        // directory; make the temp name unique per process + call.
+        static PERSIST_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = PERSIST_SEQ.fetch_add(1, Ordering::SeqCst);
+        let tmp = path.with_extension(format!("tmp{}-{seq}", std::process::id()));
+        let write_result = (|| -> std::io::Result<()> {
+            use std::io::Write as _;
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&tmp)?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            std::fs::rename(&tmp, path)
+        })();
+        if let Err(error) = write_result {
+            let _ = std::fs::remove_file(&tmp);
+            tracing::warn!(
+                path = %path.display(),
+                error = %error,
+                "failed to persist ipython job journal"
+            );
         }
     }
 
