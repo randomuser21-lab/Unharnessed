@@ -15,8 +15,9 @@ use serde_json::{json, Value};
 use tokio::sync::Mutex;
 
 use super::config_options::{
-    acp_model_registry, config_options_value, model_value, publish_config_options,
-    session_config_options, ModelOptionsCache, PickerModel, RefreshKey, SessionConfigOption,
+    acp_model_registry, config_options_value, discover_available_models, model_value,
+    publish_config_options, session_config_options, ModelOptionsCache, PickerModel, RefreshKey,
+    SessionConfigOption,
 };
 use super::faux_script_active;
 use super::jsonrpc;
@@ -40,6 +41,36 @@ pub(crate) struct InProcessConfig {
     pub(crate) model_options: tokio::sync::Mutex<ModelOptionsCache>,
 }
 
+/// Cached model discovery without holding the catalog lock (or an async
+/// worker) across the registry build: freshness is checked under the
+/// lock, the discovery runs on the blocking pool with an owned agent
+/// dir, and the result is stored under the lock afterwards.
+async fn discover_models(
+    mode: &AcpModeState,
+    force: bool,
+) -> anyhow::Result<Vec<uh_types::ai::Model>> {
+    if let Some(cached) = mode
+        .model_catalog
+        .lock()
+        .await
+        .cached_if_fresh(&mode.agent_dir, force)
+    {
+        return Ok(cached);
+    }
+    let agent_dir = Arc::clone(&mode.agent_dir);
+    let discovered =
+        tokio::task::spawn_blocking(move || discover_available_models(&agent_dir)).await;
+    let discovered = match discovered {
+        Ok(result) => result?,
+        Err(error) => anyhow::bail!("model discovery task failed: {error}"),
+    };
+    mode.model_catalog
+        .lock()
+        .await
+        .store(&mode.agent_dir, discovered.clone());
+    Ok(discovered)
+}
+
 /// Build the admitted session's picker state (TS `session/new`'s
 /// `entry.configOptions`/`entry.models`): discovery must not block
 /// admission (a failure degrades to an empty list), and the options come
@@ -48,12 +79,7 @@ pub(crate) struct InProcessConfig {
 pub(super) async fn admit_session_config(mode: &AcpModeState) -> Arc<InProcessConfig> {
     // The first discovery populates the connection's cache; later
     // refreshes reuse it until the auth document or models.toml changes.
-    let models = {
-        let mut catalog = mode.model_catalog.lock().await;
-        catalog
-            .discover(&mode.agent_dir, true)
-            .map_or_else(|_| Vec::new(), <[uh_types::ai::Model]>::to_vec)
-    };
+    let models = discover_models(mode, true).await.unwrap_or_default();
     let published = {
         let current = mode.current_model().await;
         let thinking_level = uh_core::session_engine::provider_adapter::model_thinking_level(
@@ -203,17 +229,9 @@ async fn apply_in_process_config(
             // catalog): reused until the auth document or models.toml
             // changes. Discovery failures are the handler's "try again
             // later" invalid-params.
-            let models = {
-                let mut catalog = mode.model_catalog.lock().await;
-                catalog
-                    .discover(&mode.agent_dir, false)
-                    .map(<[uh_types::ai::Model]>::to_vec)
-                    .map_err(|_| {
-                        ConfigOptionError::invalid_params(
-                            "Model discovery is unavailable; try again later",
-                        )
-                    })?
-            };
+            let models = discover_models(mode, false).await.map_err(|_| {
+                ConfigOptionError::invalid_params("Model discovery is unavailable; try again later")
+            })?;
             let model = models
                 .iter()
                 .find(|model| model_value(&model.provider, &model.id) == value)
@@ -304,8 +322,9 @@ async fn apply_in_process_model_switch(
     let previous_target = mode
         .provider_target
         .read()
-        .expect("provider target lock")
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
+    let previous_target_for_rollback = previous_target.clone();
     let previous_model = mode.current_model().await;
     let previous_api_key = mode.current_api_key().await;
     // The service-tier preference survives the switch, passed through
@@ -314,7 +333,10 @@ async fn apply_in_process_model_switch(
     // The stream target swaps in place: the next turn streams on the
     // selected model.
     {
-        let mut target = mode.provider_target.write().expect("provider target lock");
+        let mut target = mode
+            .provider_target
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         match target.as_mut() {
             Some(target) => {
                 target.api_key.clone_from(&resolved.api_key);
@@ -384,6 +406,18 @@ async fn apply_in_process_model_switch(
         .map_err(|error| anyhow::anyhow!("the settings persist task failed: {error}"))?
     };
     if let Err(error) = persist {
+        // The live trio already swapped at this point: roll it back so
+        // the refusal does not report failure for a partly-applied
+        // switch. (The durable `model_change` row stays in the session
+        // file; the next successful switch supersedes it.)
+        roll_back_model(
+            session,
+            mode,
+            previous_model.as_ref(),
+            previous_target_for_rollback,
+            previous_api_key.clone(),
+        )
+        .await;
         anyhow::bail!(error);
     }
     // The thinking level follows the switch (TS
@@ -438,7 +472,11 @@ async fn apply_in_process_model_switch(
         restore,
     )
     .await
-    .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+    .map_err(|error| {
+        anyhow::anyhow!(
+            "model switched and persisted, but restoring its thinking level failed: {error:?}"
+        )
+    })?;
     Ok(())
 }
 
@@ -454,7 +492,10 @@ async fn roll_back_model(
     previous_api_key: Option<String>,
 ) {
     {
-        let mut target = mode.provider_target.write().expect("provider target lock");
+        let mut target = mode
+            .provider_target
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         *target = previous_target;
     }
     *mode.api_key.lock().await = previous_api_key;
@@ -668,12 +709,9 @@ pub(super) async fn refresh_after_auth_change(
     // A failed discovery keeps the last list. The auth change (or the
     // catalog refresh that called us) forces a rediscovery even when the
     // auth document is untouched, so the refreshed catalog is observed.
-    let models = {
-        let mut catalog = mode.model_catalog.lock().await;
-        match catalog.discover(&mode.agent_dir, true) {
-            Ok(models) => models.to_vec(),
-            Err(_) => return,
-        }
+    let models = match discover_models(mode, true).await {
+        Ok(models) => models,
+        Err(_) => return,
     };
     // Wholesale replacement, never `clone_from`: the refresh key is the
     // buffer's address, so reusing the allocation would keep a stale memo
@@ -718,7 +756,10 @@ async fn refresh_credentials(mode: &AcpModeState, current: &uh_types::ai::Model)
         return;
     }
     {
-        let mut target = mode.provider_target.write().expect("provider target lock");
+        let mut target = mode
+            .provider_target
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(target) = target.as_mut().filter(|target| {
             target.model.provider == current.provider && target.model.id == current.id
         }) {
