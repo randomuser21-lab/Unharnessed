@@ -37,7 +37,9 @@ pub(crate) struct Kept {
 }
 
 /// What a turn's rows were drawn from: they are kept while it stays the same.
-pub(super) type Key = (usize, u64, (usize, u64, u64));
+/// The turn's epoch is in it: a write in place (a cell's late output, a
+/// fold block rewritten) changes no count or time the rest of the key reads.
+pub(super) type Key = (usize, u64, (usize, u64, u64, u64));
 
 /// The key of turn `index` drawn `width` cells wide.
 pub(super) fn key(turn: &Turn, index: usize, ui: &Ui, width: usize) -> Key {
@@ -45,7 +47,7 @@ pub(super) fn key(turn: &Turn, index: usize, ui: &Ui, width: usize) -> Key {
     (
         width,
         ui.folds.print(index),
-        (turn.items.len(), turn.at.to_bits(), ended),
+        (turn.items.len(), turn.at.to_bits(), ended, turn.epoch),
     )
 }
 
@@ -126,4 +128,29 @@ pub(super) fn still(turn: &Turn, index: usize, ui: &Ui, now: f64, folds_moving: 
         // When no fold is on its way anywhere, none is on its way in this turn:
         // the whole set is then looked at once a frame, not once a turn.
         && (!folds_moving || !ui.folds.moving_in(index, ui.wall))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{key, still};
+    use crate::chat::{Turn, TurnState};
+    use crate::view::Ui;
+
+    // How a still turn's kept rows can go stale: rewritten in place with
+    // no new item and no new time (a cell's late output, a fold block's
+    // second update), the key must move; untouched, it must not.
+    #[test]
+    fn a_rewritten_turn_has_another_key() {
+        let ui = Ui::default();
+        let mut turn = Turn::new(0.0, TurnState::Done);
+        turn.ended = Some(1.0);
+        let before = key(&turn, 0, &ui, 80);
+        assert_eq!(key(&turn, 0, &ui, 80), before);
+        turn.touch();
+        assert_ne!(key(&turn, 0, &ui, 80), before, "written in place");
+        let rewritten = key(&turn, 0, &ui, 80);
+        assert_eq!(key(&turn, 0, &ui, 80), rewritten, "then kept again");
+        assert_ne!(key(&turn, 0, &ui, 81), rewritten, "another width");
+        assert!(still(&turn, 0, &ui, 10.0, false));
+    }
 }

@@ -226,6 +226,12 @@ pub(crate) struct Turn {
     /// A side question (`/btw`): shown as a transient follow-up, never added
     /// to the transcript or the session log.
     pub side: bool,
+    /// How often what this turn shows was rewritten in place (a cell's
+    /// output arriving late, a fold block rewritten): counted so the rows
+    /// kept of a still turn are laid out again from then on, never kept
+    /// from before the rewrite. A new item changes the item count beside
+    /// it; this counts the writes that do not.
+    pub epoch: u64,
 }
 
 impl Turn {
@@ -244,7 +250,14 @@ impl Turn {
             ended: None,
             side: false,
             replayed: false,
+            epoch: 0,
         }
+    }
+
+    /// What this turn shows was rewritten in place: rows kept of it are
+    /// no longer the rows it draws.
+    pub(crate) fn touch(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
     }
 
     #[must_use]

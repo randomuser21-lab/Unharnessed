@@ -779,6 +779,7 @@ mod tests {
                 ended: Some(at + 5.0),
                 replayed: false,
                 side: false,
+                epoch: 0,
             });
         }
         chat
