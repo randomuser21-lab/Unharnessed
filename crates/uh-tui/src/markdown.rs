@@ -63,13 +63,23 @@ pub(crate) fn healed(text: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
-/// What a block sits in.
+/// How deep containers (quotes, lists and their items) are drawn: past
+/// it they flatten — their words still show, without their bars and
+/// markers — so a text nested thousands deep cannot make every row
+/// carry thousands of prefix glyphs, rebuilt per row.
+const MAX_DEPTH: usize = 32;
+
+/// What a block sits in, its prefix glyphs made once when it opened:
+/// rebuilt per row, a quote's bar or an item's marker-space was parsed
+/// and allocated again for every row of every block it held.
 #[derive(Clone)]
 enum Container {
-    Quote,
-    /// A list's item: its marker, until the item's first row took it.
+    Quote(Vec<Glyph>),
+    /// A list's item: its marker, until the item's first row took it,
+    /// and the marker's width in spaces for the rows after.
     Item {
         marker: Vec<Glyph>,
+        spaces: Vec<Glyph>,
         used: bool,
     },
 }
@@ -114,6 +124,61 @@ struct Table {
 const TABLE_GAP: usize = 3;
 const COLUMN_LEAST: usize = 4;
 
+/// Narrow `widths` to fit `budget`, the widest columns first, no column
+/// below [`COLUMN_LEAST`] (one already narrower stays): the same widths
+/// as taking one cell at a time from the widest column, computed level
+/// by level — every column at the widest width down to the next width
+/// below it — so a cell a hundred thousand cells wide costs the same
+/// arithmetic as a narrow one. `false` when even the narrowest fitting
+/// widths are past the budget, which leaves `widths` untouched.
+fn narrow(widths: &mut [usize], budget: usize) -> bool {
+    let mut excess = widths.iter().sum::<usize>().saturating_sub(budget);
+    if excess == 0 {
+        return true;
+    }
+    let least: usize = widths.iter().map(|width| (*width).min(COLUMN_LEAST)).sum();
+    if least > budget {
+        return false;
+    }
+    while excess > 0 {
+        let level = widths
+            .iter()
+            .copied()
+            .filter(|width| *width > COLUMN_LEAST)
+            .max()
+            .unwrap_or(COLUMN_LEAST);
+        let below = widths
+            .iter()
+            .copied()
+            .filter(|width| *width < level && *width > COLUMN_LEAST)
+            .max();
+        let next = below.unwrap_or(COLUMN_LEAST);
+        let group: Vec<usize> = (0..widths.len())
+            .filter(|&at| widths[at] == level)
+            .collect();
+        let capacity = group.len() * (level - next);
+        if excess >= capacity {
+            for &at in &group {
+                widths[at] = next;
+            }
+            excess -= capacity;
+        } else {
+            let rounds = excess / group.len();
+            let extra = excess % group.len();
+            for &at in &group {
+                widths[at] -= rounds;
+            }
+            // The last of the widest column was taken first, one cell at a
+            // time: the partial round comes off the group's end.
+            for &at in group.iter().rev().take(extra) {
+                widths[at] -= 1;
+            }
+            excess = 0;
+        }
+    }
+    true
+}
+
 /// A table as rows of at most `room` cells: each column as wide as its
 /// widest cell, the widest ones narrowed (their cells wrap) until the table
 /// fits; a rule under the head. `None` when `room` cannot hold its columns.
@@ -126,14 +191,8 @@ fn table_rows(table: &Table, room: usize) -> Option<Vec<Vec<Glyph>>> {
             widths[at] = widths[at].max(width(cell));
         }
     }
-    let mut used: usize = widths.iter().sum();
-    while used > budget {
-        let widest = (0..columns).max_by_key(|at| widths[*at])?;
-        if widths[widest] <= COLUMN_LEAST {
-            return None;
-        }
-        widths[widest] -= 1;
-        used -= 1;
+    if !narrow(&mut widths, budget) {
+        return None;
     }
     // One row of spaces, as wide as the table: the gaps and the padding are
     // cut from it.
@@ -163,15 +222,15 @@ fn table_rows(table: &Table, room: usize) -> Option<Vec<Vec<Glyph>>> {
                 if column > 0 {
                     glyphs.extend_from_slice(space(TABLE_GAP));
                 }
-                let text = cell.get(line).cloned().unwrap_or_default();
-                let pad = widths[column].saturating_sub(width(&text));
+                let text: &[Glyph] = cell.get(line).map_or(&[], Vec::as_slice);
+                let pad = widths[column].saturating_sub(width(text));
                 let before = match table.aligns.get(column) {
                     Some(Alignment::Right) => pad,
                     Some(Alignment::Center) => pad / 2,
                     _ => 0,
                 };
                 glyphs.extend_from_slice(space(before));
-                glyphs.extend(text);
+                glyphs.extend(text.iter().cloned());
                 glyphs.extend_from_slice(space(pad - before));
             }
             out.push(glyphs);
@@ -198,8 +257,14 @@ struct Page {
     link: u32,
     heading: bool,
     containers: Vec<Container>,
+    /// Whether each open quote or item (in the order they opened) is in
+    /// `containers`, or was flattened past [`MAX_DEPTH`]: its end leaves
+    /// the containers as it found them either way.
+    container_marks: Vec<bool>,
     /// Each open list's next number; `None` for bullets.
     lists: Vec<Option<u64>>,
+    /// Whether each open list is in `lists`, or flattened likewise.
+    list_marks: Vec<bool>,
     fence: Option<Fence>,
     table: Option<Table>,
 }
@@ -227,7 +292,9 @@ impl Page {
             link: 0,
             heading: false,
             containers: Vec::new(),
+            container_marks: Vec::new(),
             lists: Vec::new(),
+            list_marks: Vec::new(),
             fence: None,
             table: None,
         }
@@ -275,13 +342,17 @@ impl Page {
         let mut out = Vec::new();
         for container in &mut self.containers {
             match container {
-                Container::Quote => out.extend(glyphs("▎ ", Ink::faint(), 0)),
-                Container::Item { marker, used } => {
+                Container::Quote(bar) => out.extend(bar.iter().cloned()),
+                Container::Item {
+                    marker,
+                    spaces,
+                    used,
+                } => {
                     if first && !*used {
                         *used = true;
                         out.extend(marker.iter().cloned());
                     } else {
-                        out.extend(glyphs(&" ".repeat(width(marker)), Ink::faint(), 0));
+                        out.extend(spaces.iter().cloned());
                     }
                 }
             }
@@ -369,7 +440,12 @@ impl Page {
             Tag::BlockQuote(_) => {
                 self.flush();
                 self.gap();
-                self.containers.push(Container::Quote);
+                let held = self.containers.len() < MAX_DEPTH;
+                self.container_marks.push(held);
+                if held {
+                    self.containers
+                        .push(Container::Quote(glyphs("▎ ", Ink::faint(), 0)));
+                }
             }
             Tag::CodeBlock(kind) => {
                 self.flush();
@@ -402,7 +478,11 @@ impl Page {
             Tag::List(first) => {
                 self.flush();
                 self.gap();
-                self.lists.push(first);
+                let held = self.lists.len() < MAX_DEPTH && self.containers.len() < MAX_DEPTH;
+                self.list_marks.push(held);
+                if held {
+                    self.lists.push(first);
+                }
             }
             Tag::Item => {
                 self.flush();
@@ -413,10 +493,17 @@ impl Page {
                     }
                     _ => "• ".to_string(),
                 };
-                self.containers.push(Container::Item {
-                    marker: glyphs(&marker, Ink::faint(), src),
-                    used: false,
-                });
+                let held = self.containers.len() < MAX_DEPTH;
+                self.container_marks.push(held);
+                if held {
+                    let marker = glyphs(&marker, Ink::faint(), src);
+                    let spaces = glyphs(&" ".repeat(width(&marker)), Ink::faint(), 0);
+                    self.containers.push(Container::Item {
+                        marker,
+                        spaces,
+                        used: false,
+                    });
+                }
             }
             Tag::Emphasis => self.italic += 1,
             Tag::Strong => self.bold += 1,
@@ -446,11 +533,15 @@ impl Page {
             }
             TagEnd::BlockQuote(_) | TagEnd::Item => {
                 self.flush();
-                self.containers.pop();
+                if self.container_marks.pop().unwrap_or(false) {
+                    self.containers.pop();
+                }
             }
             TagEnd::List(_) => {
                 self.flush();
-                self.lists.pop();
+                if self.list_marks.pop().unwrap_or(false) {
+                    self.lists.pop();
+                }
             }
             TagEnd::Emphasis => self.italic = self.italic.saturating_sub(1),
             TagEnd::Strong => self.bold = self.bold.saturating_sub(1),
@@ -607,7 +698,7 @@ fn code_rows(fence: &mut Fence, out: &mut Vec<Line>, at: u32, line: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::{healed, render};
+    use super::{healed, narrow, render};
     use crate::text::Ink;
 
     // Listed before the code: Python's power operator in a fenced block, in
@@ -717,6 +808,68 @@ mod tests {
                 "           took to come back",
                 "漢字かな   wide ones",
             ]
+        );
+    }
+
+    // How narrowing a table's columns can fail: a cell wider than the
+    // page taken one cell at a time (a loop per cell of the widest
+    // column), tied widest columns narrowed in the wrong order, columns
+    // at the narrowest taken below it, a table that cannot fit anyway.
+    #[test]
+    fn columns_narrow_by_levels_not_one_cell_at_a_time() {
+        let mut widths = [1_000_000, 5];
+        assert!(narrow(&mut widths, 20));
+        assert_eq!(widths, [15, 5]);
+        let mut widths = [10, 10, 10];
+        assert!(narrow(&mut widths, 25));
+        assert_eq!(widths, [9, 8, 8]);
+        let mut widths = [20, 12, 5];
+        assert!(narrow(&mut widths, 28));
+        assert_eq!(widths, [12, 11, 5]);
+        let mut widths = [3, 10];
+        assert!(narrow(&mut widths, 10));
+        assert_eq!(widths, [3, 7], "a column under the narrowest stays under");
+        let mut widths = [10, 10];
+        assert!(!narrow(&mut widths, 5));
+        assert_eq!(widths, [10, 10], "what cannot fit is left as it was");
+        let mut widths = [4, 4];
+        assert!(narrow(&mut widths, 8));
+        assert_eq!(widths, [4, 4]);
+    }
+
+    // How deep nesting can fail: a quote or list inside itself a
+    // thousand times makes every row's prefix a thousand bars (and the
+    // row wider than the page), or the renderer dies on the way down.
+    // Past the depth drawn, the words still show, flattened.
+    #[test]
+    fn deeply_nested_containers_flatten_and_the_words_show() {
+        let quoted = format!("{}deep words here{}", ">".repeat(500), "");
+        let rows = shown(&quoted, 80);
+        let joined = rows.concat();
+        assert!(
+            joined.replace(['▎', ' '], "").contains("deepwordshere"),
+            "the words show, flattened: {rows:?}"
+        );
+        assert!(
+            rows.iter()
+                .all(|row| unicode_width::UnicodeWidthStr::width(row.as_str()) <= 80),
+            "no row is wider than the page: {rows:?}"
+        );
+        let nested = (0..200).map(|depth| format!("{}- item{depth}\n", "  ".repeat(depth))).collect::<String>();
+        let rows = shown(&nested, 80);
+        let joined = rows.concat();
+        assert!(
+            joined.replace(' ', "").contains("item199"),
+            "the innermost item shows: {rows:?}"
+        );
+
+        // A huge cell narrows by arithmetic and still fits the page.
+        let table = format!("| A | B |\n|---|---|\n| {} | x |\n", "w".repeat(100_000));
+        let rows = shown(&table, 40);
+        assert!(
+            rows.iter()
+                .all(|row| unicode_width::UnicodeWidthStr::width(row.as_str()) <= 40),
+            "the table fits: {} rows", rows.len()
         );
     }
 }
