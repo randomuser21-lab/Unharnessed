@@ -238,6 +238,9 @@ fn main_impl(args: &[String]) -> Result<i32, String> {
         if parsed.no_session {
             conflicting_flags.push("--no-session");
         }
+        if parsed.resume.is_some() {
+            conflicting_flags.push("--unharnessed-resume");
+        }
         if !conflicting_flags.is_empty() {
             return Err(format!(
                 "--fork cannot be combined with {}",
