@@ -50,11 +50,14 @@ pub fn search_hits(docs: &[SearchDoc], query: &str, opts: Options) -> Vec<Hit> {
 
 /// A short window of `text` around the FIRST query term it holds (in query
 /// order), or its head when no term appears. Character-safe: a window never
-/// splits a character.
+/// splits a character. The search streams the text character by character
+/// (a needle-sized ring buffer), so previewing a large doc allocates no
+/// per-doc character vector; the full per-character comparison runs only at
+/// positions whose first character already matches.
 #[must_use]
 pub fn preview(text: &str, query: &str, max_chars: usize) -> String {
-    let chars: Vec<char> = text.chars().collect();
-    if chars.len() <= max_chars {
+    // Byte length bounds char count from above: cheap short-circuit.
+    if text.len() <= max_chars || text.chars().count() <= max_chars {
         return text.to_string();
     }
     // The match is located on the ORIGINAL characters, compared case-folded.
@@ -68,34 +71,55 @@ pub fn preview(text: &str, query: &str, max_chars: usize) -> String {
         if needle.len() < 2 {
             continue;
         }
-        if let Some(found) = find_folded(&chars, &needle) {
+        if let Some(found) = find_folded(text, &needle) {
             start = found.saturating_sub(max_chars / 4);
             break;
         }
     }
-    chars
-        .iter()
-        .skip(start)
+    let byte_start = text
+        .char_indices()
+        .nth(start)
+        .map_or(text.len(), |(byte, _)| byte);
+    text[byte_start..]
+        .chars()
         .take(max_chars)
         .collect::<String>()
         .trim()
         .to_string()
 }
 
-/// The first index where `needle` occurs in `haystack`, comparing characters
-/// through their lowercase form (one character at a time, so offsets cannot
-/// drift).
-fn find_folded(haystack: &[char], needle: &[char]) -> Option<usize> {
-    if needle.len() > haystack.len() {
+/// Whether two characters fold equal (one character at a time, so offsets
+/// cannot drift when a lowercase mapping expands to several characters).
+fn fold_eq(left: char, right: char) -> bool {
+    left == right || left.to_lowercase().eq(right.to_lowercase())
+}
+
+/// The first character index where `needle` occurs in `text`, comparing
+/// characters through their lowercase form. Streams `text` through a
+/// needle-sized ring: the ring's first character gates the full comparison,
+/// so the common case costs one folded comparison per character instead of
+/// a needle-length one, and no copy of `text` is ever built.
+fn find_folded(text: &str, needle: &[char]) -> Option<usize> {
+    if needle.is_empty() {
         return None;
     }
-    (0..=haystack.len() - needle.len()).find(|&at| {
-        needle.iter().enumerate().all(|(offset, wanted)| {
-            haystack[at + offset]
-                .to_lowercase()
-                .eq(wanted.to_lowercase())
-        })
-    })
+    let mut window: std::collections::VecDeque<char> = std::collections::VecDeque::new();
+    for (index, ch) in text.chars().enumerate() {
+        window.push_back(ch);
+        if window.len() > needle.len() {
+            window.pop_front();
+        }
+        if window.len() == needle.len()
+            && fold_eq(window[0], needle[0])
+            && needle
+                .iter()
+                .enumerate()
+                .all(|(offset, wanted)| fold_eq(window[offset], *wanted))
+        {
+            return Some(index + 1 - needle.len());
+        }
+    }
+    None
 }
 
 #[cfg(test)]
