@@ -1,6 +1,7 @@
 //! The kernel's panel on the right: its commands and variables, and the rail
 //! that stands for it when it is closed.
 
+use crate::acp;
 use crate::canvas::Canvas;
 use crate::connect::Spot;
 use crate::fold::Fold;
@@ -138,14 +139,19 @@ pub(super) fn panel(
     // With more rows than the panel has, its last one is kept to say how
     // many there are under it: a row never gives its place to that.
     let whole = usize::from(h - 2);
-    let rows = if lines.len() > whole {
-        whole - 1
-    } else {
-        whole
-    };
-    let most = lines.len().saturating_sub(rows);
-    let top = ui.panel_top.min(most);
-    let under = lines.len().saturating_sub(top + rows);
+    let mut rows = whole;
+    let mut most = lines.len().saturating_sub(rows);
+    let mut top = ui.panel_top.min(most);
+    let mut under = lines.len().saturating_sub(top + rows);
+    if under > 0 {
+        // The last row is kept to say how many are under it — only while
+        // there are: scrolled to the end, that row shows a line of the
+        // panel instead of standing blank under the last one.
+        rows = whole - 1;
+        most = lines.len().saturating_sub(rows);
+        top = ui.panel_top.min(most);
+        under = lines.len().saturating_sub(top + rows);
+    }
     let more = (under > 0).then(|| Line::of(glyphs(&format!("… {under} more"), Ink::faint(), 0)));
     let surface = Line::surface(RAISED, 0, usize::from(w));
     // What the kernel first has to show comes in over the empty panel's
@@ -290,7 +296,7 @@ fn job_line(
     );
     let end_w = width(&end);
     let room = inner.saturating_sub(2 + end_w);
-    let text = fit(glyphs(&label, Ink::of(INK, 0.7), 0), room);
+    let text = fit(glyphs(&acp::prose(&label), Ink::of(INK, 0.7), 0), room);
     let gap = inner.saturating_sub(2 + width(&text) + end_w);
     let at = 2 + width(&text) + gap;
     let row = joined([
@@ -307,7 +313,30 @@ fn job_line(
 }
 
 /// The cells a command's text keeps before a second port shows beside it.
-const COMMAND_ROOM: usize = 12;
+/// Four: the widest panel is 32 cells (28 inside), and two four-digit ports
+/// with the time and the stop mark already take 23 of them — a wider keep
+/// would leave the second port unshowable at every width the panel reaches.
+const COMMAND_ROOM: usize = 4;
+
+/// How long a command has run, as its row says it: while it runs, from its
+/// start; stopped, the word; ended, its own duration where the snapshot
+/// named one, else from when the panel first saw it to when it ended, as
+/// its running row counted — never a made-up second. `None` where neither
+/// is known.
+fn command_time(command: &Command, now: f64) -> Option<String> {
+    match command.phase {
+        Phase::Running => Some(took(now - command.started)),
+        Phase::Killed => Some("stopped".to_string()),
+        Phase::Ok | Phase::Ended => command
+            .duration
+            .or_else(|| {
+                command
+                    .ended
+                    .map(|ended| (ended - command.started).max(0.0))
+            })
+            .map(took),
+    }
+}
 
 /// A command: its mark, its text, its ports, its time, and while it runs
 /// what stops it. Open, its last lines under it. Answers its rows, and
@@ -326,12 +355,9 @@ fn command_lines(
         Phase::Ok => glyphs("✓", Ink::accent(), 0),
         Phase::Killed | Phase::Ended => glyphs("●", Ink::faint(), 0),
     };
-    let time = match command.phase {
-        Phase::Running => took(now - command.started),
-        Phase::Killed => "stopped".to_string(),
-        Phase::Ok | Phase::Ended => took(command.duration.unwrap_or(0.0)),
-    };
-    let time = glyphs(&format!(" {time}"), Ink::faint(), 0);
+    let time = command_time(command, now).map_or_else(Vec::new, |time| {
+        glyphs(&format!(" {time}"), Ink::faint(), 0)
+    });
     // What stops it, at the row's end.
     let kill = Spot::Kill(command.id.clone());
     let end = if running {
@@ -353,6 +379,9 @@ fn command_lines(
         for (at, port) in command.ports.iter().take(2).enumerate() {
             let chip = format!(" :{port} ");
             let taken = 2 + width(&right) + 1 + chip.chars().count() + after;
+            if taken > inner {
+                break;
+            }
             if at > 0 && inner < taken + COMMAND_ROOM {
                 break;
             }
@@ -366,7 +395,10 @@ fn command_lines(
     right.extend(time);
     right.extend(end);
     let room = inner.saturating_sub(2 + width(&right));
-    let text = fit(glyphs(&command.line, Ink::of(INK, 0.86), 0), room);
+    let text = fit(
+        glyphs(&acp::prose(&command.line), Ink::of(INK, 0.86), 0),
+        room,
+    );
     let gap = room.saturating_sub(width(&text));
     let from = 2 + width(&text) + gap;
     let mut spots: Vec<(usize, usize, Spot)> = (chips.into_iter())
@@ -405,7 +437,7 @@ fn command_lines(
             command
                 .tail
                 .iter()
-                .map(|line| glyphs(&line.text, Ink::muted(), 0)),
+                .map(|line| glyphs(&acp::prose(&line.text), Ink::muted(), 0)),
             inner,
         )
         .zip(std::iter::once(1.0).chain(fresh))
@@ -426,10 +458,13 @@ fn variable_lines(variable: &Variable, ui: &Ui, inner: usize, now: f64) -> Vec<L
     let fold = Fold::Variable(variable.key);
     let alpha = presence(now, variable.shown, variable.left);
     // Each in full where both fit; else the type keeps half the row, or what the name leaves.
-    let name = glyphs(&variable.name, Ink::of(INK, 0.86), 0);
+    let name = glyphs(&acp::prose(&variable.name), Ink::of(INK, 0.86), 0);
     let half = inner.saturating_sub(2) / 2;
     let left = inner.saturating_sub(2 + width(&name));
-    let kind = fit(glyphs(&variable.kind, Ink::faint(), 0), half.max(left));
+    let kind = fit(
+        glyphs(&acp::prose(&variable.kind), Ink::faint(), 0),
+        half.max(left),
+    );
     let room = inner.saturating_sub(width(&kind) + 2);
     let name = fit(name, room);
     let gap = inner.saturating_sub(width(&name) + width(&kind));
@@ -444,10 +479,10 @@ fn variable_lines(variable: &Variable, ui: &Ui, inner: usize, now: f64) -> Vec<L
         return vec![head];
     }
     let room = inner.saturating_sub(2);
-    let quiet = |text: &str| wrap(glyphs(text, Ink::faint(), 0), room);
+    let quiet = |text: &str| wrap(glyphs(&acp::prose(text), Ink::faint(), 0), room);
     let mut rows = match &variable.preview {
         Some(Ok(preview)) => {
-            let text = glyphs(preview.text.trim_end(), Ink::muted(), 0);
+            let text = glyphs(&acp::prose(preview.text.trim_end()), Ink::muted(), 0);
             let mut rows = if preview.code {
                 // Its rows are the kernel's; one too long for the panel goes on under itself.
                 wrap_hard(text, room)
@@ -465,9 +500,11 @@ fn variable_lines(variable: &Variable, ui: &Ui, inner: usize, now: f64) -> Vec<L
         Some(Err(why)) => quiet(why),
         // Not asked yet: what the kernel's list says of it.
         None if variable.meta.is_empty() => quiet("…"),
-        None => wrap(glyphs(&variable.meta, Ink::muted(), 0), room),
+        None => wrap(glyphs(&acp::prose(&variable.meta), Ink::muted(), 0), room),
     };
-    if rows.is_empty() {
+    // Wrapping an empty text still answers one empty row: a value of
+    // nothing is Empty, not a blank panel row.
+    if rows.is_empty() || rows.iter().all(Vec::is_empty) {
         rows = quiet("Empty");
     }
     let mut under: Vec<Line> = inset(rows, inner).collect();
@@ -475,4 +512,113 @@ fn variable_lines(variable: &Variable, ui: &Ui, inner: usize, now: f64) -> Vec<L
     let mut out = vec![head];
     out.extend(folded(under, open).into_iter().map(|row| row.faded(alpha)));
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::canvas::Canvas;
+    use crate::kernel::Preview;
+
+    fn text_of(lines: &[Line]) -> String {
+        lines
+            .iter()
+            .map(|line| line.glyphs.iter().map(|glyph| glyph.ch).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn running_kernel() -> Kernel {
+        let mut kernel = Kernel::default();
+        kernel.changed(
+            0.0,
+            &json!({
+                "commands": [{
+                    "id": "c1", "command": "run server", "status": "running",
+                    "ports": [3000, 5173]
+                }]
+            }),
+        );
+        kernel
+    }
+
+    // Failure list: the second port could never show (its keep exceeded the
+    // widest panel); an ended command with no duration of its own read as
+    // one second whatever it ran; an empty preview read as a blank row; and
+    // scrolled to the panel's end, its "more" row stood blank.
+    #[test]
+    fn both_ports_show_and_an_ended_command_counts_its_whole_run() {
+        let ui = Ui::default();
+        let kernel = running_kernel();
+        let command = &kernel.commands[0];
+        let (_, spots) = command_lines(command, &ui, 28, 1.0);
+        assert!(
+            spots.iter().any(|(_, _, spot)| spot == &Spot::Port(3000)),
+            "first port: {spots:?}"
+        );
+        assert!(
+            spots.iter().any(|(_, _, spot)| spot == &Spot::Port(5173)),
+            "second port: {spots:?}"
+        );
+
+        let mut kernel = running_kernel();
+        kernel.changed(
+            65.0,
+            &json!({
+                "commands": [{
+                    "id": "c1", "command": "run server", "status": "done",
+                    "exitCode": 0, "ports": [3000, 5173]
+                }]
+            }),
+        );
+        let (rows, _) = command_lines(&kernel.commands[0], &ui, 28, 65.0);
+        let shown = text_of(&rows);
+        assert!(shown.contains("1m 5s"), "ended row shows {shown:?}");
+    }
+
+    #[test]
+    fn an_empty_preview_says_empty() {
+        let mut kernel = Kernel::default();
+        kernel.changed(
+            0.0,
+            &json!({"variables": [{"name": "x", "type": "str", "value": ""}]}),
+        );
+        kernel.previewed(
+            "x",
+            Ok(Preview {
+                text: String::new(),
+                code: false,
+                truncated: false,
+            }),
+        );
+        let variable = &kernel.variables[0];
+        let mut ui = Ui::default();
+        ui.folds.toggle(Fold::Variable(variable.key), 0.0);
+        ui.wall = 10.0;
+        let rows = variable_lines(variable, &ui, 28, 10.0);
+        assert!(
+            text_of(&rows).contains("Empty"),
+            "rows: {:?}",
+            text_of(&rows)
+        );
+    }
+
+    #[test]
+    fn the_more_row_is_reserved_only_while_there_is_more() {
+        let mut kernel = Kernel::default();
+        let variables: Vec<_> = (0..30)
+            .map(|n| json!({"name": format!("v{n}"), "type": "int", "value": "1"}))
+            .collect();
+        kernel.changed(0.0, &json!({"variables": variables}));
+        let mut canvas = Canvas::new(32, 10);
+        let mut ui = Ui::default();
+        // 32 rows of panel (a title, a blank, thirty variables) in 8 rows.
+        let (_, _, most, _) = panel(&mut canvas, &kernel, &ui, (0, 0, 32, 10), 0.0);
+        assert_eq!(most, 32 - 7, "at the top the more row is kept");
+        ui.panel_top = usize::MAX;
+        let (_, _, most, _) = panel(&mut canvas, &kernel, &ui, (0, 0, 32, 10), 0.0);
+        assert_eq!(most, 32 - 8, "at the end every row shows a line");
+    }
 }

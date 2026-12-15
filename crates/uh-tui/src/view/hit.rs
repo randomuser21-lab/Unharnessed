@@ -79,8 +79,11 @@ impl Screen {
     #[must_use]
     pub(crate) fn field_at(&self, x: u16, y: u16) -> Option<(usize, usize)> {
         let (left, top, wide, rows) = self.field?;
-        let inside = (top..top + rows).contains(&y)
-            && (left.saturating_sub(2)..left + wide + 2).contains(&x);
+        // Counted in u32: field edges near the u16 limit must not wrap
+        // around and admit a click on the far side of the page.
+        let inside = (u32::from(top)..u32::from(top) + u32::from(rows)).contains(&u32::from(y))
+            && (u32::from(left.saturating_sub(2))..u32::from(left) + u32::from(wide) + 2)
+                .contains(&u32::from(x));
         inside.then(|| (usize::from(y - top), usize::from(x.saturating_sub(left))))
     }
 
