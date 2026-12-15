@@ -45,7 +45,8 @@ pub(crate) struct Laid {
     pub caret: (usize, usize),
 }
 
-/// Rows of at most `width` cells holding every glyph, each row with the
+/// Rows of at most `width` cells holding every glyph (one wider than
+/// `width` alone on its row), each row with the
 /// byte it starts at: broken after a line break (which stays on its row),
 /// before a word that does not fit, inside a word or a run of spaces longer
 /// than a row.
@@ -59,6 +60,16 @@ fn rows(glyphs: Vec<Glyph>, width: usize) -> Vec<(u32, Vec<Glyph>)> {
     for glyph in glyphs {
         let cells = usize::from(glyph.width);
         if cells > width {
+            // Wider than any row: it stands alone on its own row (the
+            // screen clips it) rather than vanishing, so every row starts
+            // at the glyph it shows and the caret keeps its place.
+            if !row.is_empty() {
+                done.push((start, std::mem::take(&mut row)));
+            }
+            start = glyph.src;
+            row.push(glyph);
+            used = cells;
+            word = None;
             continue;
         }
         if used + cells > width {
@@ -168,8 +179,20 @@ impl Draft {
     }
 
     /// The caret back on a cluster's edge: what is typed may join the
-    /// cluster before it (a combining mark, a joiner).
+    /// cluster before it (a combining mark, a joiner). Forward, past a
+    /// cluster the typing joined, so the caret follows what was typed.
     fn settle(&mut self) {
+        self.settle_dir(true);
+    }
+
+    /// As [`settle`](Self::settle), backward: a removal that rejoins a
+    /// cluster across the caret leaves it at that cluster's start, before
+    /// the glyph that follows, instead of skipping over the glyph.
+    fn settle_back(&mut self) {
+        self.settle_dir(false);
+    }
+
+    fn settle_dir(&mut self, forward: bool) {
         self.aim = None;
         // At the end, and before an ASCII character, the caret is already
         // on an edge: a break stands before every ASCII character (the
@@ -181,17 +204,14 @@ impl Draft {
         if next.is_none() || (next.is_some_and(|ch| ch.is_ascii()) && !at_cr) {
             return;
         }
-        // Otherwise segment from the last line break before the caret, a
-        // boundary in the whole text: one pass from there, not from byte 0.
-        let start = self.text[..self.caret]
-            .rfind('\n')
-            .map_or(0, |at| at + 1);
-        if let Some((at, _)) = self.text[start..]
-            .grapheme_indices(true)
-            .find(|(at, _)| start + *at >= self.caret)
-        {
-            self.caret = start + at;
-        }
+        // Otherwise only the cluster the caret is in matters, however long
+        // the line before it: its edges are found from its own start,
+        // never by segmenting from the line's start.
+        self.caret = if forward {
+            self.edge_after(self.caret)
+        } else {
+            self.edge_before(self.caret)
+        };
     }
 
     /// The edge before the caret, and the one after it.
@@ -209,13 +229,57 @@ impl Draft {
             .map_or(self.caret, |cluster| self.caret + cluster.len())
     }
 
+    /// The edge of the cluster at or before `pos` (`pos` itself when it is
+    /// already one): a space carrying a combining mark is one cluster, and
+    /// a word's start computed char by char can land between them.
+    fn edge_before(&self, pos: usize) -> usize {
+        let start = self.text[..pos].rfind('\n').map_or(0, |at| at + 1);
+        self.text[start..pos]
+            .grapheme_indices(true)
+            .next_back()
+            .map_or(start, |(at, _)| {
+                // The last cluster of the prefix may run past `pos` in the
+                // whole text; its start is the edge before `pos` when the
+                // cluster fills the prefix to `pos` only as a whole, and
+                // `pos` itself when the next char starts a new cluster --
+                // decided by segmenting from that cluster's start.
+                let from = start + at;
+                let whole = self.text[from..]
+                    .graphemes(true)
+                    .next()
+                    .map_or(0, |cluster| cluster.len());
+                if from + whole > pos {
+                    from
+                } else {
+                    pos
+                }
+            })
+    }
+
+    /// The edge of the cluster at or after `pos`: see [`edge_before`](Self::edge_before).
+    fn edge_after(&self, pos: usize) -> usize {
+        if pos == 0 {
+            return 0;
+        }
+        let from = self.edge_before(pos);
+        if from == pos {
+            return pos;
+        }
+        let whole = self.text[from..]
+            .graphemes(true)
+            .next()
+            .map_or(0, |cluster| cluster.len());
+        from + whole
+    }
+
     /// Where the word before the caret starts: past the spaces, then the word.
     fn word_before(&self) -> usize {
         let head = &self.text[..self.caret];
         let word = head.trim_end_matches(char::is_whitespace);
-        word.rfind(char::is_whitespace).map_or(0, |at| {
+        let at = word.rfind(char::is_whitespace).map_or(0, |at| {
             at + word[at..].chars().next().map_or(1, char::len_utf8)
-        })
+        });
+        self.edge_before(at)
     }
 
     /// Where the word after the caret ends: past the spaces, then the word.
@@ -223,13 +287,14 @@ impl Draft {
         let tail = &self.text[self.caret..];
         let word = tail.trim_start_matches(char::is_whitespace);
         let skipped = tail.len() - word.len();
-        self.caret + skipped + word.find(char::is_whitespace).unwrap_or(word.len())
+        let at = self.caret + skipped + word.find(char::is_whitespace).unwrap_or(word.len());
+        self.edge_after(at)
     }
 
     fn remove(&mut self, from: usize, to: usize) {
         self.text.replace_range(from..to, "");
         self.caret = from;
-        self.settle();
+        self.settle_back();
     }
 
     fn go(&mut self, to: usize) {
@@ -367,7 +432,11 @@ impl Draft {
         {
             return laid.clone();
         }
-        let rows = rows(glyphs(&self.text, ink, 0), width.max(2) - 1);
+        // The rows at this width, reused from `all_rows` (in the text's ink,
+        // repainted below when asked for another): a caret move or a redraw
+        // of a long draft lays out only the rows in view, never the whole
+        // text again.
+        let rows = self.all_rows(width.max(2) - 1);
         let (row, cell) = self.place(&rows);
         let last = rows.len().saturating_sub(most);
         let first = self
@@ -379,11 +448,17 @@ impl Draft {
         self.first.set(first);
         let laid = Laid {
             rows: rows
-                .into_iter()
+                .iter()
                 .skip(first)
                 .take(most)
-                .map(|(_, mut glyphs)| {
+                .map(|(_, glyphs)| {
+                    let mut glyphs = glyphs.clone();
                     glyphs.retain(|glyph| !glyph.is_break());
+                    if ink != Ink::text() {
+                        for glyph in &mut glyphs {
+                            glyph.ink = ink;
+                        }
+                    }
                     glyphs
                 })
                 .collect(),
@@ -411,7 +486,10 @@ mod tests {
     //   follow it; a mark typed after a letter leaves the caret inside their cluster;
     // - a paste loses text at its line ends (CR, CR LF), or lets an escape
     //   sequence or a control character in;
-    // - a word move stops on the spaces, or passes a line's end wrongly;
+    // - a word move stops on the spaces, or passes a line's end wrongly, or
+    //   lands inside a cluster (a space carrying a combining mark);
+    // - a removal that rejoins a cluster pushes the caret over the glyph
+    //   that follows it;
     // - home and end leave the caret's line;
     // - a row loses a character (the space it breaks at), is wider than the
     //   box, or the caret has no cell (after a full row, after a last line
@@ -506,14 +584,12 @@ mod tests {
         for wide in 1..24 {
             let laid = rows(glyphs(text, Ink::text(), 0), wide);
             let kept: usize = laid.iter().map(|(_, row)| row.len()).sum();
-            let fit = glyphs(text, Ink::text(), 0)
-                .iter()
-                .filter(|glyph| usize::from(glyph.width) <= wide)
-                .count();
-            assert_eq!(kept, fit, "a box {wide} wide lost a character");
+            let all = glyphs(text, Ink::text(), 0).len();
+            assert_eq!(kept, all, "a box {wide} wide lost a character");
             assert!(
-                laid.iter().all(|(_, row)| width(row) <= wide),
-                "a row is wider than {wide}"
+                laid.iter()
+                    .all(|(_, row)| width(row) <= wide || row.len() == 1),
+                "a row wider than {wide} holds more than one glyph"
             );
             let starts: Vec<u32> = laid.iter().map(|(start, _)| *start).collect();
             assert!(
@@ -677,5 +753,51 @@ mod tests {
         d.caret = 2;
         d.settle();
         assert_eq!(d.caret, 3);
+    }
+
+    #[test]
+    fn word_moves_land_on_cluster_edges_around_a_marked_space() {
+        // Clusters: `x`, space with its combining mark, `y`. The char-wise
+        // word start after the space is inside the second cluster.
+        let mut d = draft("x \u{301}y");
+        d.word_left();
+        assert_eq!(d.caret, 1, "{:?}", d.text()[d.caret..].to_string());
+        assert_eq!(&d.text()[d.caret..], " \u{301}y");
+        d.word_right();
+        assert_eq!(d.caret, d.text().len());
+        // Deleting a word there takes whole clusters, never half of one.
+        let mut d = draft("x \u{301}y");
+        d.word_left();
+        d.delete_word();
+        assert_eq!(d.text(), " \u{301}y");
+    }
+
+    #[test]
+    fn a_wide_glyph_in_a_tiny_box_keeps_its_row_and_the_caret() {
+        let laid = rows(glyphs("漢字", Ink::text(), 0), 1);
+        let shown: Vec<String> = laid
+            .iter()
+            .map(|(_, row)| row.iter().map(|glyph| glyph.ch).collect())
+            .collect();
+        assert_eq!(shown, ["漢", "字"]);
+        let mut d = draft("漢字");
+        let laid = d.lay(2, 5, Ink::text());
+        assert_eq!(laid.rows.len(), 2);
+        assert_eq!(laid.caret, (1, 2));
+        d.left();
+        let laid = d.lay(2, 5, Ink::text());
+        assert_eq!(laid.caret, (1, 0));
+    }
+
+    #[test]
+    fn a_removal_rejoining_a_cluster_leaves_the_caret_before_it() {
+        // Cutting the `x` between the man and the joiner makes one family
+        // cluster; the caret stays before it instead of skipping over it.
+        let mut d = draft("a👨x\u{200d}👩b");
+        let at = d.text().find('x').unwrap();
+        d.cut(at, at + 1);
+        assert_eq!(d.text(), "a👨\u{200d}👩b");
+        assert_eq!(d.caret, 1);
+        assert!(d.text()[d.caret..].starts_with('👨'));
     }
 }

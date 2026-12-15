@@ -5,6 +5,9 @@
 //! (`/new`, `/history`, ...). This file holds how they are read, which of
 //! them a message opens, what goes to the agent for a skill, and how the
 //! menu is drawn.
+use std::borrow::Cow;
+use std::collections::HashSet;
+
 use unicode_width::UnicodeWidthStr;
 
 use serde_json::Value;
@@ -13,6 +16,7 @@ use uh_types::acp::meta::{
 };
 use uh_types::acp::types::AvailableCommand;
 
+use crate::acp;
 use crate::canvas::Canvas;
 use crate::connect::Spot;
 use crate::pick::{self, Entry};
@@ -32,6 +36,13 @@ const GAP: usize = 3;
 /// The narrowest what is said of a command runs beside its name: in a
 /// narrower menu, the rows keep to the names.
 const ABOUT_LEAST: usize = 16;
+/// The most commands an update is read for, the longest a name may run to
+/// be typed, and the longest what is said of a command is kept: an update
+/// beyond these is the agent's to answer for, not the menu's to hold whole
+/// and rescan at every keystroke and frame.
+const LISTED: usize = 512;
+const NAME_CHARS: usize = 128;
+const SAID_CHARS: usize = 512;
 
 /// The agent's commands the menu offers, and what each takes after its name:
 /// what it does is the agent's own description. The session commands it does
@@ -152,8 +163,43 @@ impl Command {
 /// two lines counts as one.
 fn saying(text: Option<&str>) -> Option<String> {
     let said = clean(text?);
-    let said = said.split_whitespace().collect::<Vec<_>>().join(" ");
+    // Internal ACP tags are harness metadata, never menu text, even when
+    // copied into a description or a hint.
+    let said = acp::prose(&said);
+    let mut said = said.split_whitespace().collect::<Vec<_>>().join(" ");
+    if said.len() > SAID_CHARS {
+        let mut end = SAID_CHARS;
+        while !said.is_char_boundary(end) {
+            end -= 1;
+        }
+        said.truncate(end);
+    }
     (!said.is_empty()).then_some(said)
+}
+
+/// `text` lower-cased, borrowed when it already is: the menu matches names
+/// by the keystroke, in whatever case they were typed or listed.
+fn lower(text: &str) -> Cow<'_, str> {
+    if text.chars().any(char::is_uppercase) {
+        Cow::Owned(text.to_lowercase())
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
+/// Whether two names are the same, whatever their case.
+fn name_eq(a: &str, b: &str) -> bool {
+    if a.is_ascii() && b.is_ascii() {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        lower(a).as_ref() == lower(b).as_ref()
+    }
+}
+
+/// Whether `name` is one of the screen's own names or their other names.
+fn is_own_name(name: &str) -> bool {
+    OWN.iter()
+        .any(|own| name_eq(own.1, name) || own.2.iter().any(|other| name_eq(other, name)))
 }
 
 /// The commands an `available_commands_update` lists: the agent's
@@ -167,7 +213,10 @@ pub(crate) fn listed(update: &Value) -> Vec<Command> {
     let entries = (update.get("availableCommands").and_then(Value::as_array))
         .into_iter()
         .flatten()
+        .take(LISTED)
         .filter_map(|entry| serde_json::from_value::<AvailableCommand>(entry.clone()).ok());
+    // A name listed twice (in whatever case) is offered once, as first listed.
+    let mut seen: HashSet<String> = HashSet::new();
     let commands = (entries).filter_map(|entry| {
         let meta = (entry.meta.get(UNHARNESSED_META_NAMESPACE)).and_then(|meta| {
             serde_json::from_value::<UnharnessedCommandListMeta>(meta.clone()).ok()
@@ -178,8 +227,12 @@ pub(crate) fn listed(update: &Value) -> Vec<Command> {
             return None;
         }
         // A name is one word: what follows it is written for the command.
-        let name = clean(&entry.name);
-        if name.is_empty() || name.contains(char::is_whitespace) {
+        let name = acp::prose(&clean(&entry.name)).into_owned();
+        if name.is_empty()
+            || name.contains(char::is_whitespace)
+            || name.chars().count() > NAME_CHARS
+            || !seen.insert(lower(&name).into_owned())
+        {
             return None;
         }
         let kind = match saying((meta.as_ref()).map(|meta| meta.kind.as_str())).as_deref() {
@@ -221,8 +274,12 @@ pub(crate) fn listed(update: &Value) -> Vec<Command> {
 /// screen's.
 #[must_use]
 pub(crate) fn with_own(agent: &[Command]) -> Vec<Command> {
-    let own = |name: &str| (OWN.iter()).any(|own| own.1 == name || own.2.contains(&name));
-    let agent = agent.iter().filter(|command| !own(&command.name)).cloned();
+    // By whatever case: a prompt named `Resume` is the screen's `resume`
+    // alias here, and that name runs the screen's.
+    let agent = agent
+        .iter()
+        .filter(|command| !is_own_name(&command.name))
+        .cloned();
     let own = OWN.iter().map(|(_, name, _, about)| Command {
         name: (*name).to_string(),
         kind: Kind::Own,
@@ -267,17 +324,37 @@ pub(crate) fn offer(text: &str, commands: &[Command]) -> Option<Offer> {
         if rest.contains('/') {
             return None;
         }
-        let query = rest.to_lowercase();
+        let query = lower(rest);
         // 0 when a name starts with what is typed, 1 when one only has it further in.
         let rank = |command: &Command| {
-            let places =
-                (command.names().into_iter()).filter_map(|name| name.to_lowercase().find(&query));
+            let places = (command.names().into_iter()).filter_map(|name| {
+                // A skill's short name that is one of the screen's own is
+                // not a way to find the skill: that name runs the screen's.
+                if command.kind == Kind::Skill && name != command.name.as_str() && is_own_name(name)
+                {
+                    return None;
+                }
+                lower(name).find(query.as_ref())
+            });
             places.map(|at| usize::from(at > 0)).min()
+        };
+        // A skill typed by a short name that is whole as typed for another
+        // command (or one of the screen's own) exits the menu for that
+        // typing: the row it would sit in is that other command's, and
+        // Enter on it sends that command, not the skill.
+        let exact_alias = |command: &Command| {
+            command.kind == Kind::Skill
+                && command.name.strip_prefix(SKILL).is_some_and(|alias| {
+                    name_eq(alias, &query)
+                        && (is_own_name(alias)
+                            || commands.iter().any(|other| name_eq(&other.name, alias)))
+                })
         };
         let mut found = Vec::new();
         for kind in ORDER {
             let mut group: Vec<(usize, &Command)> = (commands.iter())
                 .filter(|command| command.kind == kind && command.offered())
+                .filter(|command| !exact_alias(command))
                 .filter_map(|command| Some((rank(command)?, command)))
                 .collect();
             group.sort_by_key(|(rank, _)| *rank);
@@ -307,15 +384,33 @@ pub(crate) fn offer(text: &str, commands: &[Command]) -> Option<Offer> {
 /// The command `name` names among `commands`, whatever its case: by its
 /// own name first, a skill's short name may be another's.
 fn named<'a>(name: &str, commands: &[&'a Command]) -> Option<&'a Command> {
-    let name = name.to_lowercase();
-    let whole = (commands.iter()).find(|command| command.name.to_lowercase() == name);
-    let other = || {
-        commands.iter().find(|command| {
-            let mut names = command.names().into_iter();
-            names.any(|known| known.to_lowercase() == name)
+    let name = lower(name);
+    let whole = (commands.iter()).find(|command| name_eq(&command.name, &name));
+    if whole.is_some() {
+        return whole.copied();
+    }
+    // One of the screen's own by its other name (`/resume`) before a
+    // skill's short name that is the same word: that word runs the screen's.
+    let own = (commands.iter()).find(|command| {
+        command.kind == Kind::Own
+            && command
+                .names()
+                .into_iter()
+                .any(|known| name_eq(known, &name))
+    });
+    if own.is_some() {
+        return own.copied();
+    }
+    commands
+        .iter()
+        .find(|command| {
+            command.names().into_iter().any(|known| {
+                known != command.name.as_str()
+                    && !(command.kind == Kind::Skill && is_own_name(known))
+                    && name_eq(known, &name)
+            })
         })
-    };
-    whole.or_else(other).copied()
+        .copied()
 }
 
 /// The message `text` as the agent takes it. The agent knows a command
@@ -374,18 +469,26 @@ impl Slash {
     /// typed whole was not waiting for the menu.
     #[must_use]
     pub(crate) fn goes(command: &Command, text: &str) -> bool {
-        let typed = text.strip_prefix('/').unwrap_or(text).to_lowercase();
-        let mut names = command.names().into_iter();
-        command.kind == Kind::Own || names.any(|name| name.to_lowercase() == typed)
+        if command.kind == Kind::Own {
+            return true;
+        }
+        let typed = text.strip_prefix('/').unwrap_or(text);
+        // A name of the screen's own, typed whole, runs the screen's on
+        // submit: another command whose short name it also is does not
+        // send as typed, it completes to its own name first.
+        if is_own_name(typed) {
+            return false;
+        }
+        command.names().into_iter().any(|name| name_eq(name, typed))
     }
 }
 
 /// A command's name as it is typed, then what it takes.
 fn head(command: &Command, lit: bool) -> Vec<Glyph> {
     let ink = if lit { Ink::text() } else { Ink::of(INK, 0.78) };
-    let mut head = glyphs(&format!("/{}", command.name), ink, 0);
+    let mut head = glyphs(&format!("/{}", acp::prose(&command.name)), ink, 0);
     if let Some(takes) = &command.takes {
-        head.extend(glyphs(&format!(" {takes}"), Ink::faint(), 0));
+        head.extend(glyphs(&format!(" {}", acp::prose(takes)), Ink::faint(), 0));
     }
     head
 }
@@ -412,13 +515,16 @@ pub(crate) fn draw(
     let (mut names, mut abouts) = (0, 0);
     for command in all.iter().filter(|command| command.offered()) {
         names = names.max(
-            1 + UnicodeWidthStr::width(command.name.as_str())
-                + command
-                    .takes
-                    .as_ref()
-                    .map_or(0, |takes| 1 + UnicodeWidthStr::width(takes.as_str())),
+            1 + UnicodeWidthStr::width(acp::prose(&command.name).as_ref())
+                + command.takes.as_ref().map_or(0, |takes| {
+                    1 + UnicodeWidthStr::width(acp::prose(takes).as_ref())
+                }),
         );
-        abouts = abouts.max(UnicodeWidthStr::width(command.about.as_str()));
+        abouts = abouts.max(UnicodeWidthStr::width(acp::prose(&command.about).as_ref()));
+        // Past the caps below nothing grows the menu.
+        if names >= NAME_MAX && abouts >= WIDE_MAX {
+            break;
+        }
     }
     let names = names.min(NAME_MAX);
     let most = usize::from(area.3).min(WIDE_MAX);
@@ -443,7 +549,7 @@ pub(crate) fn draw(
                 let pad = (names + GAP).saturating_sub(width(&row));
                 let ink = if lit { Ink::muted() } else { Ink::faint() };
                 row.extend(glyphs(&" ".repeat(pad), ink, 0));
-                row.extend(fit(glyphs(&command.about, ink, 0), beside));
+                row.extend(fit(glyphs(&acp::prose(&command.about), ink, 0), beside));
             }
             Entry {
                 glyphs: fit(row, inner),
@@ -459,7 +565,7 @@ pub(crate) fn draw(
 mod tests {
     use serde_json::json;
 
-    use super::{listed, offer, sent, with_own, Command, Kind, Slash};
+    use super::{head, listed, offer, sent, with_own, Command, Kind, Slash};
 
     // Listed before the code, how the menu can fail:
     // - a built-in skill is offered; `/compact` is not;
@@ -695,5 +801,99 @@ mod tests {
         assert!(!goes("compact", "/comp"));
         assert!(!goes("compact", "/"));
         assert!(!goes("skill:tidy", "/skill:"));
+    }
+
+    #[test]
+    fn a_tag_in_what_the_agent_says_never_reaches_the_menu() {
+        let tag = "< acp tokens=\"88\" type=\"assistant\">m00012< /acp>";
+        let update = json!({ "availableCommands": [
+            { "name": format!("{tag}tidy"), "description": format!("About {tag} tidy."),
+              "_meta": { "unharnessed": { "kind": "prompt" } },
+              "input": { "hint": format!("{tag} [text]") } },
+        ]});
+        let commands = listed(&update);
+        assert_eq!(commands.len(), 1, "{commands:?}");
+        assert_eq!(commands[0].name, "tidy");
+        assert_eq!(commands[0].about, "About tidy.");
+        assert_eq!(commands[0].takes.as_deref(), Some("[text]"));
+        // And a row drawn from a command built any other way strips it too.
+        let command = Command {
+            name: format!("{tag}tidy"),
+            kind: Kind::Skill,
+            takes: Some(format!("{tag}instructions")),
+            about: format!("About {tag} tidy."),
+        };
+        let shown: String = head(&command, true).iter().map(|glyph| glyph.ch).collect();
+        assert_eq!(shown, "/tidy instructions");
+    }
+
+    #[test]
+    fn a_skill_whose_short_name_the_screen_owns_is_found_by_its_whole_name_only() {
+        let entry = |name: &str, kind: &str| {
+            json!({ "name": name, "description": format!("About {name}."),
+                    "_meta": { "unharnessed": { "kind": kind } } })
+        };
+        let update = json!({ "availableCommands": [
+            entry("skill:new", "skill"),
+            entry("skill:resume", "skill"),
+            entry("Resume", "prompt"),
+            entry("review", "prompt"),
+            entry("skill:review", "skill"),
+        ]});
+        let commands = with_own(&listed(&update));
+        let found = |text: &str| {
+            offer(text, &commands)
+                .unwrap()
+                .found
+                .iter()
+                .map(|command| command.name.clone())
+                .collect::<Vec<_>>()
+        };
+        // The prompt named like the screen's alias, in another case, is
+        // the screen's; the skills keep their whole names.
+        assert!(!commands.iter().any(|command| command.name == "Resume"));
+        assert_eq!(found("/new"), ["new"]);
+        assert_eq!(found("/resume"), ["history"]);
+        assert_eq!(found("/skill:new"), ["skill:new"]);
+        assert_eq!(found("/review"), ["review"]);
+        assert_eq!(found("/rev"), ["review", "skill:review"]);
+        assert_eq!(sent("/resume the chat", &commands), "/resume the chat");
+        assert_eq!(sent("/skill:new tidy", &commands), "/skill:new tidy");
+        let skill = commands
+            .iter()
+            .find(|command| command.name == "skill:new")
+            .unwrap();
+        assert!(!Slash::goes(skill, "/new"));
+        assert!(Slash::goes(skill, "/skill:new"));
+    }
+
+    #[test]
+    fn a_listed_update_is_bounded_and_each_name_offered_once() {
+        let entry = |name: String, description: String| {
+            json!({ "name": name, "description": description,
+                    "_meta": { "unharnessed": { "kind": "prompt" } } })
+        };
+        let update = json!({ "availableCommands": [
+            entry("tidy".to_string(), "First.".to_string()),
+            entry("TIDY".to_string(), "Again.".to_string()),
+            entry("n".repeat(129), "Too long a name.".to_string()),
+            entry("long".to_string(), "x".repeat(600)),
+        ]});
+        let commands = listed(&update);
+        let names: Vec<&str> = commands
+            .iter()
+            .map(|command| command.name.as_str())
+            .collect();
+        assert_eq!(names, ["tidy", "long"]);
+        assert_eq!(commands[0].about, "First.");
+        assert_eq!(commands[1].about.len(), super::SAID_CHARS);
+
+        let many: Vec<serde_json::Value> = (0..600)
+            .map(|at| entry(format!("c{at}"), "x".to_string()))
+            .collect();
+        assert_eq!(
+            listed(&json!({ "availableCommands": many })).len(),
+            super::LISTED
+        );
     }
 }

@@ -6,7 +6,7 @@
 //! saved conversation without them.
 
 use std::collections::HashSet;
-use std::path::{Component, Path, PathBuf, MAIN_SEPARATOR_STR};
+use std::path::{Path, PathBuf, MAIN_SEPARATOR_STR};
 
 use url::Url;
 
@@ -39,14 +39,35 @@ pub(crate) fn mentions(text: &str, known: impl Fn(&str) -> bool) -> Vec<Mention>
         opens = false;
         let rest = &text[at + 1..];
         if let Some(quoted) = rest.strip_prefix('"') {
-            // Up to the quote that closes it, on the same line.
-            let closed = quoted.find(['"', '\n']).filter(|end| *end > 0);
-            match closed.filter(|end| quoted[*end..].starts_with('"')) {
+            // Up to the quote that closes it, on the same line. A backslash
+            // before a quote or a backslash is that character: `written`
+            // escapes both, so a path holding either comes back whole.
+            let mut path = String::new();
+            let mut close = None;
+            let mut end = 0;
+            while end < quoted.len() {
+                let ch = quoted[end..].chars().next().unwrap();
+                match ch {
+                    '"' => {
+                        close = Some(end);
+                        break;
+                    }
+                    '\n' => break,
+                    '\\' if quoted[end + 1..].starts_with(['"', '\\']) => {
+                        let next = quoted[end + 1..].chars().next().unwrap();
+                        path.push(next);
+                        end += 1 + next.len_utf8();
+                    }
+                    ch => {
+                        path.push(ch);
+                        end += ch.len_utf8();
+                    }
+                }
+            }
+            match close.filter(|_| !path.is_empty()) {
                 Some(end) => {
-                    let path = &quoted[..end];
-                    let stop = at + path.len() + 3;
-                    if known(path) {
-                        let path = path.to_string();
+                    let stop = at + end + 3;
+                    if known(&path) {
                         found.push(Mention {
                             start: at,
                             end: stop,
@@ -59,13 +80,26 @@ pub(crate) fn mentions(text: &str, known: impl Fn(&str) -> bool) -> Vec<Mention>
             }
             continue;
         }
-        let raw = rest
-            .find(|ch: char| ch.is_whitespace() || ch == '"')
+        // Up to the next space, quotes included: a path holding a quote
+        // (`@a"b.rs`, typed as it stands) is that whole word when the
+        // folder has it. Otherwise the word ends at its first quote, as
+        // a quote that closes a word in prose ends it (`"@a.rs"`).
+        let whole = rest
+            .find(char::is_whitespace)
             .map_or(rest, |end| &rest[..end]);
-        let path = if known(raw) {
-            raw
+        let trimmed = whole.trim_end_matches(TRAILING);
+        let (path, consumed) = if known(whole) {
+            (whole, whole.len())
+        } else if known(trimmed) {
+            (trimmed, whole.len())
         } else {
-            raw.trim_end_matches(TRAILING)
+            let raw = whole.find('"').map_or(whole, |end| &whole[..end]);
+            let path = if known(raw) {
+                raw
+            } else {
+                raw.trim_end_matches(TRAILING)
+            };
+            (path, raw.len())
         };
         if !path.is_empty() && known(path) {
             found.push(Mention {
@@ -74,7 +108,7 @@ pub(crate) fn mentions(text: &str, known: impl Fn(&str) -> bool) -> Vec<Mention>
                 path: path.to_string(),
             });
         }
-        at += 1 + raw.len();
+        at += 1 + consumed;
     }
     found
 }
@@ -82,8 +116,11 @@ pub(crate) fn mentions(text: &str, known: impl Fn(&str) -> bool) -> Vec<Mention>
 /// How `path` is written after its `@`.
 #[must_use]
 pub(crate) fn written(path: &str) -> String {
-    if path.contains(char::is_whitespace) {
-        format!("@\"{path}\"")
+    if path.contains(char::is_whitespace) || path.contains('"') {
+        // Escaped so `mentions` reads the path back whole: a quote in it
+        // would otherwise close the quoted path at the wrong place.
+        let escaped = path.replace('\\', "\\\\").replace('"', "\\\"");
+        format!("@\"{escaped}\"")
     } else {
         format!("@{path}")
     }
@@ -245,21 +282,6 @@ pub(crate) fn name_of(path: &str) -> &str {
     inner.rfind('/').map_or(path, |at| &path[at + 1..])
 }
 
-/// `path` under `folder`, its `.` and `..` resolved as they are written.
-fn resolved(folder: &Path, path: &str) -> PathBuf {
-    let mut out = PathBuf::new();
-    for part in folder.join(path).components() {
-        match part {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            part => out.push(part),
-        }
-    }
-    out
-}
-
 /// `path` under `folder` as the filesystem sees it, when it is in
 /// `folder`: both sides canonicalized, so a symlink inside the folder
 /// pointing out of it (a linked directory, a linked file) names nothing
@@ -267,7 +289,10 @@ fn resolved(folder: &Path, path: &str) -> PathBuf {
 /// what does not exist, and for the folder itself.
 fn inside(folder: &Path, path: &str) -> Option<PathBuf> {
     let here = folder.canonicalize().ok()?;
-    let full = resolved(folder, path).canonicalize().ok()?;
+    // The path as written, canonicalized as the filesystem resolves it:
+    // a `..` after a symlinked directory walks out of the target, not out
+    // of the folder as written, so no `..` is folded away before this.
+    let full = folder.join(path).canonicalize().ok()?;
     (full != here && full.starts_with(&here)).then_some(full)
 }
 
@@ -314,11 +339,46 @@ pub(crate) fn without_links(text: &str) -> &str {
     if linked.is_empty() {
         return text;
     }
+    // A written path and the linked file it was linked from, component by
+    // component: `./c.rs`, `src/../c.rs` and `src//a.rs` name the same files
+    // as `c.rs` and `src/a.rs`, and the canonical link ends with those
+    // components even though it never ends with the path as written.
     let names = |path: &str, file: &Option<String>| {
-        let inner = path.trim_end_matches('/').replace('/', MAIN_SEPARATOR_STR);
-        (file.as_deref()).is_some_and(|file| {
-            file == path || file.ends_with(&format!("{MAIN_SEPARATOR_STR}{inner}"))
-        })
+        let Some(file) = file.as_deref() else {
+            return false;
+        };
+        if file == path {
+            return true;
+        }
+        let written: Vec<&str> = {
+            let mut parts: Vec<&str> = Vec::new();
+            for part in path
+                .split('/')
+                .flat_map(|part| part.split(MAIN_SEPARATOR_STR))
+            {
+                match part {
+                    "" | "." => {}
+                    ".." => {
+                        if matches!(parts.last(), Some(last) if *last != "..") {
+                            parts.pop();
+                        } else {
+                            parts.push(part);
+                        }
+                    }
+                    part => parts.push(part),
+                }
+            }
+            parts
+        };
+        if written.is_empty() {
+            return false;
+        }
+        let linked: Vec<&str> = file
+            .split('/')
+            .flat_map(|part| part.split(MAIN_SEPARATOR_STR))
+            .filter(|part| !part.is_empty())
+            .collect();
+        linked.len() >= written.len() && linked[linked.len() - written.len()..] == written[..]
     };
     let found = mentions(body, |path| linked.iter().any(|file| names(path, file)));
     let accounted =
@@ -556,5 +616,63 @@ mod tests {
             got.iter().all(|(address, _)| !address.contains("outside")),
             "no link leaves the folder: {got:?}"
         );
+    }
+
+    #[test]
+    fn a_prompt_comes_back_without_links_of_paths_written_with_dots() {
+        for (written_path, linked) in [
+            ("./c.rs", "file:///w/c.rs"),
+            ("src/../c.rs", "file:///w/c.rs"),
+            ("src//a.rs", "file:///w/src/a.rs"),
+            ("./src/a.rs", "file:///w/src/a.rs"),
+            ("src/./a.rs", "file:///w/src/a.rs"),
+        ] {
+            let text = format!("@{written_path}\n{linked}");
+            assert_eq!(without_links(&text), format!("@{written_path}"), "{text:?}");
+        }
+        let other = "@./c.rs\nfile:///w/other.rs";
+        assert_eq!(without_links(other), other);
+    }
+
+    #[test]
+    fn a_path_with_a_quote_comes_back_whole() {
+        assert_eq!(written("a\"b.rs"), "@\"a\\\"b.rs\"");
+        assert_eq!(
+            found(&written("a\"b.rs"), &["a\"b.rs"]),
+            [pair("@\"a\\\"b.rs\"", "a\"b.rs")]
+        );
+        assert_eq!(
+            found("@a\"b.rs", &["a\"b.rs"]),
+            [pair("@a\"b.rs", "a\"b.rs")]
+        );
+        // A quote closing the word in prose still ends the path there.
+        assert_eq!(found("@a.rs\" then", &["a.rs"]), [pair("@a.rs", "a.rs")]);
+        let spaced = "a \"b.rs";
+        assert_eq!(
+            found(&written(spaced), &[spaced]),
+            [pair(&written(spaced), spaced)]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_parent_after_a_linked_directory_is_not_folded_into_the_folder() {
+        use std::os::unix::fs::symlink;
+
+        let root = std::env::temp_dir().join(format!("uh-tui-dotdot-{}", std::process::id()));
+        let (folder, outside) = (root.join("work"), root.join("outside"));
+        std::fs::create_dir_all(folder.join("sub")).unwrap();
+        std::fs::create_dir_all(outside.join("sub")).unwrap();
+        std::fs::write(folder.join("secret.rs"), "").unwrap();
+        std::fs::write(outside.join("secret.rs"), "").unwrap();
+        symlink(outside.join("sub"), folder.join("linkdir")).unwrap();
+
+        let got = links(&folder, "@linkdir/../secret.rs @secret.rs");
+        let names: Vec<&str> = got.iter().map(|(_, name)| name.as_str()).collect();
+        std::fs::remove_dir_all(&root).unwrap();
+        // `@linkdir/../secret.rs` is the outside file as the filesystem
+        // resolves it, not the folder's own `secret.rs` of that name.
+        assert_eq!(names, ["secret.rs"], "{got:?}");
+        assert!(!got[0].0.contains("outside"), "{}", got[0].0);
     }
 }

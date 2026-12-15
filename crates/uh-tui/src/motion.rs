@@ -10,6 +10,11 @@ fn soft(p: f64) -> f64 {
 /// How far a move of `span` seconds started at `from` has come, eased.
 #[must_use]
 pub(crate) fn progress(now: f64, from: f64, span: f64) -> f64 {
+    // A span of nothing (or less) is a move already come or still to
+    // come, never 0/0: no NaN into an alpha.
+    if span <= 0.0 {
+        return if now >= from { 1.0 } else { 0.0 };
+    }
     soft((now - from) / span)
 }
 
@@ -99,5 +104,22 @@ impl Wave {
     #[must_use]
     pub(crate) fn last(&self) -> Option<f64> {
         self.last
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::progress;
+
+    #[test]
+    fn a_move_of_no_span_is_done_at_its_start_and_not_before() {
+        assert_eq!(progress(2.0, 3.0, 0.0), 0.0);
+        assert_eq!(progress(3.0, 3.0, 0.0), 1.0);
+        assert_eq!(progress(4.0, 3.0, 0.0), 1.0);
+        assert_eq!(progress(3.0, 3.0, -1.0), 1.0);
+        assert!(progress(3.0, 3.0, 0.0).is_finite());
+        // An ordinary span is unchanged.
+        assert_eq!(progress(3.0, 3.0, 2.0), 0.0);
+        assert_eq!(progress(5.0, 3.0, 2.0), 1.0);
     }
 }
