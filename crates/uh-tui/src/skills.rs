@@ -120,12 +120,21 @@ struct Trouble {
 }
 
 /// A text field, made safe for the screen; nothing when the agent wrote
-/// something that is not a string.
+/// something that is not a string. Display text only: harness tags are
+/// stripped with the controls and escapes.
 fn said(given: &Given<String>) -> Option<String> {
-    given
-        .0
-        .as_deref()
-        .map(|text| crate::text::one_line(&crate::text::clean(text)))
+    given.0.as_deref().map(|text| {
+        let text = crate::text::clean(text);
+        let text = crate::acp::prose(&text);
+        crate::text::one_line(&text)
+    })
+}
+
+/// A field as the agent wrote it, untouched: paths round-trip to
+/// `skills/set` by their file, so collapsing their spaces or tabs here
+/// would name another file. The screen cleans a path when it draws it.
+fn raw(given: &Given<String>) -> Option<String> {
+    given.0.clone()
 }
 
 /// The answer as the screen reads it: `None` when it is not a list of
@@ -139,7 +148,7 @@ fn view(result: &Value) -> Option<View> {
             Some(Skill {
                 name: said(&skill.name).filter(|name| !name.is_empty())?,
                 description: said(&skill.description).unwrap_or_default(),
-                path: said(&skill.path).filter(|path| !path.is_empty())?,
+                path: raw(&skill.path).filter(|path| !path.is_empty())?,
                 source: said(&skill.source).unwrap_or_default(),
                 enabled: skill.enabled.0?,
                 active: skill.active.0?,
@@ -152,13 +161,13 @@ fn view(result: &Value) -> Option<View> {
             let trouble = problem.0?;
             Some(Problem {
                 message: said(&trouble.message)?,
-                path: said(&trouble.path).filter(|path| !path.is_empty()),
+                path: raw(&trouble.path).filter(|path| !path.is_empty()),
             })
         })
         .collect();
     let folders = (answer.folders.0.unwrap_or_default())
         .into_iter()
-        .filter_map(|folder| said(&folder))
+        .filter_map(|folder| raw(&folder))
         .filter(|folder| !folder.is_empty())
         .collect();
     Some(View {
@@ -194,6 +203,10 @@ impl Skills {
             if let Some(read) = read {
                 self.view = Some(read);
                 self.unread = None;
+            } else {
+                // Taken, but unreadable: the old view stands unproven, and
+                // the screen must say so rather than show it as current.
+                self.unread = Some("The agent's skills could not be read.".to_string());
             }
         }
         Some(refused)
@@ -354,5 +367,42 @@ mod tests {
         // A read's answer is not a toggle's.
         assert!(skills.sent(4, LIST, &json!({})));
         assert_eq!(skills.wrote(4, &took), None);
+    }
+
+    // How a path or a toggle can be read wrong: a path's double space
+    // collapsed by one-line making (naming another file); a harness tag
+    // in what is shown reaching the screen; a toggle answered with no
+    // result taken as accepted, the old row standing as new truth.
+    #[test]
+    fn paths_round_trip_and_an_unread_toggle_is_said() {
+        let tag = "<acp tokens=\"1\" type=\"assistant\">m00001</acp>";
+        let read = view(&json!({
+            "skills": [{
+                "name": format!("{tag}tidy"),
+                "description": "About tidy.",
+                "path": "/skills/a  b/SKILL.md",
+                "source": "user",
+                "enabled": true,
+                "active": true,
+            }],
+            "folders": ["/fold  er"],
+        }))
+        .expect("a list of skills");
+        assert_eq!(read.skills[0].name, "tidy");
+        assert_eq!(read.skills[0].path, "/skills/a  b/SKILL.md");
+        assert_eq!(read.folders, ["/fold  er"]);
+
+        let mut skills = Skills::default();
+        skills.view = Some(read);
+        assert!(skills.sent(1, SET, &json!({ "path": "/skills/a  b/SKILL.md", "enabled": false })));
+        assert_eq!(skills.wrote(1, &json!({ "id": 1 })), Some(true));
+        assert!(skills
+            .asked
+            .refused
+            .contains_key("/skills/a  b/SKILL.md"));
+        assert!(
+            skills.view.as_ref().unwrap().skills[0].enabled,
+            "no flip on an unread answer"
+        );
     }
 }

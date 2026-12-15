@@ -22,9 +22,11 @@ impl Session {
         if !ui.skills {
             return;
         }
+        self.chat.skills.cursor.opened();
         if self.agent.is_some() {
             self.read_skills();
         } else {
+            self.chat.skills.asked.forget_pending();
             self.chat.skills.unread = Some(
                 "The agent is gone: its skills cannot be read, nor turned on or off.".to_string(),
             );
@@ -53,7 +55,25 @@ impl Session {
             KeyCode::Up | KeyCode::Down => {
                 let by = if key.code == KeyCode::Up { -1 } else { 1 };
                 let rows = self.skill_rows();
-                self.chat.skills.cursor.step(by, &rows, |row| &row.path);
+                let on = (self.chat.skills.cursor.on(&rows, |row| &row.path))
+                    .map(|row| row.path.clone());
+                if by < 0
+                    && on.is_some()
+                    && rows.first().is_some_and(|first| Some(&first.path) == on.as_ref())
+                {
+                    // Already on the first skill: back to the top of the
+                    // panel, where what keeps a skill from loading stands.
+                    self.chat.skills.cursor.show(0);
+                } else {
+                    if by > 0 {
+                        // The screen already lights a row before any arrow:
+                        // establish it, so the first Down reaches the next.
+                        if let Some(on) = on {
+                            self.chat.skills.cursor.chosen = Some(on);
+                        }
+                    }
+                    self.chat.skills.cursor.step(by, &rows, |row| &row.path);
+                }
             }
             KeyCode::Char(' ') => {
                 let rows = self.skill_rows();
@@ -72,6 +92,11 @@ impl Session {
     /// arrows are on, and the skill is turned on or off — through the agent,
     /// which answers with the list as it now is.
     pub(super) fn act_skill(&mut self, path: &str) {
+        // A view the agent has not confirmed since (a failed re-read, the
+        // agent gone) is stale: it is shown as such, and not toggled on.
+        if self.chat.skills.unread.is_some() {
+            return;
+        }
         let Some(row) = (self.skill_rows().into_iter()).find(|row| row.path == path) else {
             return;
         };
