@@ -42,8 +42,10 @@ pub(crate) struct View {
 
 /// What a request we sent was.
 enum Sent {
-    /// A read of the whole view.
-    Read,
+    /// A read of the whole view, the `reads` count when it was sent: only
+    /// the newest read may land, so an older answer arriving last cannot
+    /// overwrite a fresher view.
+    Read(u64),
     /// The write of that key.
     Wrote(String),
 }
@@ -57,6 +59,8 @@ pub(crate) struct Asked {
     pub refused: HashMap<String, String>,
     /// The requests we sent that are ours, until their answer comes.
     ids: HashMap<i64, Sent>,
+    /// How many requests were sent: the newest read's generation.
+    reads: u64,
 }
 
 impl Asked {
@@ -70,9 +74,13 @@ impl Asked {
         (read, write, key): (&str, &str, &str),
         params: &Value,
     ) -> bool {
+        // Every send (read or write) makes every earlier read stale: a
+        // write's answer is newer truth than a list asked before it.
         let sent = if method == read {
-            Sent::Read
+            self.reads = self.reads.saturating_add(1);
+            Sent::Read(self.reads)
         } else if method == write {
+            self.reads = self.reads.saturating_add(1);
             let key = (params.get(key).and_then(Value::as_str)).unwrap_or_default();
             Sent::Wrote(key.to_string())
         } else {
@@ -80,6 +88,13 @@ impl Asked {
         };
         self.ids.insert(id, sent);
         true
+    }
+
+    /// Forget every request still unanswered: the agent is gone, or the
+    /// session another one, so no answer can land for them. Refusals stand
+    /// until their key is written again.
+    pub(crate) fn forget_pending(&mut self) {
+        self.ids.clear();
     }
 
     /// The answer to a read: `None` when the request was not one of ours,
@@ -94,10 +109,21 @@ impl Asked {
         read: fn(&Value) -> Option<T>,
         view: &mut Option<T>,
     ) -> Option<bool> {
-        if !matches!(self.ids.get(&id), Some(Sent::Read)) {
-            return None;
-        }
+        let generation = match self.ids.get(&id) {
+            Some(Sent::Read(generation)) => *generation,
+            _ => return None,
+        };
         self.ids.remove(&id);
+        // A read superseded by a newer send lands nowhere: it neither
+        // overwrites the view nor clears an unread set since. Whether a
+        // view stands at all is what it reports.
+        if generation != self.reads {
+            return Some(view.is_some());
+        }
+        // An error frame is not a view, whatever else it carries.
+        if frame.get("error").is_some() {
+            return Some(false);
+        }
         let read = read(frame.get("result").unwrap_or(&Value::Null));
         let parsed = read.is_some();
         if let Some(read) = read {
@@ -125,8 +151,22 @@ impl Asked {
                 .insert(key, crate::json::why(frame, "the agent did not say why"));
             return Some((true, None));
         }
-        self.refused.remove(&key);
-        Some((false, frame.get("result").and_then(read)))
+        // Accepted only with a readable answer: a frame with no result, or
+        // one the reader cannot read, refuses as much as an error does —
+        // taken as accepted, the old view would stand as the new truth.
+        match frame.get("result").and_then(read) {
+            Some(read) => {
+                self.refused.remove(&key);
+                Some((false, Some(read)))
+            }
+            None => {
+                self.refused.insert(
+                    key,
+                    crate::json::why(frame, "the agent's answer could not be read"),
+                );
+                Some((true, None))
+            }
+        }
     }
 }
 
@@ -178,14 +218,26 @@ fn view(result: &Value) -> Option<View> {
             .filter_map(|entry| entry.0)
             .collect()
     };
+    // Every listed failure is kept, whole or ragged: a file that could not
+    // be read must say so, never vanish into the defaults like a fresh
+    // install. A missing scope or message reads as unknown.
     let errors = (answer.errors.0.unwrap_or_default())
         .into_iter()
-        .filter_map(|error| {
-            let error = error.0?;
-            Some(LoadError {
-                scope: error.scope.0?,
-                message: crate::text::clean(error.message.0.as_deref()?),
-            })
+        .map(|error| {
+            let error = error.0;
+            let scope = error
+                .as_ref()
+                .and_then(|error| error.scope.0.as_deref())
+                .map(crate::text::clean)
+                .filter(|scope| !scope.is_empty())
+                .unwrap_or_else(|| "unknown".to_string());
+            let message = error
+                .as_ref()
+                .and_then(|error| error.message.0.as_deref())
+                .map(crate::text::clean)
+                .filter(|message| !message.is_empty())
+                .unwrap_or_else(|| "the file could not be read".to_string());
+            LoadError { scope, message }
         })
         .collect();
     Some(View {
@@ -212,6 +264,14 @@ impl Settings {
     /// `key` is `true`, in the file or by default.
     #[must_use]
     pub(crate) fn on(&self, key: &str) -> bool {
+        // Until the agent has answered, images are blocked: a
+        // `images.blockImages: true` in the file must not be bypassed in
+        // the startup window before its answer lands. (The other image
+        // key, `images.autoResize`, defaults to true and its caller
+        // already treats the wait as on.)
+        if self.view.is_none() && key == "images.blockImages" {
+            return true;
+        }
         self.value(key) == &Value::Bool(true)
     }
 
@@ -225,7 +285,27 @@ impl Settings {
     /// `Some(false)` when it was and could not be read.
     pub(crate) fn answered(&mut self, id: i64, frame: &Value) -> Option<bool> {
         let read = self.asked.answered(id, frame, view, &mut self.view)?;
-        self.unread = (!read).then(|| "The agent's settings could not be read.".to_string());
+        self.unread = if !read {
+            Some("The agent's settings could not be read.".to_string())
+        } else {
+            // Read, but a file broke: the error travels as the unread
+            // reason instead of standing only in the view, unread.
+            self.view
+                .as_ref()
+                .filter(|view| !view.errors.is_empty())
+                .map(|view| {
+                    let listed: Vec<String> = view
+                        .errors
+                        .iter()
+                        .map(|error| format!("{}: {}", error.scope, error.message))
+                        .collect();
+                    crate::acp::prose(&format!(
+                        "A settings file could not be read: {}",
+                        listed.join("; ")
+                    ))
+                    .into_owned()
+                })
+        };
         Some(read)
     }
 }
@@ -255,7 +335,10 @@ impl Cursor {
         rows.get(at)
     }
 
-    /// The arrows: the chosen row moves `by` rows through `rows`.
+    /// The arrows: the chosen row moves `by` rows through `rows`. With no
+    /// row chosen (or a stale choice), Down establishes the first row the
+    /// screen already lights, and Up the last: there is no row above the
+    /// first to land on.
     pub(crate) fn step<T>(&mut self, by: isize, rows: &[T], key: impl Fn(&T) -> &str) {
         let last = rows.len().saturating_sub(1);
         let at = match rows
@@ -263,10 +346,19 @@ impl Cursor {
             .position(|row| Some(key(row)) == self.chosen.as_deref())
         {
             Some(at) => at.saturating_add_signed(by).min(last),
+            None if by < 0 => last,
             None => 0,
         };
         self.chosen = rows.get(at).map(|row| key(row).to_string());
         self.reveal.set(true);
+    }
+
+    /// A page (re)opens on its first rows: the window goes to the top and
+    /// no arrow's reveal is pending, though the chosen row is kept and
+    /// lights again at the first arrow.
+    pub(crate) fn opened(&mut self) {
+        self.top.set(0);
+        self.reveal.set(false);
     }
 
     /// The screen's first row in view moves to `to`.
@@ -355,5 +447,99 @@ mod tests {
             settings.view.unwrap().restart,
             ["compaction.enabled", "cost"]
         );
+    }
+
+    // How an answer can be read wrong, listed before the code: an error
+    // frame carrying a result read as a view; an older read landing after
+    // a newer one overwriting it and clearing its unread; a load error
+    // missing its scope or message vanishing like a fresh install; a
+    // write answered with no result read as accepted; images allowed
+    // before the first answer; Up from no chosen row landing on the first
+    // instead of the last.
+    #[test]
+    fn wrong_answers_do_not_land_as_views() {
+        // blockImages is blocked until the agent has answered.
+        let mut settings = Settings::default();
+        assert!(settings.on("images.blockImages"));
+        assert!(settings.sent(1, GET, &json!({})));
+        assert!(settings.sent(2, GET, &json!({})));
+        let fresh = told(&json!({ "images.blockImages": false }));
+        let mut fresh = fresh;
+        fresh["id"] = json!(2);
+        assert_eq!(settings.answered(2, &fresh), Some(true));
+        assert!(!settings.on("images.blockImages"));
+        // The older read arriving last lands nowhere.
+        let mut stale = told(&json!({ "images.blockImages": true }));
+        stale["id"] = json!(1);
+        assert_eq!(settings.answered(1, &stale), Some(true));
+        assert!(
+            !settings.on("images.blockImages"),
+            "the older read must not overwrite the newer"
+        );
+
+        // An error frame with a result is a failure, not a view.
+        let mut settings = Settings::default();
+        assert!(settings.sent(1, GET, &json!({})));
+        let mut frame = told(&json!({}));
+        frame["error"] = json!({ "message": "no" });
+        assert_eq!(settings.answered(1, &frame), Some(false));
+        assert!(settings.view.is_none());
+        assert!(settings.unread.is_some());
+
+        // A ragged load error is kept, and said as the unread reason.
+        let mut settings = Settings::default();
+        assert!(settings.sent(1, GET, &json!({})));
+        let answer = json!({ "id": 1, "result": {
+            "values": {}, "defaults": {},
+            "errors": [{ "message": "at line 1" }, { "scope": "project" }, 7],
+        } });
+        assert_eq!(settings.answered(1, &answer), Some(true));
+        let kept = settings.view.as_ref().expect("the view is read");
+        assert_eq!(
+            kept.errors,
+            [
+                LoadError {
+                    scope: "unknown".to_string(),
+                    message: "at line 1".to_string(),
+                },
+                LoadError {
+                    scope: "project".to_string(),
+                    message: "the file could not be read".to_string(),
+                },
+                LoadError {
+                    scope: "unknown".to_string(),
+                    message: "the file could not be read".to_string(),
+                },
+            ]
+        );
+        let unread = settings.unread.as_deref().unwrap_or_default();
+        assert!(unread.contains("at line 1"), "{unread}");
+
+        // A write answered with no result is refused, not accepted.
+        let mut asked = Asked::default();
+        assert!(asked.sent(
+            5,
+            "m/set",
+            ("m/get", "m/set", "key"),
+            &json!({ "key": "k" })
+        ));
+        let (refused, read) = asked
+            .wrote(5, &json!({ "id": 5 }), view)
+            .expect("ours");
+        assert!(refused);
+        assert!(read.is_none());
+        assert!(asked.refused.contains_key("k"));
+
+        // Up from no chosen row goes to the last; Down establishes the first.
+        let rows = ["a", "b", "c"];
+        let mut cursor = Cursor::default();
+        cursor.step(-1, &rows, |row: &&str| *row);
+        assert_eq!(cursor.chosen.as_deref(), Some("c"));
+        let mut cursor = Cursor::default();
+        cursor.step(1, &rows, |row: &&str| *row);
+        assert_eq!(cursor.chosen.as_deref(), Some("a"));
+        cursor.chosen = Some("gone".to_string());
+        cursor.step(-1, &rows, |row: &&str| *row);
+        assert_eq!(cursor.chosen.as_deref(), Some("c"));
     }
 }
