@@ -2,6 +2,12 @@
 //! to the one before, Down to the one after, and past the last what was
 //! being written comes back.
 
+/// The most messages kept to bring back, and the most they hold between
+/// them in bytes: past either, the oldest is let go. A conversation
+/// replayed into the box, and a long one written in it, are bounded alike.
+const MOST: usize = 100;
+const MOST_BYTES: usize = 1024 * 1024;
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Past {
     sent: Vec<String>,
@@ -13,10 +19,21 @@ pub(crate) struct Past {
 
 impl Past {
     /// `message` was sent: it is the newest, unless the newest is the same.
+    /// As it was sent, whole: what is brought back is what was written,
+    /// to be sent again or changed first.
     pub(crate) fn keep(&mut self, message: &str) {
         self.leave();
-        if !message.is_empty() && self.sent.last().map(String::as_str) != Some(message) {
-            self.sent.push(message.to_string());
+        if message.is_empty() || self.sent.last().map(String::as_str) == Some(message) {
+            return;
+        }
+        self.sent.push(message.to_string());
+        // The oldest go first, until both bounds hold again; a message
+        // past the bytes bound on its own (none a message box holds is)
+        // is let go with them rather than held unbounded.
+        let mut held: usize = (self.sent.iter()).map(String::len).sum();
+        while self.sent.len() > MOST || held > MOST_BYTES {
+            let gone = self.sent.remove(0);
+            held -= gone.len();
         }
     }
 
@@ -66,7 +83,7 @@ impl Past {
 
 #[cfg(test)]
 mod tests {
-    use super::Past;
+    use super::{Past, MOST, MOST_BYTES};
 
     // Listed before the code, how the way back through the messages can fail:
     // - Up with nothing sent yet changes what is written;
@@ -107,5 +124,31 @@ mod tests {
         assert_eq!(past.older("two"), Some("one"));
         assert_eq!(past.newer().as_deref(), Some("two"));
         assert_eq!(past.newer().as_deref(), Some("two, changed"));
+    }
+    // How the kept messages could grow without bound: a long conversation
+    // written, or a longer one replayed into the box, held whole forever;
+    // the oldest kept past the bound, or the newest let go with them.
+    #[test]
+    fn the_oldest_are_let_go_past_the_most_kept_or_the_most_they_hold() {
+        let mut past = Past::default();
+        for at in 0..150 {
+            past.keep(&format!("message {at}"));
+        }
+        let mut brought = Vec::new();
+        let mut shown: Option<String> = past.older("").map(str::to_string);
+        while let Some(message) = shown {
+            brought.push(message.clone());
+            shown = past.older(&message).map(str::to_string);
+        }
+        assert_eq!(brought.len(), MOST);
+        assert_eq!(brought[0], "message 149");
+        assert_eq!(brought[MOST - 1], "message 50");
+
+        let mut past = Past::default();
+        past.keep(&"a".repeat(MOST_BYTES / 2 + 1));
+        past.keep(&"b".repeat(MOST_BYTES / 2 + 1));
+        // Together past the bytes bound: the first is let go, the newest kept.
+        assert_eq!(past.older("").map(str::len), Some(MOST_BYTES / 2 + 1));
+        assert_eq!(past.older(""), None);
     }
 }
