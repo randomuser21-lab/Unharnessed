@@ -997,6 +997,32 @@ mod tests {
         ));
     }
 
+    // A frame naming another session than the one held makes no turn
+    // here; one naming the held session lands as usual.
+    #[test]
+    fn a_frame_of_another_session_makes_no_turn_here() {
+        let mut chat = Chat::default();
+        chat.session = Some("s-new".to_string());
+        chat.turns.push(Turn::new(0.0, TurnState::Running));
+        chat.ids.insert(1, 0);
+        chat.live = Some(0);
+        let frame = |session: &str, seq: u64| {
+            json!({
+                "method": "session/update",
+                "params": { "sessionId": session, "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "messageId": "a1",
+                    "content": { "type": "text", "text": "words" },
+                    "_meta": { "unharnessed": { "promptTurnId": 1, "eventSequence": seq } },
+                } },
+            })
+        };
+        chat.received(0.0, &frame("s-old", 1));
+        assert!(chat.turns[0].items.is_empty(), "a stale session's frame is dropped");
+        chat.received(1.0, &frame("s-new", 2));
+        assert_eq!(chat.turns[0].items.len(), 1);
+    }
+
     // A side question dismissed while its start was in flight opens no
     // turn when the start arrives: its answer must not pour into the
     // main transcript promptless.

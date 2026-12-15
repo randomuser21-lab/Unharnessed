@@ -211,7 +211,18 @@ impl Chat {
         match wire::field(frame, "method") {
             Some(wire::SESSION_UPDATE) => {
                 if let Some(update) = params.get("update") {
-                    self.update(now, update);
+                    // A frame of a session this screen no longer holds
+                    // (stale after `anew` and a new session opened) makes
+                    // no turn here: once the held session is known, a
+                    // different `sessionId` on the frame is not ours.
+                    // Before it is known (a load replaying) all are read.
+                    let stale = matches!(
+                        (self.session.as_deref(), wire::field(params, "sessionId")),
+                        (Some(held), Some(frame)) if held != frame
+                    );
+                    if !stale {
+                        self.update(now, update);
+                    }
                 }
             }
             Some(wire::KERNEL_CHANGED) => {
