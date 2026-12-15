@@ -16,39 +16,23 @@ use crate::theme::{code, code_head, INK};
 /// left alone: a fenced block, an inline span.
 #[must_use]
 pub(crate) fn healed(text: &str) -> std::borrow::Cow<'_, str> {
-    let fences = text
-        .lines()
-        .filter(|line| line.trim_start().starts_with("```"))
-        .count();
-    if fences % 2 == 1 {
+    if in_fence(text) {
         return text.into();
     }
     let start = text.rfind('\n').map_or(0, |at| at + 1);
-    let line = &text[start..];
-    let line = match line.strip_suffix('*') {
-        Some(rest) if !rest.ends_with('*') => rest,
-        _ => line,
+    let whole = &text[start..];
+    // A lone trailing star is half of a `**` to come and is taken away, unless
+    // it stands in a code span still open (or is escaped), where it is text.
+    let line = match whole.strip_suffix('*') {
+        Some(rest) if !rest.ends_with('*') => {
+            let (_, in_code, escaped) = scan_line(whole);
+            if in_code || escaped { whole } else { rest }
+        }
+        _ => whole,
     };
+    let (open, _, _) = scan_line(line);
     // Where bold opened and did not close, outside inline code: a run before a
     // word opens, a run after one closes.
-    let mut open = None;
-    let mut code = false;
-    let mut before = ' ';
-    let mut chars = line.char_indices().peekable();
-    while let Some((at, ch)) = chars.next() {
-        if ch == '`' {
-            code = !code;
-        } else if ch == '*' && !code && chars.peek().is_some_and(|next| next.1 == '*') {
-            chars.next();
-            let opens = chars.peek().is_none_or(|next| !next.1.is_whitespace());
-            if opens && open.is_none() {
-                open = Some(at);
-            } else if !before.is_whitespace() {
-                open = None;
-            }
-        }
-        before = ch;
-    }
     // A run with nothing after it yet is not closed, it is taken away.
     let said = line.trim_end();
     let (at, close) = match open {
@@ -61,6 +45,100 @@ pub(crate) fn healed(text: &str) -> std::borrow::Cow<'_, str> {
         (false, true) => text.into(),
         (false, false) => text[..at].to_string().into(),
     }
+}
+
+/// Whether `text` ends inside a fenced code block: a fence line is three or
+/// more backticks or tildes, after any blockquote bars, list markers and
+/// indent; the closing fence is the same mark, at least as long, with
+/// nothing after it. Fences open and close in the text as streamed so far.
+fn in_fence(text: &str) -> bool {
+    let mut fence: Option<(char, usize)> = None;
+    for raw in text.lines() {
+        let mut line = raw;
+        loop {
+            let trimmed = line.trim_start();
+            if let Some(rest) = trimmed.strip_prefix('>') {
+                line = rest.strip_prefix(' ').unwrap_or(rest);
+            } else if let Some(rest) = trimmed
+                .strip_prefix("- ")
+                .or_else(|| trimmed.strip_prefix("* "))
+                .or_else(|| trimmed.strip_prefix("+ "))
+            {
+                line = rest;
+            } else {
+                line = trimmed;
+                break;
+            }
+        }
+        let Some(mark) = line.chars().next().filter(|ch| matches!(ch, '`' | '~')) else {
+            continue;
+        };
+        let run = line.chars().take_while(|ch| *ch == mark).count();
+        if run < 3 {
+            continue;
+        }
+        let after = &line[run..];
+        match fence {
+            None => fence = Some((mark, run)),
+            Some((open, at_least)) if open == mark && run >= at_least && after.trim().is_empty() => {
+                fence = None;
+            }
+            Some(_) => {}
+        }
+    }
+    fence.is_some()
+}
+
+/// One streaming line scanned as prose: where a `**` run opened bold and no
+/// run after a word closed it, whether a code span is still open at its end,
+/// and whether its last character stood escaped. A code span opens on a run
+/// of backticks and closes only on a run of the same length, so a span of
+/// two holds `**` as text; a backslash escapes the next character.
+fn scan_line(line: &str) -> (Option<usize>, bool, bool) {
+    let mut open: Option<usize> = None;
+    let mut code: Option<usize> = None;
+    let mut before = ' ';
+    let mut escaped = false;
+    let mut last_escaped = false;
+    let mut chars = line.char_indices().peekable();
+    while let Some((at, ch)) = chars.next() {
+        if escaped {
+            escaped = false;
+            last_escaped = true;
+            before = ch;
+            continue;
+        }
+        last_escaped = false;
+        match ch {
+            '\\' => escaped = true,
+            '`' => {
+                let mut run = 1;
+                while chars.peek().is_some_and(|next| next.1 == '`') {
+                    chars.next();
+                    run += 1;
+                }
+                match code {
+                    None => code = Some(run),
+                    Some(opened) if opened == run => code = None,
+                    Some(_) => {}
+                }
+            }
+            '*' if code.is_none() && chars.peek().is_some_and(|next| next.1 == '*') => {
+                chars.next();
+                let opens = chars.peek().is_none_or(|next| !next.1.is_whitespace());
+                if opens && open.is_none() {
+                    open = Some(at);
+                } else if !before.is_whitespace() {
+                    open = None;
+                }
+                before = '*';
+                continue;
+            }
+            _ => {}
+        }
+        before = ch;
+    }
+    (open, code.is_some(), last_escaped)
 }
 
 /// How deep containers (quotes, lists and their items) are drawn: past
@@ -245,6 +323,105 @@ fn table_rows(table: &Table, room: usize) -> Option<Vec<Vec<Glyph>>> {
     Some(out)
 }
 
+/// `glyphs` cut to at most `budget` cells, whole glyphs only: a container
+/// prefix wider than the page must not swallow the words after it.
+fn prefix_cells(glyphs: &[Glyph], budget: usize) -> Vec<Glyph> {
+    let mut out = Vec::new();
+    let mut used = 0;
+    for glyph in glyphs {
+        let cells = usize::from(glyph.width);
+        if used + cells > budget {
+            break;
+        }
+        used += cells;
+        out.push(glyph.clone());
+    }
+    out
+}
+
+/// Where an `acp` opener or closer stands in `text`, either spelling (the
+/// spaced one arrives as plain text, never as Html): the byte it opens at
+/// and, for a closer, the byte just past its `>`.
+fn acp_at(text: &str, closer: bool) -> Option<(usize, usize)> {
+    let mut from = 0;
+    while let Some(found) = text[from..].find('<') {
+        let at = from + found;
+        let after_bracket = &text[at + 1..];
+        let mut rest = after_bracket.trim_start_matches(' ');
+        if closer {
+            match rest.strip_prefix('/') {
+                Some(stripped) => rest = stripped.trim_start_matches(' '),
+                None => {
+                    from = at + 1;
+                    continue;
+                }
+            }
+        }
+        let Some(name) = rest.strip_prefix("acp") else {
+            from = at + 1;
+            continue;
+        };
+        let boundary = name
+            .chars()
+            .next()
+            .is_none_or(|ch| ch.is_whitespace() || matches!(ch, '>' | '/'));
+        if !boundary {
+            from = at + 1;
+            continue;
+        }
+        let name_end = text.len() - name.len();
+        if closer {
+            let tail = text[name_end..].trim_start_matches(' ');
+            // `tail` is a suffix of `text`: just past its `>` is its start + 1.
+            match tail.strip_prefix('>') {
+                Some(_) => return Some((at, text.len() - tail.len() + 1)),
+                None => {
+                    from = at + 1;
+                    continue;
+                }
+            }
+        }
+        return Some((at, name_end));
+    }
+    None
+}
+
+/// `text` with every `acp` tag in it taken out, the reference between its
+/// opener and closer included, where a tag opens in this piece or one
+/// before it (`open` carries that state): a variant the scan upstream did
+/// not take whole must not reach the screen either. A tag still opening at
+/// the piece's end holds back the rest of the piece.
+fn without_acp<'a>(text: &'a str, open: &mut bool) -> std::borrow::Cow<'a, str> {
+    if !*open && !text.contains('<') {
+        return text.into();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    loop {
+        if *open {
+            match acp_at(rest, true) {
+                Some((_, past)) => {
+                    *open = false;
+                    rest = &rest[past..];
+                }
+                None => break,
+            }
+        }
+        match acp_at(rest, false) {
+            Some((at, _)) => {
+                out.push_str(&rest[..at]);
+                *open = true;
+                rest = &rest[at..];
+            }
+            None => {
+                out.push_str(rest);
+                break;
+            }
+        }
+    }
+    out.into()
+}
+
 #[derive(Clone)]
 struct Page {
     width: usize,
@@ -254,6 +431,16 @@ struct Page {
     inline: Vec<Glyph>,
     bold: u32,
     italic: u32,
+    strike: u32,
+    /// Inside a raw `acp` tag the parser left as Html/Text: its reference
+    /// text is metadata, not prose, and is not drawn.
+    acp_open: bool,
+    /// A lone `<` text piece held back: the parser gives it its own piece,
+    /// so whether an `acp` tag starts is only known at the next one. Its
+    /// ink and byte are kept to draw it plain when no tag follows.
+    maybe_acp: bool,
+    held_src: u32,
+    held_ink: Ink,
     link: u32,
     heading: bool,
     containers: Vec<Container>,
@@ -289,6 +476,11 @@ impl Page {
             inline: Vec::new(),
             bold: 0,
             italic: 0,
+            strike: 0,
+            acp_open: false,
+            maybe_acp: false,
+            held_src: 0,
+            held_ink: Ink::text(),
             link: 0,
             heading: false,
             containers: Vec::new(),
@@ -366,8 +558,10 @@ impl Page {
             return;
         }
         let inline = std::mem::take(&mut self.inline);
-        let first = self.prefix(true);
-        let rest = self.prefix(false);
+        // A prefix wider than the page is cut, never the words after it:
+        // two cells are left at least, so a wide glyph still fits a row.
+        let first = prefix_cells(&self.prefix(true), self.width.saturating_sub(2));
+        let rest = prefix_cells(&self.prefix(false), self.width.saturating_sub(2));
         let room = self.width.saturating_sub(width(&first)).max(1);
         for (at, row) in wrap(inline, room).into_iter().enumerate() {
             let mut line = if at == 0 { first.clone() } else { rest.clone() };
@@ -385,28 +579,75 @@ impl Page {
             }
             return;
         }
+        if self.maybe_acp && !matches!(event, Event::Text(_)) {
+            self.maybe_acp = false;
+            if !self.acp_open {
+                let mut held = glyphs("<", self.held_ink, self.held_src);
+                self.struck(&mut held);
+                self.inline.extend(held);
+            }
+        }
         match event {
             Event::Start(tag) => self.start(tag, src),
             Event::End(tag) => self.end(tag),
-            Event::Text(text) | Event::Html(text) | Event::InlineHtml(text) => {
-                let ink = self.ink();
-                self.inline.extend(glyphs(&text, ink, src));
+            Event::Text(text) => {
+                // A raw `acp` tag (either spelling) is harness metadata: it
+                // and its reference are not prose, wherever it stands.
+                if self.maybe_acp {
+                    // The held `<` and this piece decide together; drawn
+                    // with this piece's ink and byte, a byte's difference
+                    // of timing no eye can see.
+                    self.maybe_acp = false;
+                    let combined = format!("<{text}");
+                    let text = without_acp(&combined, &mut self.acp_open);
+                    if !text.is_empty() {
+                        let ink = self.ink();
+                        let mut glyphs = glyphs(&text, ink, src);
+                        self.struck(&mut glyphs);
+                        self.inline.extend(glyphs);
+                    }
+                } else if text.as_ref() == "<" {
+                    // Held whether or not a tag is open: after an opener
+                    // this `<` may be its closer's, decided at the next piece.
+                    self.maybe_acp = true;
+                    self.held_src = src;
+                    self.held_ink = self.ink();
+                } else {
+                    let text = without_acp(&text, &mut self.acp_open);
+                    if !text.is_empty() {
+                        let ink = self.ink();
+                        let mut glyphs = glyphs(&text, ink, src);
+                        self.struck(&mut glyphs);
+                        self.inline.extend(glyphs);
+                    }
+                }
             }
+            // Raw Html is not prose: its tags are dropped and the text
+            // between them arrives as Text. A break becomes a space; an
+            // `acp` tag holds back its reference until its closer.
+            Event::Html(text) | Event::InlineHtml(text) => self.html(&text, src),
             Event::Code(text) => {
                 let ink = Ink::text().on(INK, 0.1);
-                self.inline
-                    .extend(glyphs(&text, ink, src.saturating_add(1)));
+                let mut glyphs = glyphs(&text, ink, src.saturating_add(1));
+                self.struck(&mut glyphs);
+                self.inline.extend(glyphs);
             }
             Event::SoftBreak => self.inline.extend(glyphs(" ", self.base, src)),
             Event::HardBreak => self.inline.extend(glyphs("\n", self.base, src)),
             Event::Rule => {
                 self.flush();
                 self.gap();
-                self.out.push(Line::of(glyphs(
-                    &"─".repeat(self.width),
-                    Ink::of(INK, 0.12),
-                    src,
-                )));
+                let bar = self.prefix(false);
+                let used = width(&bar);
+                let mut line = prefix_cells(&bar, self.width);
+                if used < self.width {
+                    line.extend(glyphs(
+                        &"─".repeat(self.width - used),
+                        Ink::of(INK, 0.12),
+                        src,
+                    ));
+                }
+                self.out.push(Line::of(line));
             }
             Event::TaskListMarker(done) => {
                 let mark = if done { "☑ " } else { "☐ " };
@@ -506,6 +747,7 @@ impl Page {
                 }
             }
             Tag::Emphasis => self.italic += 1,
+            Tag::Strikethrough => self.strike += 1,
             Tag::Strong => self.bold += 1,
             Tag::TableHead => {
                 self.bold += 1;
@@ -544,6 +786,7 @@ impl Page {
                 }
             }
             TagEnd::Emphasis => self.italic = self.italic.saturating_sub(1),
+            TagEnd::Strikethrough => self.strike = self.strike.saturating_sub(1),
             TagEnd::Strong => self.bold = self.bold.saturating_sub(1),
             TagEnd::TableHead => {
                 self.bold = self.bold.saturating_sub(1);
@@ -553,6 +796,46 @@ impl Page {
             }
             TagEnd::Link => self.link = self.link.saturating_sub(1),
             _ => {}
+        }
+    }
+
+    /// A raw Html piece: dropped, save a break as a space and an `acp` tag,
+    /// which holds back its reference text until its closer arrives.
+    fn html(&mut self, text: &str, src: u32) {
+        let trimmed = text.trim_start();
+        let inner = trimmed.strip_prefix('<').unwrap_or(trimmed).trim_start();
+        let (closing, name_src) = match inner.strip_prefix('/') {
+            Some(rest) => (true, rest.trim_start()),
+            None => (false, inner),
+        };
+        let name_end = name_src
+            .find(|ch: char| ch.is_whitespace() || matches!(ch, '>' | '/'))
+            .unwrap_or(name_src.len());
+        let name = &name_src[..name_end];
+        if name.eq_ignore_ascii_case("acp") {
+            if closing {
+                self.acp_open = false;
+            } else if !trimmed.trim_end().ends_with("/>") {
+                self.acp_open = true;
+            }
+        } else if name.eq_ignore_ascii_case("br") && !self.acp_open {
+            self.inline.extend(glyphs(" ", self.base, src));
+        }
+    }
+
+    /// Struck text: a combining long stroke over each glyph, the one mark
+    /// of strikethrough the screen's inks have no word for.
+    fn struck(&self, glyphs: &mut [Glyph]) {
+        if self.strike == 0 {
+            return;
+        }
+        for glyph in glyphs.iter_mut() {
+            if glyph.width == 0 || glyph.ch == ' ' {
+                continue;
+            }
+            let mut more = glyph.more.as_deref().unwrap_or_default().to_string();
+            more.push('\u{336}');
+            glyph.more = Some(more.into());
         }
     }
 
@@ -569,25 +852,35 @@ impl Page {
         let Some(table) = self.table.take() else {
             return;
         };
-        let first = self.prefix(true);
-        let rest = self.prefix(false);
+        let first = prefix_cells(&self.prefix(true), self.width.saturating_sub(2));
+        let rest = prefix_cells(&self.prefix(false), self.width.saturating_sub(2));
         let room = self.width.saturating_sub(width(&first)).max(1);
         let rows = table_rows(&table, room).unwrap_or_else(|| {
-            let between = || glyphs(" │ ", Ink::faint(), 0);
-            table
+            // Too narrow for aligned columns: a cell a line (wrapped in the
+            // room it has, wide glyphs kept), and the head's rule kept.
+            let src = table
                 .rows
                 .iter()
-                .flat_map(|row| {
-                    let mut line = Vec::new();
-                    for (at, cell) in row.iter().enumerate() {
-                        if at > 0 {
-                            line.extend(between());
-                        }
-                        line.extend(cell.iter().cloned());
-                    }
-                    wrap(line, room)
-                })
-                .collect()
+                .take(table.head)
+                .flat_map(|row| row.iter())
+                .flat_map(|cell| cell.iter())
+                .last()
+                .map_or(0, |glyph| glyph.src);
+            let mut out = Vec::new();
+            for (at, row) in table.rows.iter().enumerate() {
+                let cells: Vec<Vec<Glyph>> = if row.is_empty() {
+                    vec![Vec::new()]
+                } else {
+                    row.clone()
+                };
+                for cell in cells {
+                    out.extend(wrap(cell, room));
+                }
+                if at + 1 == table.head {
+                    out.push(glyphs(&"─".repeat(room), Ink::of(INK, 0.14), src));
+                }
+            }
+            out
         });
         for (at, row) in rows.into_iter().enumerate() {
             let mut line = if at == 0 { first.clone() } else { rest.clone() };
@@ -622,6 +915,24 @@ impl Page {
     /// so that a block still being written costs the lines that came.
     fn code(&mut self, text: &str, src: u32) {
         if self.fence.as_ref().is_none_or(|fence| fence.room == 0) {
+            // No surface could hold the block (the page or its containers
+            // leave it no room): its words still show, wrapped as prose,
+            // after its language when it has one.
+            if let Some(fence) = self.fence.as_mut() {
+                if !fence.opened {
+                    fence.opened = true;
+                    if !fence.language.is_empty() {
+                        let language = std::mem::take(&mut fence.language);
+                        self.inline
+                            .extend(glyphs(&format!("{language}\n"), Ink::faint(), src));
+                    }
+                }
+            } else {
+                return;
+            }
+            if self.fence.is_some() {
+                self.inline.extend(glyphs(text, Ink::text(), src));
+            }
             return;
         }
         self.fence_open(src);
@@ -655,6 +966,7 @@ impl Page {
             return;
         };
         if fence.room == 0 {
+            self.flush();
             return;
         }
         let (from, to, src) = (fence.from, fence.to, fence.src);
@@ -808,6 +1120,96 @@ mod tests {
                 "           took to come back",
                 "漢字かな   wide ones",
             ]
+        );
+    }
+
+    // The fences and spans the first list had not named: a tilde fence, a
+    // fence in a quote or a list, a star still inside an open code span, a
+    // two-backtick span holding `**`, an escaped backtick.
+    #[test]
+    fn a_streaming_line_keeps_its_code_whole() {
+        for (streamed, shown) in [
+            ("~~~\nx = **", "~~~\nx = **"),
+            ("~~~python\nx = 2 *", "~~~python\nx = 2 *"),
+            ("> ```\n> x = **", "> ```\n> x = **"),
+            ("- ```\ncode *", "- ```\ncode *"),
+            ("`code *", "`code *"),
+            ("``a ** b`` and **c", "``a ** b`` and **c**"),
+            ("``unclosed **", "``unclosed **"),
+            ("\\` **c", "\\` **c**"),
+        ] {
+            assert_eq!(healed(streamed), shown, "{streamed:?}");
+        }
+    }
+
+
+    // Raw Html and a variant `acp` tag the scan upstream did not take whole
+    // (no `type`, or either spelling) must not show: the tags, a comment,
+    // and the reference between an `acp` opener and its closer are not
+    // prose, while the words between other tags are.
+    #[test]
+    fn raw_html_and_a_variant_acp_tag_are_not_prose() {
+        for text in [
+            "before <acp tokens=\"9\">m00007</acp> after <b>bold</b> <!-- note --> end",
+            "before < acp tokens=\"9\">m00007< /acp> after end",
+        ] {
+            let rows = shown(text, 80);
+            let joined = rows.concat();
+            assert!(!joined.contains("acp"), "{text:?}: {rows:?}");
+            assert!(!joined.contains("m00007"), "{text:?}: {rows:?}");
+            assert!(!joined.contains("note"), "{text:?}: {rows:?}");
+            assert!(joined.contains("before"), "{text:?}: {rows:?}");
+            assert!(joined.contains("after"), "{text:?}: {rows:?}");
+            assert!(joined.contains("end"), "{text:?}: {rows:?}");
+        }
+        let joined = shown("a <b>bold</b> word", 80).concat();
+        assert!(joined.contains("bold") && joined.contains("word"), "{joined:?}");
+    }
+
+    // A prefix wider than the page, a fence the page cannot hold, a rule in
+    // a quote, struck text and a table too narrow for columns: the words
+    // show, inside the width, with their marks.
+    #[test]
+    fn narrow_pages_keep_their_words() {
+        let quoted = format!("{}deep words here", ">".repeat(32));
+        let rows = shown(&quoted, 40);
+        let joined = rows.concat();
+        assert!(
+            joined.replace(['\u{258e}', ' '], "").contains("deepwordshere"),
+            "the words show past the prefix: {rows:?}"
+        );
+        assert!(
+            rows.iter().all(|row| unicode_width::UnicodeWidthStr::width(row.as_str()) <= 40),
+            "no row is wider than the page: {rows:?}"
+        );
+
+        let rows = shown("```rust\nlet x = 1;\n```\nafter", 4);
+        let joined = rows.concat();
+        assert!(joined.contains("let"), "the code shows unfenced: {rows:?}");
+        assert!(joined.contains("after"), "the prose after shows: {rows:?}");
+
+        let rows = shown("> before\n\n> ---\n\n> after", 20);
+        assert!(
+            rows.iter().any(|row| row.starts_with("\u{258e} \u{2500}")),
+            "the rule keeps its bar: {rows:?}"
+        );
+
+        let rows = shown("a ~~gone~~ b", 20);
+        let joined = rows.concat();
+        assert!(joined.replace('\u{336}', "").contains("gone"), "{rows:?}");
+        assert!(joined.contains('\u{336}'), "struck: {rows:?}");
+
+        let wide = "> | A | B | C | D |\n> |---|---|---|---|\n> | \u{6f22}\u{5b57} | x | y | z |";
+        let rows = shown(wide, 12);
+        let joined = rows.concat();
+        assert!(joined.contains("\u{6f22}\u{5b57}"), "wide cells kept: {rows:?}");
+        assert!(
+            rows.iter().any(|row| row.contains("\u{2500}")),
+            "the head rule kept: {rows:?}"
+        );
+        assert!(
+            rows.iter().all(|row| unicode_width::UnicodeWidthStr::width(row.as_str()) <= 12),
+            "no row is wider than the page: {rows:?}"
         );
     }
 
