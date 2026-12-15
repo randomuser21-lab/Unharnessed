@@ -97,6 +97,11 @@ impl Asked {
         self.ids.clear();
     }
 
+    /// Whether a read is actually in flight: asked for, not yet answered.
+    pub(crate) fn pending_read(&self) -> bool {
+        self.ids.values().any(|sent| matches!(sent, Sent::Read(_)))
+    }
+
     /// The answer to a read: `None` when the request was not one of ours,
     /// else whether it could be read at all — what `read` made of the frame's
     /// `result` in `view` when it could. The envelope stays a `Value`: it
@@ -264,12 +269,18 @@ impl Settings {
     /// `key` is `true`, in the file or by default.
     #[must_use]
     pub(crate) fn on(&self, key: &str) -> bool {
-        // Until the agent has answered, images are blocked: a
-        // `images.blockImages: true` in the file must not be bypassed in
-        // the startup window before its answer lands. (The other image
-        // key, `images.autoResize`, defaults to true and its caller
-        // already treats the wait as on.)
-        if self.view.is_none() && key == "images.blockImages" {
+        // While a settings read is in flight (or failed and was said),
+        // images are blocked: a `images.blockImages: true` in the file
+        // must not be bypassed in the startup window before its answer
+        // lands. No read in flight and nothing unread means the settings
+        // were never engaged for this screen: the agent defaults stand,
+        // as `value` already reads them. (The other image key,
+        // `images.autoResize`, defaults to true and its caller already
+        // treats the wait as on.)
+        if self.view.is_none()
+            && key == "images.blockImages"
+            && (self.asked.pending_read() || self.unread.is_some())
+        {
             return true;
         }
         self.value(key) == &Value::Bool(true)
@@ -458,10 +469,12 @@ mod tests {
     // instead of the last.
     #[test]
     fn wrong_answers_do_not_land_as_views() {
-        // blockImages is blocked until the agent has answered.
+        // blockImages is blocked while the agent's answer is in flight:
+        // no read asked for yet means the agent defaults stand.
         let mut settings = Settings::default();
-        assert!(settings.on("images.blockImages"));
+        assert!(!settings.on("images.blockImages"));
         assert!(settings.sent(1, GET, &json!({})));
+        assert!(settings.on("images.blockImages"));
         assert!(settings.sent(2, GET, &json!({})));
         let fresh = told(&json!({ "images.blockImages": false }));
         let mut fresh = fresh;
