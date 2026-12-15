@@ -31,8 +31,20 @@ pub(crate) struct Model {
 /// The models a `model` option lists, its groups flattened. One that
 /// comes without its details (the one in use, when the agent only knows
 /// it by its session) stays as `known` had it.
+/// A model's id, name or provider as shown: controls cleaned and
+/// internal tags stripped, as on every other shown surface.
+fn shown(text: &str) -> String {
+    clean(&crate::acp::prose(text))
+}
+
 #[must_use]
 pub(crate) fn listed(option: &Value, known: &[Model]) -> Vec<Model> {
+    // The known models by value, once: a choice without details is looked
+    // up here, not scanned for per choice.
+    let known_by_value: HashMap<&str, &Model> = known
+        .iter()
+        .map(|model| (model.value.as_str(), model))
+        .collect();
     // The option's own fields are the chat lot's to read; what is read here is
     // its `options`, flattened. The grouping (`{ "group", "options" }`) has no
     // shape in the contract -- a `select` carries none today -- so the nesting
@@ -55,15 +67,16 @@ pub(crate) fn listed(option: &Value, known: &[Model]) -> Vec<Model> {
             // readability, decides whether `known` is consulted.
             let details =
                 (choice.meta.as_ref()).and_then(|meta| meta.pointer("/unharnessed/model"));
-            if let (None, Some(known)) = (
-                details,
-                known.iter().find(|model| model.value == choice.value),
-            ) {
-                return Some(known.clone());
+            // Only a choice without details is the known one in use: with
+            // details present the lookup is not even made.
+            if details.is_none() {
+                if let Some(known) = known_by_value.get(choice.value.as_str()) {
+                    return Some((*known).clone());
+                }
             }
             let details: Option<UnharnessedModelMeta> =
                 (details.cloned()).and_then(|model| serde_json::from_value(model).ok());
-            let said = |of: Option<&str>| of.map(clean);
+            let said = |of: Option<&str>| of.map(shown);
             let value = choice.value;
             // Without details, the value is the `["provider", "id"]` pair.
             let pair = ModelPair::from_wire(&value);
@@ -74,13 +87,13 @@ pub(crate) fn listed(option: &Value, known: &[Model]) -> Vec<Model> {
             Some(Model {
                 value: value.clone(),
                 id: said((details.as_ref()).and_then(|details| details.id.as_deref()))
-                    .or_else(|| pair.as_ref().map(|pair| clean(&pair.model)))
-                    .unwrap_or_else(|| clean(&value)),
+                    .or_else(|| pair.as_ref().map(|pair| shown(&pair.model)))
+                    .unwrap_or_else(|| shown(&value)),
                 name: said((details.as_ref()).and_then(|details| details.name.as_deref()))
                     .or(name)
                     .unwrap_or_else(|| clean(&value)),
                 provider: said((details.as_ref()).and_then(|details| details.provider.as_deref()))
-                    .or_else(|| pair.as_ref().map(|pair| clean(&pair.provider)))
+                    .or_else(|| pair.as_ref().map(|pair| shown(&pair.provider)))
                     .unwrap_or_default(),
                 window: (details.as_ref())
                     .and_then(|details| details.context_window)
@@ -125,7 +138,7 @@ pub(crate) fn connected(providers: Option<&[Provider]>, id: &str) -> Option<bool
 /// A provider's name, as its row gives it; its id while there is none.
 #[must_use]
 pub(crate) fn maker(providers: &[Provider], id: &str) -> String {
-    row(providers, id).map_or_else(|| clean(id), |row| row.name.clone())
+    row(providers, id).map_or_else(|| shown(id), |row| row.name.clone())
 }
 
 /// The models whose name, id or provider's name holds every word of
@@ -146,35 +159,47 @@ pub(crate) fn matching<'a>(
         .into_iter()
         .map(|id| (id, maker(providers, id).to_lowercase()))
         .collect();
-    // Each model's haystack, lower-cased once per frame.
-    let haystacks: Vec<String> = models
-        .iter()
-        .map(|model| {
-            format!(
-                "{} {} {}",
-                model.name,
-                model.id,
-                makers[model.provider.as_str()]
-            )
-            .to_lowercase()
-        })
-        .collect();
-    let mut found: Vec<(String, &Model)> = models
-        .iter()
-        .zip(&haystacks)
-        .filter_map(|(model, all)| {
-            words
-                .iter()
-                .all(|word| all.contains(*word))
-                .then_some((makers[model.provider.as_str()].clone(), model))
-        })
-        .collect();
+    // Each model's haystack, lower-cased once per frame — except when
+    // nothing was typed, which matches everything and needs none.
+    let mut found: Vec<&Model> = if words.is_empty() {
+        models.iter().collect()
+    } else {
+        let haystacks: Vec<String> = models
+            .iter()
+            .map(|model| {
+                let maker = &makers[model.provider.as_str()];
+                let mut haystack =
+                    String::with_capacity(model.name.len() + model.id.len() + maker.len() + 2);
+                for part in [model.name.as_str(), &model.id, maker] {
+                    if !haystack.is_empty() {
+                        haystack.push(' ');
+                    }
+                    haystack.extend(part.chars().flat_map(char::to_lowercase));
+                }
+                haystack
+            })
+            .collect();
+        models
+            .iter()
+            .zip(&haystacks)
+            .filter_map(|(model, all)| {
+                words
+                    .iter()
+                    .all(|word| all.contains(*word))
+                    .then_some(model)
+            })
+            .collect()
+    };
     // Stable: a provider's models stay as they came.
-    found.sort_by(|(a_name, a), (b_name, b)| {
+    found.sort_by(|a, b| {
         let ahead = |model: &Model| Some(model.provider.as_str()) != first;
-        (ahead(a), a_name, &a.provider).cmp(&(ahead(b), b_name, &b.provider))
+        (ahead(a), &makers[a.provider.as_str()], &a.provider).cmp(&(
+            ahead(b),
+            &makers[b.provider.as_str()],
+            &b.provider,
+        ))
     });
-    found.into_iter().map(|(_, model)| model).collect()
+    found
 }
 
 /// `1M`, `400K`, `128K`: a count of tokens.
@@ -182,6 +207,10 @@ pub(crate) fn matching<'a>(
 pub(crate) fn tokens(count: u64) -> String {
     match count {
         1_000_000.. => format!("{}M", trimmed(count as f64 / 1e6, 1)),
+        // Rounded up to a whole thousand thousands is a million, not `1000K`.
+        1_000.. if (count as f64 / 1e3).round() >= 1000.0 => {
+            format!("{}M", trimmed(count as f64 / 1e6, 1))
+        }
         1_000.. => format!("{}K", (count as f64 / 1e3).round()),
         _ => count.to_string(),
     }
@@ -190,7 +219,16 @@ pub(crate) fn tokens(count: u64) -> String {
 /// `$4`, `$1.25`, `$0.075`: a price.
 #[must_use]
 pub(crate) fn dollars(amount: f64) -> String {
-    format!("${}", trimmed(amount, if amount < 1.0 { 3 } else { 2 }))
+    // Under a dollar, enough decimals to show the price's first
+    // significant digits: a positive price never reads `$0`.
+    let digits = if amount > 0.0 && amount < 1.0 {
+        (3 - amount.log10().floor() as i32).clamp(3, 9) as usize
+    } else if amount < 1.0 {
+        3
+    } else {
+        2
+    };
+    format!("${}", trimmed(amount, digits))
 }
 
 /// `value` to `digits` decimals, without the zeros that end it.
@@ -343,19 +381,33 @@ mod tests {
     #[test]
     fn counts_and_prices_are_short() {
         let said: Vec<String> = [
-            1_000_000, 1_048_576, 1_500_000, 400_000, 128_000, 8_192, 999,
+            1_000_000, 1_048_576, 1_500_000, 400_000, 128_000, 8_192, 999, 999_499, 999_950,
         ]
         .into_iter()
         .map(tokens)
         .collect();
-        assert_eq!(said, ["1M", "1M", "1.5M", "400K", "128K", "8K", "999"]);
-        let said: Vec<String> = [4.0, 1.25, 1.5, 0.075, 0.33, 30.0, 0.1 + 0.2, 100.0]
-            .into_iter()
-            .map(dollars)
-            .collect();
         assert_eq!(
             said,
-            ["$4", "$1.25", "$1.5", "$0.075", "$0.33", "$30", "$0.3", "$100"]
+            ["1M", "1M", "1.5M", "400K", "128K", "8K", "999", "999K", "1M"]
+        );
+        let said: Vec<String> = [
+            4.0,
+            1.25,
+            1.5,
+            0.075,
+            0.33,
+            30.0,
+            0.1 + 0.2,
+            100.0,
+            0.0004,
+            0.0,
+        ]
+        .into_iter()
+        .map(dollars)
+        .collect();
+        assert_eq!(
+            said,
+            ["$4", "$1.25", "$1.5", "$0.075", "$0.33", "$30", "$0.3", "$100", "$0.0004", "$0"]
         );
     }
 

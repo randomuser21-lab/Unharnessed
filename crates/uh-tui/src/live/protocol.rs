@@ -1,5 +1,3 @@
-use uh_types::acp::types::JsonRpcError;
-
 use super::{
     chat, files, history, json, mention, providers, settings, slash, Arc, Attached, Came, Duration,
     Message, Path, PathBuf, Paths, Session, Stage, Value, REWIND, STEER, TAIL_LINES, UNNAMED,
@@ -8,7 +6,12 @@ use super::{
 impl Session {
     pub(super) fn frame(&mut self, frame: &Value) {
         let now = self.now();
-        let answers = frame.get("id").and_then(Value::as_i64);
+        // A response carries no method: a frame with one is a notification
+        // or an agent-to-client request, and its id answering this stage's
+        // would be a collision, not the answer.
+        let answers = (frame.get("method").is_none())
+            .then(|| frame.get("id").and_then(Value::as_i64))
+            .flatten();
         match self.stage {
             Stage::Starting(id) if answers == Some(id) => {
                 if self.refused(now, frame, "The agent refused to start") {
@@ -29,12 +32,59 @@ impl Session {
                 }
             }
             Stage::Finding(id) if answers == Some(id) => {
+                // A refusal here is the end, said in the agent's words: to
+                // press on to `session/new` would abandon the held
+                // conversation in silence (refused by the agent that holds
+                // it, or forked away from by one that does not).
+                if self.refused(
+                    now,
+                    frame,
+                    "The agent could not say which conversation it holds",
+                ) {
+                    return;
+                }
                 // The conversation the agent holds, once something was asked in it:
                 // the same rows the conversations' screen reads.
-                let held = (frame.get("result").map_or_default(history::rows))
+                let Some(result) = frame.get("result") else {
+                    self.chat.stopped(
+                        now,
+                        "The agent could not say which conversation it holds: it did not say why",
+                        &[],
+                    );
+                    self.stage = Stage::Over;
+                    return;
+                };
+                let Some(sessions) = result.get("sessions").and_then(Value::as_array) else {
+                    self.chat.stopped(
+                        now,
+                        "The agent could not say which conversation it holds: it did not say why",
+                        &[],
+                    );
+                    self.stage = Stage::Over;
+                    return;
+                };
+                let held = history::rows(result)
                     .into_iter()
                     .find(|row| (row.meta.as_ref()).is_some_and(|meta| meta.unharnessed.current))
                     .map(|row| row.session_id);
+                // A `current` row written in the answer that the typed rows
+                // could not read is held all the same: opening a new
+                // conversation would fork silently away from it.
+                let unreadable_current = held.is_none()
+                    && sessions.iter().any(|row| {
+                        row.pointer("/_meta/unharnessed/current")
+                            .and_then(Value::as_bool)
+                            == Some(true)
+                    });
+                if unreadable_current {
+                    self.chat.stopped(
+                        now,
+                        "The agent could not say which conversation it holds: it did not say why",
+                        &[],
+                    );
+                    self.stage = Stage::Over;
+                    return;
+                }
                 self.open_session(held.as_deref());
             }
             _ => {
@@ -49,20 +99,35 @@ impl Session {
                 self.chat.received(now, frame);
                 self.offer();
                 self.rewound(now);
-                if matches!(self.stage, Stage::Opening(_)) {
-                    if let Some(session) = self.chat.session.as_deref() {
+                if let Stage::Opening(id) = self.stage {
+                    if answers == Some(id) && self.chat.session.is_none() {
+                        // The answer to the opening request (an error was
+                        // refused above) with no session in it: no session
+                        // will ever open, and staying in `Opening` would
+                        // wedge the screen in loading with no word said.
+                        let why = format!(
+                            "The session could not open: {}",
+                            crate::json::why(frame, "it did not say why")
+                        );
+                        self.chat.stopped(now, &why, &[]);
+                        self.stage = Stage::Over;
+                    } else if let Some(session) = self.chat.session.as_deref() {
                         self.stage = Stage::Open;
                         tracing::info!(event = "tui_attach", acp_session_id = session);
-                    }
-                    if std::mem::take(&mut self.owed) {
-                        self.relist();
-                    }
-                    // The messages of a conversation that came back are there to bring back.
-                    for turn in &self.chat.turns {
-                        self.desk
-                            .ui
-                            .past
-                            .keep(turn.prompt.as_deref().unwrap_or_default());
+                        if std::mem::take(&mut self.owed) {
+                            self.relist();
+                        }
+                        // The messages of a conversation that came back are
+                        // there to bring back — once, on the frame that
+                        // opens it: the replay runs ahead of that answer,
+                        // and keeping on every frame of it would copy every
+                        // prompt again per update.
+                        for turn in &self.chat.turns {
+                            self.desk
+                                .ui
+                                .past
+                                .keep(turn.prompt.as_deref().unwrap_or_default());
+                        }
                     }
                 }
                 // What the turn did not take goes first of what waits.
@@ -75,17 +140,14 @@ impl Session {
     /// The agent refused the request the stage names: the conversation is over,
     /// and says so in the agent's own words. Answers whether it was a refusal.
     fn refused(&mut self, now: f64, frame: &Value, what: &str) -> bool {
-        let Some(error) = frame.get("error") else {
+        // A null error is no refusal: it is a malformed answer, and the
+        // stage that read it fails it for what it is instead.
+        let Some(_error) = frame.get("error").filter(|error| !error.is_null()) else {
             return false;
         };
-        // The error member is the contract's; a frame whose error it cannot read
-        // is a refusal that did not say why.
-        let message =
-            (serde_json::from_value::<JsonRpcError>(error.clone()).ok()).map(|error| error.message);
-        let why = format!(
-            "{what}: {}",
-            message.as_deref().unwrap_or("it did not say why")
-        );
+        // The agent's actionable words (`data.details`/`data.reason` when
+        // it gives them, else its message), as `json::why` reads them.
+        let why = format!("{what}: {}", crate::json::why(frame, "it did not say why"));
         self.chat.stopped(now, &why, &[]);
         self.stage = Stage::Over;
         true

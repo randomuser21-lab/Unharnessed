@@ -1,5 +1,5 @@
 use super::{
-    history, json, typed_query, Agent, Came, Chat, KeyCode, KeyEvent, KeyModifiers, Launch,
+    history, json, typed_query, Agent, Came, Chat, Event, KeyCode, KeyEvent, KeyModifiers, Launch,
     Leaving, Session, Stage, Told, Value, CLOSE_WAIT, EXIT_WAIT,
 };
 use crate::history::History;
@@ -13,6 +13,10 @@ const CLOSE: &str = "session/close";
 impl Session {
     /// An agent starts with `args`: the session's, from now on.
     pub(super) fn launch(&mut self, args: Vec<String>) {
+        // What the agent let go of last said is its own, not the next one's:
+        // a launch reached through `left` (not `turn_to`, which clears too)
+        // must not leave those lines to be shown as this agent's last words.
+        self.said.clear();
         self.run += 1;
         let (run, tell) = (self.run, self.tell.clone());
         let launch = Launch {
@@ -58,13 +62,30 @@ impl Session {
         }
         // What came while the answer was waited for is taken now, once this
         // agent is no longer the session's: a frame was the leaving
-        // conversation's and a key was for the menu that is gone (both are
-        // dropped), what else belongs to the session and would be lost
-        // otherwise — an agent let go of that exited, the folder listed, the
-        // clipboard read.
+        // conversation's (dropped), what else belongs to the session and
+        // would be lost otherwise — the folder listed, the clipboard read.
+        // Three kinds are put back on the queue for the loop to take after
+        // `turn_to` has registered what comes next: a leaving agent's
+        // `Left` (`left` reads `next`, which is not registered yet here —
+        // taking it now would let an unsaved kernel lose the switch it was
+        // waited for), what was typed or pasted while the answer was waited
+        // for (it belongs to the message box that is there then, not lost
+        // with the menu that is gone), and `Gone` (the terminal's reader is
+        // dead; `take` answering false ends the loop, which ignoring it
+        // here would never do). What the queue held is put back, so the
+        // bounded send cannot park: it never holds more than it held.
         for came in waited {
-            if !matches!(came, Came::Screen(_) | Came::Agent(_, Told::Frame(_))) {
-                let _ = self.take(came);
+            match came {
+                Came::Left(_) | Came::Gone => {
+                    let _ = self.tell.send(came);
+                }
+                Came::Screen(Event::Key(_) | Event::Paste(_)) => {
+                    let _ = self.tell.send(came);
+                }
+                Came::Screen(_) | Came::Agent(_, Told::Frame(_)) => {}
+                came => {
+                    let _ = self.take(came);
+                }
             }
         }
     }
@@ -89,9 +110,16 @@ impl Session {
         let deadline = Instant::now() + CLOSE_WAIT;
         while let Some(left) = deadline.checked_duration_since(Instant::now()) {
             match self.comes.recv_timeout(left) {
-                // The answer ends the wait.
-                Ok(Came::Agent(_, Told::Frame(frame)))
-                    if frame.get("id").and_then(Value::as_i64) == Some(id) =>
+                // The answer ends the wait: this run's response to this
+                // request — a frame of another run, an agent-to-client
+                // request that happens to carry this id, or a frame with
+                // neither result nor error is not it, and the wait goes on
+                // to its bound instead of stopping without the flush.
+                Ok(Came::Agent(run, Told::Frame(frame)))
+                    if run == self.run
+                        && frame.get("method").is_none()
+                        && (frame.get("result").is_some() || frame.get("error").is_some())
+                        && frame.get("id").and_then(Value::as_i64) == Some(id) =>
                 {
                     return waited;
                 }
@@ -178,7 +206,10 @@ impl Session {
     /// agent still holds: that conversation must not open after this one.
     pub(super) fn new_chat(&mut self) {
         let parked = self.next.is_some();
-        let new = self.chat.turns.is_empty() && !self.chat.busy() && self.stage != Stage::Over;
+        // An empty conversation is a new one only once a session is open:
+        // while it is still opening (its turns not replayed yet) `/new`
+        // must switch, not be swallowed as already-new.
+        let new = self.stage == Stage::Open && self.chat.turns.is_empty() && !self.chat.busy();
         if parked || !new {
             // Also clears `next` and starts a fresh agent: in `Waiting` there
             // is no agent to leave, so only clearing it would leave none.
