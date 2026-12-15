@@ -15,6 +15,12 @@ use crate::message::{from_hex, READ_MOST};
 const CLIP_WAIT: Duration = Duration::from_secs(2);
 /// How often to see whether it answered.
 const CLIP_STEP: Duration = Duration::from_millis(20);
+/// How long to wait for a tool's writing to be gathered after it exits or
+/// is stopped: a descendant holding the pipe open must not hold the
+/// session with it, so the wait is bounded and the reader let go.
+const GRACE: Duration = Duration::from_secs(1);
+/// How much of a tool's stderr is kept to say why it failed.
+const STDERR_MOST: u64 = 4096;
 
 /// What the clipboard holds of an image.
 #[derive(Debug)]
@@ -44,10 +50,13 @@ const ASK: [&str; 11] = [
 ];
 
 /// Why a clipboard tool gave no image.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Failed {
-    /// It ran and failed, or wrote nothing.
+    /// It ran and failed, saying nothing.
     Empty,
+    /// It ran and failed, saying why: kept so an environment the tool
+    /// cannot run in does not read as an empty clipboard.
+    Said(String),
     /// It held the clipboard without answering and was stopped.
     Slow,
     /// It wrote past the largest image read.
@@ -56,9 +65,11 @@ enum Failed {
 
 /// The most a clipboard tool's writing is kept, in bytes: the largest
 /// image read, or twice it where the tool writes hexadecimal (macOS),
-/// whose image is half the writing. One byte past it is kept to tell.
+/// whose image is half the writing, plus room for its `«data PNGf…»`
+/// wrapper and line end so an image at the cap is not refused for the
+/// wrapper's sake. One byte past it is kept to tell.
 const OUTPUT_MOST: u64 = if cfg!(target_os = "macos") {
-    READ_MOST * 2
+    READ_MOST * 2 + 64
 } else {
     READ_MOST
 };
@@ -92,13 +103,25 @@ fn said(program: &str, args: &[&str]) -> Option<Result<Vec<u8>, Failed>> {
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
         .ok()?;
     // An image can be larger than a pipe: drain it while waiting, as
     // `output()` would, so a tool that writes a lot is not called slow.
+    // The drain runs on its own thread and hands its bytes over a channel
+    // waited on with a bound: a descendant of the tool that inherits the
+    // pipe and keeps it open would hold an unbounded join forever, long
+    // after the tool itself was stopped.
     let pipe = child.stdout.take()?;
-    let reader = std::thread::spawn(move || drained(pipe, OUTPUT_MOST + 1));
+    let (out_tx, out_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = out_tx.send(drained(pipe, OUTPUT_MOST + 1));
+    });
+    let err_pipe = child.stderr.take()?;
+    let (err_tx, err_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = err_tx.send(drained(err_pipe, STDERR_MOST));
+    });
     let deadline = Instant::now() + CLIP_WAIT;
     let status = loop {
         match child.try_wait() {
@@ -107,25 +130,48 @@ fn said(program: &str, args: &[&str]) -> Option<Result<Vec<u8>, Failed>> {
             Ok(None) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                let _ = reader.join();
+                let _ = out_rx.recv_timeout(GRACE);
+                let _ = err_rx.recv_timeout(GRACE);
                 return Some(Err(Failed::Slow));
             }
             Err(_) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                let _ = reader.join();
+                let _ = out_rx.recv_timeout(GRACE);
+                let _ = err_rx.recv_timeout(GRACE);
                 return None;
             }
         }
     };
-    let bytes = reader.join().unwrap_or_default();
+    let Ok(bytes) = out_rx.recv_timeout(GRACE) else {
+        return Some(Err(Failed::Slow));
+    };
+    let err_bytes = err_rx.recv_timeout(GRACE).unwrap_or_default();
     Some(if !status.success() {
-        Err(Failed::Empty)
+        match stderr_words(&err_bytes) {
+            Some(why) => Err(Failed::Said(why)),
+            None => Err(Failed::Empty),
+        }
     } else if (bytes.len() as u64) > OUTPUT_MOST {
         Err(Failed::Large)
     } else {
         Ok(bytes)
     })
+}
+
+/// What a tool said on stderr, made fit to show: cleaned, stripped of any
+/// harness tag, one line of it, bounded. Nothing when it said nothing.
+fn stderr_words(bytes: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(bytes);
+    let cleaned = crate::text::clean(&text);
+    let text = crate::acp::prose(&cleaned);
+    let text = crate::text::one_line(&text);
+    let text = text.trim();
+    if text.is_empty() {
+        None
+    } else {
+        Some(text.chars().take(160).collect())
+    }
 }
 
 /// The image on the clipboard: a file's, or its bytes.
@@ -146,6 +192,7 @@ pub(crate) fn image() -> Result<Clip, String> {
             Failed::Slow => slow(),
             Failed::Large => large(),
             Failed::Empty => none(),
+            Failed::Said(why) => format!("The clipboard could not be read: {why}"),
         })?;
         let written = String::from_utf8_lossy(&written).into_owned();
         // A path ends with its line, spaces kept.
@@ -155,24 +202,58 @@ pub(crate) fn image() -> Result<Clip, String> {
         }
         return from_hex(&written).map(Clip::Image).ok_or_else(none);
     }
-    let tools: [(&str, &[&str]); 2] = [
+    // PNG first, then JPEG, then WebP: a clipboard holding only one of
+    // them is no less an image. A tool that fails, is slow or overflows
+    // does not end the search: the other tool, and the other spellings,
+    // may still have it.
+    let tools: [(&str, &[&str]); 6] = [
         ("wl-paste", &["--type", "image/png"]),
-        (
-            "xclip",
-            &["-selection", "clipboard", "-t", "image/png", "-o"],
-        ),
+        ("xclip", &["-selection", "clipboard", "-t", "image/png", "-o"]),
+        ("wl-paste", &["--type", "image/jpeg"]),
+        ("xclip", &["-selection", "clipboard", "-t", "image/jpeg", "-o"]),
+        ("wl-paste", &["--type", "image/webp"]),
+        ("xclip", &["-selection", "clipboard", "-t", "image/webp", "-o"]),
     ];
-    let mut ran = false;
+    let (mut ran, mut empty, mut is_large, mut slow_count) = (false, false, false, 0);
+    let mut diagnostic: Option<String> = None;
     for (program, args) in tools {
         match said(program, args) {
             Some(Ok(bytes)) if !bytes.is_empty() => return Ok(Clip::Image(bytes)),
-            Some(Err(Failed::Large)) => return Err(large()),
-            Some(Err(Failed::Slow)) => return Err(slow()),
-            Some(_) => ran = true,
+            Some(Ok(_)) => {
+                ran = true;
+                empty = true;
+            }
+            Some(Err(Failed::Large)) => {
+                ran = true;
+                is_large = true;
+            }
+            Some(Err(Failed::Slow)) => {
+                ran = true;
+                slow_count += 1;
+                // Both tools slow on the same owner: asking again in
+                // another spelling waits on the same silence.
+                if slow_count >= 2 {
+                    break;
+                }
+            }
+            Some(Err(Failed::Said(why))) => {
+                ran = true;
+                diagnostic = Some(why);
+            }
+            Some(Err(Failed::Empty)) => ran = true,
             None => {}
         }
     }
-    if ran {
+    if is_large {
+        Err(large())
+    } else if slow_count > 0 {
+        Err(slow())
+    } else if empty {
+        // A tool read the clipboard and it held no image.
+        Err(none())
+    } else if let Some(why) = diagnostic {
+        Err(format!("The clipboard could not be read: {why}"))
+    } else if ran {
         Err(none())
     } else {
         Err("To paste an image, install wl-clipboard or xclip.".to_string())
@@ -203,5 +284,15 @@ mod tests {
         assert_eq!(said("false", &[]), Some(Err(Failed::Empty)));
         assert_eq!(said("sleep", &["5"]), Some(Err(Failed::Slow)));
         assert_eq!(said("uh-tui-no-such-tool", &[]), None);
+    }
+
+    // A tool that fails says why, and the why is kept: an environment it
+    // cannot run in must not read as a clipboard holding nothing.
+    #[test]
+    fn a_failing_tool_says_why() {
+        assert_eq!(
+            said("sh", &["-c", "echo boom >&2; exit 3"]),
+            Some(Err(Failed::Said("boom".to_string())))
+        );
     }
 }

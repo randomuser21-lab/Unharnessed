@@ -34,6 +34,9 @@ pub(crate) struct Models {
     /// The one Enter picks, among those shown, and the first one in view.
     pub at: usize,
     pub top: usize,
+    /// Whether the chosen row is kept in view: the arrows and the opening
+    /// set it, the wheel clears it, so rows can be read past the choice.
+    pub follow: bool,
 }
 
 /// The menu that is open over the message box.
@@ -70,32 +73,55 @@ impl Models {
     /// The arrows: the model Enter picks moves `by` rows, round the `count` shown.
     pub(crate) fn step(&mut self, by: isize, count: usize) {
         if count > 0 {
-            let at = self.at.min(count - 1).cast_signed() + by;
+            let at = self.enter_at(count).cast_signed() + by;
             self.at = at.rem_euclid(count.cast_signed()).cast_unsigned();
         }
         self.reveal(count);
     }
 
-    /// The wheel: the rows in view move `by`, of the `count` shown.
+    /// The wheel: the rows in view move `by`, of the `count` shown, past
+    /// the chosen row if it will: scrolling is reading, not choosing.
     pub(crate) fn roll(&mut self, by: isize, count: usize) {
         let most = count.saturating_sub(ROWS);
         self.top = self.top.saturating_add_signed(by).min(most);
-        self.reveal(count);
+        self.follow = false;
     }
 
     /// A new search starts at its first result.
     pub(crate) fn searched(&mut self) {
         self.at = 0;
         self.top = 0;
+        self.follow = true;
     }
 
-    /// The model Enter picks is in view.
+    /// The place Enter picks among `count` shown, clamped: the list may
+    /// have shrunk under the menu while it stands open.
+    #[must_use]
+    pub(crate) fn enter_at(&self, count: usize) -> usize {
+        self.at.min(count.saturating_sub(1))
+    }
+
+    /// `at` and `top` brought back inside `count` shown.
+    #[allow(dead_code)] // for the Enter path in `live/menus.rs` (its slice)
+    pub(crate) fn clamp(&mut self, count: usize) {
+        self.at = self.enter_at(count);
+        self.top = self.top.min(count.saturating_sub(ROWS));
+    }
+
+    /// The model Enter picks is in view, and stays there until the wheel.
     fn reveal(&mut self, count: usize) {
-        let most = count.saturating_sub(ROWS);
+        self.reveal_in(count, ROWS);
+    }
+
+    /// The model Enter picks is in view within `visible` rows.
+    fn reveal_in(&mut self, count: usize, visible: usize) {
+        let visible = visible.max(1);
+        let most = count.saturating_sub(visible);
         self.top = (self.top)
             .min(self.at)
-            .max((self.at + 1).saturating_sub(ROWS))
+            .max((self.at + 1).saturating_sub(visible))
             .min(most);
+        self.follow = true;
     }
 }
 
@@ -184,16 +210,32 @@ pub(crate) fn draw(
     area: (u16, u16, u16, u16),
 ) -> Option<(u16, Vec<Area>)> {
     let column = usize::from(area.3);
+    let room = room(area);
     match pick {
         Pick::Models(models) => {
-            let (wide, entries) = models_entries(models, chat, ui, column, room(area));
+            let (wide, entries) = models_entries(models, chat, ui, column, room);
+            let entries = fitted(entries, room);
             frame(canvas, area, wide, &entries, 0.08)
         }
         Pick::Effort => {
             let (wide, entries) = effort_entries(chat, ui, column);
+            let entries = fitted(entries, room);
             frame(canvas, area, wide, &entries, 0.08)
         }
     }
+}
+
+/// `entries` within `room` rows: blank rows go first, then rows from the
+/// top (a menu's heading or search), never the last row: a picker too
+/// short for its heading must still show what its keys act on.
+fn fitted(mut entries: Vec<Entry>, room: usize) -> Vec<Entry> {
+    while entries.len() > room && entries.len() > 1 {
+        match entries.iter().position(|entry| entry.glyphs.is_empty()) {
+            Some(blank) if entries.len() > 2 || room == 0 => entries.remove(blank),
+            _ => entries.remove(0),
+        };
+    }
+    entries
 }
 
 /// What is said of the models, each thing in a column of its own as
@@ -202,13 +244,17 @@ pub(crate) fn draw(
 struct Said {
     /// Each column's width; those of the price are let go of where the menu is narrow.
     wide: [usize; 3],
-    columns: usize,
+    /// Which of the three columns show, in order: the first that has
+    /// anything in it when only one fits, be it the window's or a price's.
+    columns: Vec<usize>,
 }
 
 impl Said {
     /// How many cells the columns take, with the cells before each.
     fn width(&self) -> usize {
-        (self.wide.iter().take(self.columns))
+        self.columns
+            .iter()
+            .filter_map(|at| self.wide.get(*at))
             .filter(|wide| **wide > 0)
             .map(|wide| wide + COLUMN)
             .sum()
@@ -216,16 +262,19 @@ impl Said {
 
     fn of(&self, model: &Model, ink: Ink) -> Vec<Glyph> {
         let said = specs(model);
-        let columns = (said.iter().zip(self.wide).take(self.columns)).filter(|(_, wide)| *wide > 0);
         // Each to the right of its column, the cells before it kept.
         let mut out = String::new();
-        for (said, wide) in columns {
-            let said = said.as_deref().unwrap_or_default();
-            let pad = (wide + COLUMN).saturating_sub(said.chars().count());
+        for at in &self.columns {
+            let Some(wide) = self.wide.get(*at).filter(|wide| **wide > 0) else {
+                continue;
+            };
+            let said = said.get(*at).and_then(Option::as_deref).unwrap_or_default();
+            let said = crate::acp::prose(said);
+            let pad = (wide + COLUMN).saturating_sub(width_of(&said));
             for _ in 0..pad {
                 out.push(' ');
             }
-            out.push_str(said);
+            out.push_str(&said);
         }
         glyphs(&out, ink, 0)
     }
@@ -245,9 +294,10 @@ fn model_row(
 ) -> Vec<Glyph> {
     let ink = if lit { Ink::text() } else { Ink::of(INK, 0.78) };
     let dim = if lit { Ink::muted() } else { Ink::faint() };
-    let mut left = glyphs(&model.name, ink, 0);
+    let mut left = glyphs(&crate::acp::prose(&model.name), ink, 0);
     left.extend(glyphs("  ", dim, 0));
-    left.extend(glyphs(&maker(providers, &model.provider), dim, 0));
+    let maker = maker(providers, &model.provider);
+    left.extend(glyphs(&crate::acp::prose(&maker), dim, 0));
     if keyless {
         left.extend(glyphs(NO_KEY, Ink::faint(), 0));
     }
@@ -283,28 +333,46 @@ fn models_entries(
     // Whether a model is one of a provider the agent's list says has no key;
     // nothing is said of one whose provider is unknown, or while the list is.
     let keyless = |model: &Model| connected(listed, &model.provider) == Some(false);
+    // Each provider's name once, not once per model per frame: the rows
+    // below are rebuilt every frame the menu stands.
+    let makers: std::collections::HashMap<&str, String> = (chat.models.iter())
+        .map(|model| model.provider.as_str())
+        .collect::<std::collections::HashSet<_>>()
+        .into_iter()
+        .map(|id| (id, maker(providers, id)))
+        .collect();
     // As wide as the widest of all its models: it keeps its width, and
     // its columns theirs, while they are searched.
     let mut said = Said {
         wide: [0; 3],
-        columns: 3,
+        columns: vec![0, 1, 2],
     };
     let mut names = 0;
     for model in &chat.models {
-        let mut name = format!("{}  {}", model.name, maker(providers, &model.provider));
-        // The mark of a missing key keeps its cells too.
+        let maker_name = makers.get(model.provider.as_str()).map_or("", String::as_str);
+        // The mark of a missing key keeps its cells too. Widths are the
+        // stripped cells the screen shows, counted without building the row.
+        let mut name = width_of(&crate::acp::prose(&model.name))
+            + 2
+            + width_of(&crate::acp::prose(maker_name));
         if keyless(model) {
-            name.push_str(NO_KEY);
+            name += width_of(NO_KEY);
         }
-        names = names.max(width_of(&name));
+        names = names.max(name);
         for (wide, said) in said.wide.iter_mut().zip(specs(model)) {
-            *wide = (*wide).max(said.map_or(0, |said| said.chars().count()));
+            *wide = (*wide).max(said.map_or(0, |said| width_of(&said)));
         }
     }
     let most = column.min(WIDE_MAX);
-    // Where the names would be cut short for it, the price is let go of.
+    // Where the names would be cut short for it, the price is let go of:
+    // keep the first column that has anything in it, window or price.
     if NAME_LEAST.min(names) + said.width() + 3 + 4 > most {
-        said.columns = 1;
+        let first_filled = said
+            .wide
+            .iter()
+            .position(|wide| *wide > 0)
+            .unwrap_or(0);
+        said.columns = vec![first_filled];
     }
     let wide = (names + said.width() + 3 + 4).clamp(WIDE_MIN.min(most), most);
     let inner = wide.saturating_sub(4);
@@ -321,20 +389,44 @@ fn models_entries(
         let row = laid.rows.into_iter().next().unwrap_or_default();
         with_caret(row, laid.caret.1, caret)
     };
-    let mut entries = vec![Entry::of(search), Entry::blank()];
     let shown = models.shown(chat);
+    // Header rows the room affords: search and its blank go only when a
+    // model row would otherwise not show at all.
+    let header = 2.min(room.saturating_sub(1));
+    let mut entries = Vec::new();
+    if header >= 1 {
+        entries.push(Entry::of(search));
+    }
+    if header >= 2 {
+        entries.push(Entry::blank());
+    }
     if shown.is_empty() {
         let none = if chat.models.is_empty() {
             "No model yet.".to_string()
         } else {
-            format!("No model matches “{}”.", models.query.text().trim())
+            format!("No model matches \u{201c}{}\u{201d}.", models.query.text().trim())
         };
         entries.push(Entry::of(fit(glyphs(&none, Ink::muted(), 0), inner)));
         return (wide, entries);
     }
-    let rows = shown.len().min(ROWS).min(room.saturating_sub(2)).max(1);
-    let from = models.top.min(shown.len() - rows);
-    let at = models.at.min(shown.len() - 1);
+    let rows = shown
+        .len()
+        .min(ROWS)
+        .min(room.saturating_sub(header))
+        .max(1);
+    let at = models.enter_at(shown.len());
+    // The first row in view: the stored top within the rows that fit, and
+    // — while the choice is followed — moved just enough to hold the
+    // choice in those rows, not the full ROWS the state was kept by.
+    let mut from = models.top.min(shown.len() - rows);
+    if models.follow {
+        if at < from {
+            from = at;
+        } else if at >= from + rows {
+            from = at + 1 - rows;
+        }
+        from = from.min(shown.len() - rows);
+    }
     for (place, model) in shown.into_iter().enumerate().skip(from).take(rows) {
         let spot = Spot::Choice(place);
         let lit = place == at;
@@ -362,11 +454,11 @@ fn effort_entries(chat: &Chat, ui: &Ui, column: usize) -> (usize, Vec<Entry>) {
     let names: Vec<String> = chat
         .efforts
         .iter()
-        .map(|level| effort_name(level))
+        .map(|level| crate::acp::prose(&effort_name(level)).into_owned())
         .collect();
-    let wides: Vec<usize> = (names.iter())
-        .map(|name| name.chars().count().max(3))
-        .collect();
+    // Widths in cells, not characters: a wide or combining name must
+    // land its label on its stretch's cells.
+    let wides: Vec<usize> = (names.iter()).map(|name| width_of(name).max(3)).collect();
     let total = |gap: usize| wides.iter().sum::<usize>() + gap * wides.len().saturating_sub(1);
     let gap = if total(2) + 4 <= column { 2 } else { 1 };
     let used = (chat.effort.as_ref())
@@ -432,7 +524,9 @@ fn effort_entries(chat: &Chat, ui: &Ui, column: usize) -> (usize, Vec<Entry>) {
             (false, true) => Ink::of(INK, 0.78),
             (false, false) => Ink::faint(),
         };
-        let label = glyphs(&format!("{name:<wide$}"), ink, 0);
+        let mut label = glyphs(name, ink, 0);
+        let pad = wide.saturating_sub(width(&label));
+        label.extend(glyphs(&" ".repeat(pad), ink, 0));
         labels.extend(label);
         // A click between two levels lands on the nearer one; the rows start two cells in.
         let start = starts[at];
@@ -455,4 +549,129 @@ fn effort_entries(chat: &Chat, ui: &Ui, column: usize) -> (usize, Vec<Entry>) {
         },
     ];
     (wide, entries)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::Model;
+
+    fn model(name: &str, window: u64, cost: Option<(f64, f64)>) -> Model {
+        Model {
+            value: format!("[\"p\", \"{name}\"]"),
+            id: name.to_string(),
+            name: name.to_string(),
+            provider: "p".to_string(),
+            window,
+            cost,
+            input: Vec::new(),
+        }
+    }
+
+    fn chat(models: Vec<Model>) -> Chat {
+        let mut chat = Chat::default();
+        chat.models = models;
+        chat
+    }
+
+    fn text_of(entries: &[Entry]) -> String {
+        entries
+            .iter()
+            .flat_map(|entry| entry.glyphs.iter())
+            .map(|glyph| {
+                let mut text = glyph.ch.to_string();
+                text.push_str(glyph.more.as_deref().unwrap_or_default());
+                text
+            })
+            .collect::<String>()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    // How the menu's window can fail, listed before the code: the reveal
+    // kept by the full ROWS while a short screen shows fewer, leaving the
+    // chosen row dark; the wheel pinned to the choice; a choice left past
+    // the end of a list that shrank; a short screen showing no row at all
+    // while its keys act; the price column dropped with the empty window
+    // column; an agent's tag in a model's name reaching the screen.
+    #[test]
+    fn the_chosen_row_stays_in_view_at_any_height() {
+        let mut models = Models::default();
+        models.at = 20;
+        models.reveal_in(50, 3);
+        assert!(models.top <= models.at && models.at < models.top + 3, "{models:?}", models = models.top);
+
+        // The wheel scrolls past the choice; an arrow follows it again.
+        let mut models = Models::default();
+        models.roll(3, 50);
+        assert_eq!(models.top, 3);
+        assert!(!models.follow);
+        models.roll(3, 50);
+        assert_eq!(models.top, 6);
+        models.step(1, 50);
+        assert!(models.follow);
+        assert!(models.top <= models.at && models.at < models.top + ROWS);
+
+        // A list that shrank under the menu: Enter's place is clamped.
+        let mut models = Models::default();
+        models.at = 49;
+        assert_eq!(models.enter_at(5), 4);
+        models.clamp(5);
+        assert_eq!(models.at, 4);
+    }
+
+    #[test]
+    fn a_short_screen_still_shows_what_the_keys_act_on() {
+        let models_list: Vec<Model> = (0..10)
+            .map(|at| model(&format!("m{at}"), 1000, None))
+            .collect();
+        let chat = chat(models_list);
+        let mut models = Models::default();
+        models.at = 5;
+        models.follow = true;
+        let (_wide, entries) = models_entries(&models, &chat, &Ui::default(), 88, 2);
+        assert!(entries.len() <= 2, "{}", entries.len());
+        assert!(entries.iter().any(|entry| entry.lit));
+        let shown = text_of(&entries);
+        assert!(shown.contains("m5"), "{shown}");
+
+        // Through draw, at a height whose room is two rows.
+        let mut canvas = Canvas::new(88, 20);
+        let pick = Pick::Models(models);
+        assert!(draw(&mut canvas, &pick, &chat, &Ui::default(), (0, 15, 20, 88)).is_some());
+        let shown = canvas.text(0, 0, 88, 20);
+        assert!(shown.contains("m5"), "{shown}");
+
+        // The effort menu at the same height shows its levels' names.
+        let mut chat = Chat::default();
+        chat.efforts = vec!["low".to_string(), "medium".to_string(), "high".to_string()];
+        chat.effort = Some("medium".to_string());
+        let mut canvas = Canvas::new(88, 20);
+        assert!(draw(&mut canvas, &Pick::Effort, &chat, &Ui::default(), (0, 15, 20, 88)).is_some());
+        let shown = canvas.text(0, 0, 88, 20);
+        assert!(shown.contains("Medium"), "{shown}");
+    }
+
+    #[test]
+    fn the_price_shows_when_the_window_column_is_empty() {
+        let name = "a-very-long-model-name-for-the-menu";
+        let chat = chat(vec![model(name, 0, Some((1.0, 2.0)))]);
+        let models = Models::default();
+        let (_wide, entries) = models_entries(&models, &chat, &Ui::default(), 40, 10);
+        let shown = text_of(&entries);
+        assert!(shown.contains("/M in"), "{shown}");
+    }
+
+    #[test]
+    fn a_tag_in_a_models_name_is_not_shown() {
+        let tag = "<acp tokens=\"1\" type=\"assistant\">m00001</acp>";
+        let chat = chat(vec![model(&format!("{tag}Cool"), 1000, None)]);
+        let models = Models::default();
+        let (_wide, entries) = models_entries(&models, &chat, &Ui::default(), 88, 10);
+        let shown = text_of(&entries);
+        assert!(!shown.contains("acp"), "{shown}");
+        assert!(!shown.contains("m00001"), "{shown}");
+        assert!(shown.contains("Cool"), "{shown}");
+    }
 }

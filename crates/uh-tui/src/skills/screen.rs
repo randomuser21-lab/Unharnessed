@@ -110,16 +110,16 @@ fn row(row: &Skill, columns: &Columns, lit: bool, inner: usize) -> Row {
     };
     let right = glyphs(state.said(), ink, 0);
     let at = inner.saturating_sub(width(&right));
-    let room = at.saturating_sub(2 + columns.lead());
-    let source = match row.source.as_str() {
-        "builtin" => "builtin",
-        "project" => "project",
-        "folder" => "folder",
-        _ => "user",
-    };
-    let mut text = fit(glyphs(&row.name, ink, 0), columns.name);
+    // The state is the point of the row: the name and source columns
+    // shrink to hold it whole at the least width, the description
+    // taking what is left, rather than the row running past the panel.
+    let name_w = columns.name.min(at.saturating_sub(columns.source + 4));
+    let source_w = columns.source.min(at.saturating_sub(name_w + 4));
+    let room = at.saturating_sub(name_w + source_w + 6);
+    let mut text = fit(glyphs(&row.name, ink, 0), name_w);
     text.extend(glyphs("  ", Ink::faint(), 0));
-    text.extend(fit(glyphs(source, Ink::faint(), 0), columns.source));
+    // The source as the agent wrote it: an unknown one is not relabelled.
+    text.extend(fit(glyphs(&row.source, Ink::faint(), 0), source_w));
     text.extend(glyphs("  ", Ink::faint(), 0));
     text.extend(fit(glyphs(&row.description, Ink::faint(), 0), room));
     text.extend(glyphs(
@@ -130,15 +130,31 @@ fn row(row: &Skill, columns: &Columns, lit: bool, inner: usize) -> Row {
     text.extend(right);
     let mut entry = Row::of(text);
     entry.lit = lit;
-    entry.spots.push((0, inner, Spot::Skill(row.path.clone())));
+    // The glyphs start two cells in (the frame's padding): the click
+    // lands where they stand, state included.
+    entry.spots.push((2, inner + 2, Spot::Skill(row.path.clone())));
     entry
 }
 
-/// A row of the panel's own words, lit when it is a heading.
+/// A row of words from the answer, lit when it is a heading: cleaned and
+/// stripped of harness tags here, at the drawing, since paths and
+/// refusals arrive as the agent wrote them.
 fn said(text: &str, ink: Ink, lit: bool, inner: usize) -> Row {
-    let mut entry = Row::of(fit(glyphs(text, ink, 0), inner));
+    let text = crate::acp::prose(text);
+    let text = crate::text::one_line(&crate::text::clean(&text));
+    let mut entry = Row::of(fit(glyphs(&text, ink, 0), inner));
     entry.lit = lit;
     entry
+}
+
+/// One row of the panel before it is drawn: only the rows in view are
+/// built into glyphs, so a long list of problems costs a frame what the
+/// screen shows, not what it hides.
+enum Draft {
+    Say(String, Ink, bool),
+    Folders,
+    Skill(usize),
+    Blank,
 }
 
 /// Draws the panel over the last rows of the column `area` gives (its left,
@@ -156,104 +172,169 @@ pub(crate) fn draw(
     let wide = WIDE_MAX.min(column).max(WIDE_MIN.min(column));
     let inner = wide.saturating_sub(4);
     let skills = &chat.skills;
-    let mut rows = Vec::new();
-    let mut chosen = None;
+    let mut drafts: Vec<Draft> = Vec::new();
+    // The chosen skill's row in `drafts`, and its refusal row under it
+    // when the agent refused it: the window's anchors.
+    let mut chosen: Option<usize> = None;
+    let mut chosen_end: Option<usize> = None;
+    let mut columns = Columns::of(&[]);
     match &skills.view {
         None => {
             let waiting = skills.unread.is_none();
-            let said = (skills.unread.as_deref()).unwrap_or("Reading the skills…");
+            let text = (skills.unread.as_deref()).unwrap_or("Reading the skills\u{2026}");
             let ink = if waiting { Ink::muted() } else { Ink::danger() };
-            rows.push(self::said(said, ink, false, inner));
+            drafts.push(Draft::Say(text.to_string(), ink, false));
         }
         Some(view) => {
+            // A view kept after a failed re-read (or the agent's leaving)
+            // is stale: said at the top, never shown as current.
+            if let Some(unread) = &skills.unread {
+                drafts.push(Draft::Say(unread.clone(), Ink::danger(), true));
+                drafts.push(Draft::Blank);
+            }
             // What keeps a skill from loading comes before any row, with the
             // path it is about: this panel exists to stop a silent failure.
             if !view.problems.is_empty() {
-                rows.push(said(
-                    "These keep a skill from loading:",
+                drafts.push(Draft::Say(
+                    "These keep a skill from loading:".to_string(),
                     Ink::danger(),
                     true,
-                    inner,
                 ));
                 for problem in &view.problems {
-                    rows.push(said(
-                        &format!("· {}", problem.message),
+                    drafts.push(Draft::Say(
+                        format!("\u{b7} {}", problem.message),
                         Ink::danger(),
                         false,
-                        inner,
                     ));
                     if let Some(path) = &problem.path {
-                        rows.push(said(path, Ink::faint(), false, inner));
+                        drafts.push(Draft::Say(path.clone(), Ink::faint(), false));
                     }
                 }
-                rows.push(Row::blank());
+                drafts.push(Draft::Blank);
             }
             // Once, at the top: a change is not the running agent's.
             if view.restart {
-                rows.push(said(
-                    "A change applies when the agent next starts: on → off says on now, off then.",
+                drafts.push(Draft::Say(
+                    "A change applies when the agent next starts: on \u{2192} off says on now, off then.".to_string(),
                     Ink::of(ACCENT, 0.8),
                     false,
-                    inner,
                 ));
-                rows.push(Row::blank());
+                drafts.push(Draft::Blank);
             }
             // The folders are read-only here: folder management is elsewhere.
             if !view.folders.is_empty() {
-                rows.push(said(
-                    &format!(
-                        "Folders on the skills setting, read-only here: {}",
-                        view.folders.join(", ")
-                    ),
-                    Ink::faint(),
-                    false,
-                    inner,
-                ));
-                rows.push(Row::blank());
+                drafts.push(Draft::Folders);
+                drafts.push(Draft::Blank);
             }
-            let all = &view.skills;
-            if all.is_empty() {
-                rows.push(said(
-                    "The agent resolves no skill.",
+            if view.skills.is_empty() {
+                drafts.push(Draft::Say(
+                    "The agent resolves no skill.".to_string(),
                     Ink::muted(),
                     false,
-                    inner,
                 ));
             }
-            let columns = Columns::of(all);
-            let on = (skills.cursor.on(all, |row| &row.path)).map(|row| row.path.clone());
-            for skill in all {
-                let lit = Some(&skill.path) == on.as_ref()
-                    || matches!(&ui.over, Some(Spot::Skill(path)) if path == &skill.path);
-                if lit && chosen.is_none() {
-                    chosen = Some(rows.len());
-                }
-                rows.push(row(skill, &columns, lit, inner));
-                // What the agent refused of it, under the row it belongs to.
-                if let Some(refused) = skills.asked.refused.get(&skill.path) {
-                    rows.push(said(refused, Ink::danger(), false, inner));
+            columns = Columns::of(&view.skills);
+            // At the least width the widest state still fits whole: the
+            // lead columns give up cells together, keeping their alignment.
+            let widest_state = view
+                .skills
+                .iter()
+                .map(|skill| width_of(State::of(skill.enabled, skill.active).said()))
+                .max()
+                .unwrap_or(0);
+            let lead_most = inner.saturating_sub(widest_state + 2);
+            if columns.lead() > lead_most {
+                let excess = columns.lead() - lead_most;
+                let cut = excess.min(columns.name.saturating_sub(1));
+                columns.name -= cut;
+                let excess = excess - cut;
+                let cut = excess.min(columns.source);
+                columns.source -= cut;
+                if columns.lead() > lead_most {
+                    columns.name = columns.name.saturating_sub(columns.lead() - lead_most);
                 }
             }
-            rows.push(Row::blank());
-            rows.push(said(
-                "↑↓ the row · space turns it on or off, through the agent · Esc closes",
+            let on = (skills.cursor.on(&view.skills, |row| &row.path)).map(|row| row.path.clone());
+            for (at, skill) in view.skills.iter().enumerate() {
+                if on.as_deref() == Some(skill.path.as_str()) && chosen.is_none() {
+                    chosen = Some(drafts.len());
+                }
+                drafts.push(Draft::Skill(at));
+                // What the agent refused of it, under the row it belongs to.
+                if let Some(refused) = skills.asked.refused.get(&skill.path) {
+                    if on.as_deref() == Some(skill.path.as_str()) && chosen_end.is_none() {
+                        chosen_end = Some(drafts.len());
+                    }
+                    drafts.push(Draft::Say(refused.clone(), Ink::danger(), false));
+                }
+            }
+            drafts.push(Draft::Blank);
+            drafts.push(Draft::Say(
+                "\u{2191}\u{2193} the row \u{b7} space turns it on or off, through the agent \u{b7} Esc closes".to_string(),
                 Ink::muted(),
                 false,
-                inner,
             ));
         }
     }
     let room = pick::room(area).min(ROWS_MAX);
-    if room == 0 || rows.is_empty() {
+    if room == 0 || drafts.is_empty() {
         return None;
     }
-    let shown = rows.len().min(room);
-    // The chosen row is in view, at the panel's end when the rows run past it.
-    let first = match chosen {
-        Some(at) if rows.len() > shown => at.saturating_sub(shown - 1).min(rows.len() - shown),
-        _ => 0,
-    };
-    pick::frame(canvas, area, wide, &rows[first..first + shown], TINT)
+    let shown = drafts.len().min(room);
+    let most = drafts.len() - shown;
+    // Where the panel stands is the cursor's kept place, not recomputed
+    // from the lit row each frame (a resting pointer would steal it):
+    // a reveal brought by an arrow moves it just enough, and a refusal
+    // landed under the chosen row brings its own row with it. At the
+    // opening the place is the top, problems and all.
+    let (top_cell, reveal_cell) = skills.cursor.place();
+    let mut first = top_cell.get().min(most);
+    if reveal_cell.take() {
+        if let Some(at) = chosen {
+            let end = chosen_end.unwrap_or(at);
+            if at < first {
+                first = at;
+            } else if end >= first + shown {
+                first = (end + 1).saturating_sub(shown).min(most).min(at);
+            }
+        }
+    }
+    if let (Some(at), Some(end)) = (chosen, chosen_end) {
+        if at >= first && at < first + shown && end >= first + shown && shown >= 2 {
+            first = (end + 1 - shown).min(most);
+        }
+    }
+    top_cell.set(first);
+    let on_path = (skills.view.as_ref()).and_then(|view| {
+        chosen.and_then(|_| skills.cursor.on(&view.skills, |row| &row.path).map(|row| row.path.clone()))
+    });
+    let rows: Vec<Row> = drafts[first..first + shown]
+        .iter()
+        .map(|draft| match draft {
+            Draft::Say(text, ink, lit) => said(text, *ink, *lit, inner),
+            Draft::Folders => {
+                let folders = skills
+                    .view
+                    .as_ref()
+                    .map_or_else(String::new, |view| view.folders.join(", "));
+                said(
+                    &format!("Folders on the skills setting, read-only here: {folders}"),
+                    Ink::faint(),
+                    false,
+                    inner,
+                )
+            }
+            Draft::Skill(at) => {
+                let view = skills.view.as_ref().expect("a skill row of a view");
+                let skill = &view.skills[*at];
+                let lit = on_path.as_deref() == Some(skill.path.as_str())
+                    || matches!(&ui.over, Some(Spot::Skill(path)) if path == &skill.path);
+                row(skill, &columns, lit, inner)
+            }
+            Draft::Blank => Row::blank(),
+        })
+        .collect();
+    pick::frame(canvas, area, wide, &rows, TINT)
 }
 
 #[cfg(test)]
@@ -451,5 +532,108 @@ mod tests {
         assert_eq!(on(&cursor).as_deref(), Some("a"));
         cursor.chosen = Some("/skills/gone/SKILL.md".to_string());
         assert_eq!(on(&cursor).as_deref(), Some("a"));
+    }
+
+    fn read_listing(result: serde_json::Value) -> crate::skills::Skills {
+        let mut listing = super::super::Skills::default();
+        assert!(listing.sent(1, super::super::LIST, &json!({})));
+        let frame = json!({ "jsonrpc": "2.0", "id": 1, "result": result });
+        assert_eq!(listing.answered(1, &frame), Some(true));
+        listing
+    }
+
+    fn many(count: usize) -> Vec<serde_json::Value> {
+        (0..count)
+            .map(|at| listed(&format!("skill{at}"), "user", true, true))
+            .collect()
+    }
+
+    // How the window can fail, listed before the code: problems above the
+    // first skill pushed out of view at the opening; a refusal under the
+    // chosen row at the window's end cut off; a resting pointer stealing
+    // the scroll from the cursor; the state cut at the least width; a
+    // stale view shown as current after a failed re-read; a click landing
+    // two cells off the row it names.
+    #[test]
+    fn the_window_opens_on_the_problems_and_holds_the_refusal() {
+        let problems: Vec<serde_json::Value> = (0..30)
+            .map(|at| json!({ "message": format!("bad {at}") }))
+            .collect();
+        let mut chat = Chat::default();
+        chat.skills = read_listing(json!({
+            "skills": many(5),
+            "problems": problems,
+        }));
+        let mut canvas = Canvas::new(100, 40);
+        draw(&mut canvas, &chat, &Ui::default(), (0, 0, 40, 100));
+        let shown = flat(&canvas);
+        assert!(shown.contains("keep a skill from loading"), "{shown}");
+        assert!(shown.contains("bad 0"), "{shown}");
+
+        // The chosen last skill, refused: its refusal row is in view.
+        let mut listing = read_listing(json!({ "skills": many(25) }));
+        listing.cursor.chosen = Some("/skills/skill24/SKILL.md".to_string());
+        listing.cursor.reveal();
+        listing
+            .asked
+            .refused
+            .insert("/skills/skill24/SKILL.md".to_string(), "refused24 reason".to_string());
+        let mut chat = Chat::default();
+        chat.skills = listing;
+        let mut canvas = Canvas::new(100, 40);
+        draw(&mut canvas, &chat, &Ui::default(), (0, 0, 40, 100));
+        let shown = flat(&canvas);
+        assert!(shown.contains("skill24"), "{shown}");
+        assert!(shown.contains("refused24 reason"), "{shown}");
+
+        // A pointer resting on the first row does not move the window
+        // from the cursor's kept place.
+        let mut listing = read_listing(json!({ "skills": many(25) }));
+        listing.cursor.chosen = Some("/skills/skill20/SKILL.md".to_string());
+        listing.cursor.show(8);
+        let mut chat = Chat::default();
+        chat.skills = listing;
+        let mut ui = Ui::default();
+        ui.over = Some(Spot::Skill("/skills/skill0/SKILL.md".to_string()));
+        let mut canvas = Canvas::new(100, 40);
+        draw(&mut canvas, &chat, &ui, (0, 0, 40, 100));
+        let shown = flat(&canvas);
+        assert!(shown.contains("skill20"), "{shown}");
+        assert!(
+            !shown.split_whitespace().any(|word| word == "skill0"),
+            "{shown}"
+        );
+    }
+
+    #[test]
+    fn narrow_and_stale_rows_still_say_their_state() {
+        // At the least width the state and source stand whole.
+        let mut chat = Chat::default();
+        chat.skills = read_listing(json!({
+            "skills": [listed("averyverylongskillnamethatislong", "builtin", true, false)],
+        }));
+        let mut canvas = Canvas::new(44, 20);
+        draw(&mut canvas, &chat, &Ui::default(), (0, 0, 20, 44));
+        let shown = canvas.text(0, 0, 44, 20);
+        assert!(shown.contains("builtin"), "{shown}");
+        assert!(shown.contains("off \u{2192} on"), "{shown}");
+
+        // A kept view after a failed re-read says it is stale at the top.
+        let mut listing = read_listing(json!({ "skills": many(1) }));
+        listing.unread = Some("The agent's skills could not be read.".to_string());
+        let mut chat = Chat::default();
+        chat.skills = listing;
+        let mut canvas = Canvas::new(100, 40);
+        let (_first, spots) = draw(&mut canvas, &chat, &Ui::default(), (0, 0, 40, 100))
+            .expect("the panel shows");
+        let shown = flat(&canvas);
+        assert!(shown.contains("could not be read"), "{shown}");
+        assert!(shown.contains("skill0"), "{shown}");
+        // The row is clicked where its glyphs stand, two cells in.
+        let spot = spots
+            .iter()
+            .find(|spot| spot.spot == Spot::Skill("/skills/skill0/SKILL.md".to_string()))
+            .expect("the row's spot");
+        assert_eq!(spot.from, 2);
     }
 }
