@@ -1,10 +1,10 @@
-use uh_types::acp::config_options::{ConfigValue, SessionConfigOption};
+use uh_types::acp::config_options::{ConfigValue, ModelPair, SessionConfigOption};
 use uh_types::acp::types::AcpStopReason;
 
 use super::wire;
 use super::{
-    clean, history, models, why, Asked, Chat, Item, Kind, Message, Preview, Set, Tone, Turn,
-    TurnState, Value, LONG_AGO,
+    clean, history, models, screened, why, Asked, Chat, Item, Kind, Message, Preview, Set, Tone,
+    Turn, TurnState, Value, LONG_AGO,
 };
 
 impl Chat {
@@ -54,13 +54,14 @@ impl Chat {
             Asked::History => {
                 self.history_error = result
                     .is_none()
-                    .then(|| why(frame, "The conversations could not be listed."));
+                    .then(|| screened(&why(frame, "The conversations could not be listed.")));
                 if let Some(result) = result {
                     self.history = Some(history::listed(result));
                 }
             }
             Asked::Forget(session) => {
-                self.history_error = (result.is_none()).then(|| why(frame, "It was not deleted."));
+                self.history_error = (result.is_none())
+                    .then(|| screened(&why(frame, "It was not deleted.")));
                 if let (Some(_), Some(saved)) = (result, &mut self.history) {
                     saved.retain(|chat| chat.id != session);
                 }
@@ -74,29 +75,59 @@ impl Chat {
                     None => Err(why(frame, "the agent did not say why")),
                 });
             }
-            // Stopped, or already ended: its list says which. Refused, it runs on.
+            // Stopped, or already ended: its list says which. The answer
+            // always carries `killed`: anything but `true` (refused, or
+            // still running when the agent looked) means it runs on, and
+            // the panel must show so instead of a stop that never was.
             Asked::Kill(command) => {
-                if result.is_none() {
+                let killed = result
+                    .and_then(|result| result.get("killed"))
+                    .and_then(Value::as_bool)
+                    == Some(true);
+                if !killed {
                     self.kernel.unstopped(&command);
                 }
             }
             Asked::Tail(command) => {
-                if let Some(tail) = result
+                match result
                     .and_then(|result| result.get("tail"))
                     .and_then(Value::as_str)
                 {
-                    self.kernel.tail(now, &command, tail);
+                    Some(tail) => {
+                        self.tail_backoff.remove(&command);
+                        self.kernel.tail(now, &command, tail);
+                    }
+                    // No lines (refused, or the kernel wedged): say so
+                    // once and ask again less and less often (`wanted`
+                    // holds the command back until then), instead of
+                    // frozen lines under requests every second for ever.
+                    None => {
+                        let failures = self
+                            .tail_backoff
+                            .get(&command)
+                            .map_or(1, |(failures, _)| failures + 1);
+                        let wait = (1u64 << failures.min(5)) as f64;
+                        self.tail_backoff
+                            .insert(command.clone(), (failures, now + wait.min(30.0)));
+                        if failures == 1 {
+                            let text = format!(
+                                "The last lines of {command} could not be read: {}",
+                                why(frame, "no lines came back")
+                            );
+                            self.line(now, vec![(Tone::Warning, text)]);
+                        }
+                    }
                 }
             }
             Asked::Preview(name) => {
                 let preview = match result {
                     Some(result) => Ok(Preview {
-                        text: clean(
+                        text: screened(&clean(
                             result
                                 .get("preview")
                                 .and_then(Value::as_str)
                                 .unwrap_or_default(),
-                        ),
+                        )),
                         code: result.get("style").and_then(Value::as_str) == Some("code"),
                         truncated: result.get("truncated").and_then(Value::as_bool) == Some(true),
                     }),
@@ -190,11 +221,21 @@ impl Chat {
         self.line(now, vec![(Tone::Error, text)]);
     }
 
-    /// The model of value `value` is the one in use.
+    /// The model of value `value` is the one in use. A value no listed
+    /// model has is still a pair (`["provider", "model"]` on the wire):
+    /// read it as one, so the bar names the model and its provider
+    /// instead of showing the pair as written.
     pub(super) fn choose(&mut self, value: &str) {
-        let model = self.models.iter().find(|model| model.value == value);
-        self.maker = model.map(|model| model.provider.clone());
-        self.model = Some(model.map_or_else(|| clean(value), |model| model.name.clone()));
+        let found = self.models.iter().find(|model| model.value == value);
+        let (maker, name) = match found {
+            Some(model) => (Some(model.provider.clone()), screened(&model.name)),
+            None => match ModelPair::from_wire(value) {
+                Some(pair) => (Some(pair.provider), screened(&pair.model)),
+                None => (None, screened(&clean(value))),
+            },
+        };
+        self.maker = maker;
+        self.model = Some(name);
         self.chosen = Some(value.to_string());
         self.remark();
     }
@@ -212,9 +253,9 @@ impl Chat {
             .map(|model| {
                 if models::connected(self.providers.list.as_deref(), &model.provider) == Some(false)
                 {
-                    format!("{}{}", model.name, models::NO_KEY)
+                    format!("{}{}", screened(&model.name), models::NO_KEY)
                 } else {
-                    model.name.clone()
+                    screened(&model.name)
                 }
             });
         if let Some(named) = named {
@@ -246,7 +287,10 @@ impl Chat {
     pub(super) fn line(&mut self, now: f64, notices: Vec<(Tone, String)>) {
         let kinds = notices
             .into_iter()
-            .map(|(tone, text)| Kind::Notice { tone, text });
+            .map(|(tone, text)| Kind::Notice {
+                tone,
+                text: screened(&text),
+            });
         self.lines(now, kinds.collect());
     }
 
@@ -321,7 +365,7 @@ impl Chat {
         self.providers.stopped();
         // What ends the dead end: without an agent nothing can be sent, and
         // the one action that works is a new chat's.
-        let how = clean(how);
+        let how = screened(&clean(how));
         let how = if how.ends_with(['.', '!', '?']) {
             format!("{how} /new starts a new chat.")
         } else {
@@ -329,7 +373,7 @@ impl Chat {
         };
         let mut notices = vec![(Tone::Error, how)];
         if !said.is_empty() {
-            notices.push((Tone::Info, clean(&said.join("\n"))));
+            notices.push((Tone::Info, screened(&clean(&said.join("\n")))));
         }
         self.line(now, notices);
     }
@@ -355,7 +399,9 @@ impl Chat {
     pub(crate) fn unsent(&mut self, now: f64, message: Message, why: &str) {
         let mut turn = Turn::new(
             now,
-            TurnState::Failed(format!("It could not go back to the message: {why}")),
+            TurnState::Failed(screened(&format!(
+                "It could not go back to the message: {why}"
+            ))),
         );
         turn.prompt = Some(message.text);
         turn.images = message.images;

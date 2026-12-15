@@ -190,8 +190,10 @@ impl Chat {
                 .map(|block| block.text)
         });
         if let Some(text) = text {
-            // As it was written: the links of its mentions are the agent's.
-            let text = clean(without_links(&text));
+            // As it was written, links aside: the links of its mentions
+            // are the agent's, the rest is the user's own text, kept
+            // verbatim for the same reason `message` keeps it.
+            let text = without_links(&text).to_string();
             match &mut turn.prompt {
                 Some(prompt) if !prompt.is_empty() => {
                     prompt.push('\n');
