@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::UnicodeWidthStr;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::theme::{Rgb, ACCENT, DANGER, FAINT, INK, MUTED};
 
@@ -194,7 +194,13 @@ pub(crate) fn clean(text: &str) -> String {
 /// the next. What `out` holds before it is taken as the line the text starts
 /// on: a carriage return rewrites it, a tab lands on the columns after it.
 pub(crate) fn clean_into(out: &mut String, text: &str) {
-    Cleaner::starting_at(out.len()).feed_str(out, text);
+    let line = out.rfind('\n').map_or(0, |at| at + 1);
+    let column = UnicodeWidthStr::width(&out[line..]);
+    // `starting_at` begins a line at column 0; the line `out`
+    // already holds sets the column a tab in `text` lands on.
+    let mut cleaner = Cleaner::starting_at(line);
+    cleaner.column = column;
+    cleaner.feed_str(out, text);
 }
 
 /// Text cleaned a piece at a time, as a stream arrives: the state a whole
@@ -206,7 +212,7 @@ pub(crate) fn clean_into(out: &mut String, text: &str) {
 pub(crate) struct Cleaner {
     /// Where the line being written starts in the output.
     line: usize,
-    /// The characters the current line holds, for a tab's width.
+    /// The cells the current line holds, for a tab's width.
     column: usize,
     /// A carriage return seen, not followed by a line feed so far.
     returned: bool,
@@ -309,7 +315,7 @@ impl Cleaner {
                 self.returned = false;
                 if ch != '\n' {
                     out.truncate(self.line);
-                    self.column = out[self.line..].chars().count();
+                    self.column = UnicodeWidthStr::width(&out[self.line..]);
                 }
             }
             match ch {
@@ -328,15 +334,23 @@ impl Cleaner {
                 // inside one drops the sequence with it (the state above
                 // simply never leaves the escape).
                 '\u{1b}' => self.esc = Esc::After,
-                // The C0 and C1 controls, and what reorders or hides text.
+                // The C0 and C1 controls, and what reorders or hides
+                // text: the bidi marks and isolates, the invisible
+                // operators and word joiner, the line and paragraph
+                // separators, the soft hyphen.
                 '\u{0}'..='\u{1f}'
                 | '\u{7f}'..='\u{9f}'
+                | '\u{ad}'
+                | '\u{61c}'
+                | '\u{200e}'..='\u{200f}'
+                | '\u{2028}'..='\u{2029}'
                 | '\u{202a}'..='\u{202e}'
+                | '\u{2060}'..='\u{2064}'
                 | '\u{2066}'..='\u{2069}'
                 | '\u{feff}' => {}
                 _ => {
                     out.push(ch);
-                    self.column += 1;
+                    self.column += ch.width().unwrap_or(0);
                 }
             }
             return;
@@ -421,6 +435,7 @@ fn broken(glyphs: Vec<Glyph>, width: usize, hard: bool) -> Vec<Vec<Glyph>> {
     if width == 0 {
         return Vec::new();
     }
+    let mut ended_with_break = false;
     let mut rows = Rows {
         width,
         done: Vec::new(),
@@ -431,6 +446,7 @@ fn broken(glyphs: Vec<Glyph>, width: usize, hard: bool) -> Vec<Vec<Glyph>> {
         first: true,
     };
     for glyph in glyphs {
+        ended_with_break = glyph.is_break();
         if hard {
             if glyph.is_break() {
                 rows.end_row();
@@ -452,7 +468,11 @@ fn broken(glyphs: Vec<Glyph>, width: usize, hard: bool) -> Vec<Vec<Glyph>> {
     if !hard {
         rows.place();
     }
-    rows.end_row();
+    // A trailing break already ended its row; it starts no empty
+    // one after it. No glyphs at all still leave their one row.
+    if !ended_with_break {
+        rows.end_row();
+    }
     rows.done
 }
 
@@ -626,5 +646,64 @@ mod tests {
             }
             assert!(width(&fit(glyphs(text, Ink::text(), 0), cells)) <= cells);
         }
+    }
+
+    // Finding (14): a tab lands on cells, not characters: a wide
+    // character before it is two cells, a combining mark is none.
+    #[test]
+    fn a_tab_counts_cells_not_characters() {
+        assert_eq!(clean("漢\tb"), "漢  b");
+        assert_eq!(clean("e\u{301}\tb"), "e\u{301}   b");
+        assert_eq!(clean("漢漢\tb"), "漢漢    b");
+        assert_eq!(clean("ab\tc"), "ab  c");
+    }
+
+    // Finding (15): clean_into takes what the output already holds as
+    // the current line: a tab lands after it, a carriage return
+    // rewrites it.
+    #[test]
+    fn clean_into_starts_on_the_line_already_there() {
+        let mut out = String::from("ab");
+        clean_into(&mut out, "\tc");
+        assert_eq!(out, "ab  c");
+        let mut out = String::from("ab");
+        clean_into(&mut out, "\rX");
+        assert_eq!(out, "X");
+        let mut out = String::from("x\nab");
+        clean_into(&mut out, "\rX");
+        assert_eq!(out, "x\nX");
+        let mut out = String::from("x\nab");
+        clean_into(&mut out, "\tc");
+        assert_eq!(out, "x\nab  c");
+    }
+
+    // Finding (16): invisible marks that reorder or vanish text, and
+    // the soft hyphen, the line and paragraph separators: none of
+    // them reaches the terminal through clean.
+    #[test]
+    fn clean_drops_invisible_marks_and_separators() {
+        for ch in [
+            '\u{200e}', '\u{200f}', '\u{061c}', '\u{2028}', '\u{2029}', '\u{2060}', '\u{2061}',
+            '\u{00ad}',
+        ] {
+            assert_eq!(clean(&format!("a{ch}b")), "ab", "{ch:?}");
+        }
+        // Joiners that build a grapheme are not marks to drop.
+        assert_eq!(clean("a\u{200d}b"), "a\u{200d}b");
+    }
+
+    // Finding (18): a break at the very end ends its row; it does not
+    // add an empty row after it. Empty text keeps its one row.
+    #[test]
+    fn a_trailing_break_adds_no_empty_row() {
+        assert_eq!(rows("a\n", 5), ["a"]);
+        assert_eq!(rows("a\n\n", 5), ["a", ""]);
+        assert_eq!(rows("\n", 5), [""]);
+        assert_eq!(rows("", 5), [""]);
+        let hard: Vec<String> = wrap_hard(glyphs("a\n", Ink::text(), 0), 5)
+            .iter()
+            .map(|row| row.iter().map(|g| g.ch).collect())
+            .collect();
+        assert_eq!(hard, ["a"]);
     }
 }
