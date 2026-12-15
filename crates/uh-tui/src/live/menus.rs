@@ -7,13 +7,29 @@ impl Session {
     /// The models' menu opens over the message box, or closes.
     pub(super) fn models(&mut self) {
         let open = matches!(self.desk.ui.pick, Some(Pick::Models(_)));
-        let can = self.open().is_some() && !self.chat.models.is_empty();
-        self.desk.ui.pick = (!open && can).then(|| Pick::Models(Models::on(&self.chat)));
-        // The catalog is re-read as the menu opens, and the menu follows the
-        // answer: a `models.toml` edited by hand — the only way to add a key or
-        // a local model — is seen here, not only on the next conversation.
-        if !open && can {
+        if open {
+            self.desk.ui.pick = None;
+            return;
+        }
+        // The catalog is re-read whether or not a menu can open: a
+        // `models.toml` edited by hand — the only way to add a key or
+        // a local model — is seen here, not only on the next
+        // conversation, and an empty list is exactly when the re-read
+        // matters. The agent is asked while there is one; the menu
+        // follows its answer.
+        if self.agent.is_some() {
             self.ask(providers::RELOAD, &json!({}));
+        }
+        let can = self.open().is_some() && !self.chat.models.is_empty();
+        self.desk.ui.pick = can.then(|| Pick::Models(Models::on(&self.chat)));
+        if !can {
+            let text = if self.open().is_none() {
+                "No session is open: /model needs one. /new starts a new chat."
+            } else {
+                "No models are listed yet: the providers are being re-read."
+            };
+            let ui = &mut self.desk.ui;
+            ui.said = Some((ui.wall, text.to_string()));
         }
     }
 
@@ -21,51 +37,91 @@ impl Session {
     /// a model with one level has nothing to choose.
     pub(super) fn effort(&mut self) {
         let open = matches!(self.desk.ui.pick, Some(Pick::Effort));
+        if open {
+            self.desk.ui.pick = None;
+            self.effort_at = None;
+            return;
+        }
         let can = self.open().is_some() && self.chat.efforts.len() > 1;
-        self.desk.ui.pick = (!open && can).then_some(Pick::Effort);
-        // Opening, its track fills from nothing.
-        if self.desk.ui.pick.is_some() {
+        self.desk.ui.pick = can.then_some(Pick::Effort);
+        if can {
+            // Opening, its track fills from nothing, and the arrows'
+            // walk starts at the level in use.
             self.desk.ui.slid = Some((self.desk.ui.wall, None));
+            self.effort_at = (self.chat.effort.as_ref())
+                .and_then(|current| self.chat.efforts.iter().position(|level| level == current));
+        } else {
+            self.effort_at = None;
+            let text = if self.open().is_none() {
+                "No session is open: the effort needs one. /new starts a new chat."
+            } else {
+                "This model has no effort levels to choose."
+            };
+            let ui = &mut self.desk.ui;
+            ui.said = Some((ui.wall, text.to_string()));
         }
     }
 
     /// An option of the session is set: the agent answers what they all are then.
     pub(super) fn set(&mut self, option: &str, value: &str) {
-        if let Some(session) = self.open() {
-            let params = json!({ "sessionId": session, "configId": option, "value": value });
-            self.ask("session/set_config_option", &params);
-        }
+        let Some(session) = self.open().map(ToOwned::to_owned) else {
+            // Not silently: the menu that asked is closed, and the
+            // box says nothing was set.
+            self.desk.ui.pick = None;
+            self.effort_at = None;
+            let ui = &mut self.desk.ui;
+            ui.said = Some((
+                ui.wall,
+                "The agent is gone: nothing was set. /new starts a new chat.".to_string(),
+            ));
+            return;
+        };
+        let params = json!({ "sessionId": &session, "configId": option, "value": value });
+        self.ask("session/set_config_option", &params);
     }
 
     /// The model at place `at` of the menu becomes the session's; the menu
     /// closes.
     pub(super) fn choose(&mut self, at: usize) {
-        let Some(pick) = self.desk.ui.pick.take() else {
+        // The row is read before the menu is taken: a list that
+        // shrank under `at` (the row the screen clamps to) still
+        // chooses its last row, and an empty one keeps the menu and
+        // says so, rather than closing on nothing.
+        let Some(Pick::Models(models)) = &self.desk.ui.pick else {
             return;
         };
-        let models = match &pick {
-            Pick::Models(models) => models,
-            Pick::Effort => return,
+        let shown = models.shown(&self.chat);
+        let Some(model) = shown
+            .get(at.min(shown.len().saturating_sub(1)))
+            .filter(|_| !shown.is_empty())
+            .map(|model| (*model).clone())
+        else {
+            let ui = &mut self.desk.ui;
+            ui.said = Some((ui.wall, "No model to choose: none are listed.".to_string()));
+            return;
         };
-        let model = (models.shown(&self.chat).get(at)).map(|model| (*model).clone());
-        match pick {
-            Pick::Models(_) => {
-                let value = model.map(|model| model.value);
-                if let Some(value) = value.filter(|value| Some(value) != self.chat.chosen.as_ref())
-                {
-                    self.set("model", &value);
-                }
-            }
-            Pick::Effort => {}
+        self.desk.ui.pick = None;
+        if Some(&model.value) != self.chat.chosen.as_ref() {
+            let value = model.value;
+            self.set("model", &value);
         }
     }
 
     /// The reasoning effort goes to the level at place `at` of the model's.
     pub(super) fn level(&mut self, at: usize) {
-        let level = self.chat.efforts.get(at).cloned();
-        if let Some(level) = level.filter(|level| Some(level) != self.chat.effort.as_ref()) {
-            let from = (self.chat.effort.as_ref())
-                .and_then(|current| self.chat.efforts.iter().position(|level| level == current));
+        let Some(level) = self.chat.efforts.get(at).cloned() else {
+            return;
+        };
+        // The walk is kept here, ahead of the agent's answer:
+        // repeated arrows step from the last level chosen, not from
+        // the one the agent has confirmed, so they neither repeat
+        // one request nor lose steps between answers.
+        let from = self.effort_at.or_else(|| {
+            (self.chat.effort.as_ref())
+                .and_then(|current| self.chat.efforts.iter().position(|level| level == current))
+        });
+        self.effort_at = Some(at);
+        if Some(&level) != self.chat.effort.as_ref() {
             self.desk.ui.slid = Some((self.desk.ui.wall, from));
             self.set("thought_level", &level);
         }
@@ -76,16 +132,31 @@ impl Session {
     /// picks it, what is typed searches them. On the effort: the arrows
     /// set it. Esc closes the menu.
     pub(super) fn pick_key(&mut self, key: KeyEvent) -> bool {
+        // Ctrl/Cmd+V in a menu pastes as it does in the box (the
+        // image joins the message being written behind the menu).
+        if key.code == KeyCode::Char('v')
+            && key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER | KeyModifiers::META)
+        {
+            self.clip(None);
+            return true;
+        }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let efforts = self.chat.efforts.len();
-        let level = (self.chat.effort.as_ref())
-            .and_then(|current| self.chat.efforts.iter().position(|level| level == current));
+        let level = self.effort_at.or_else(|| {
+            (self.chat.effort.as_ref())
+                .and_then(|current| self.chat.efforts.iter().position(|level| level == current))
+        });
         let Some(pick) = &mut self.desk.ui.pick else {
             return true;
         };
         match (pick, key.code) {
             (_, KeyCode::Char('q')) if ctrl => return false,
-            (_, KeyCode::Esc) => self.desk.ui.pick = None,
+            (_, KeyCode::Esc) => {
+                self.desk.ui.pick = None;
+                self.effort_at = None;
+            }
             (Pick::Models(models), code) => {
                 let count = models.shown(&self.chat).len();
                 let page = pick::ROWS.cast_signed() - 1;
@@ -97,7 +168,15 @@ impl Session {
                         models.query.take();
                         models.searched();
                     }
-                    KeyCode::Enter => {
+                    KeyCode::Enter
+                        if !key.modifiers.intersects(
+                            KeyModifiers::ALT
+                                | KeyModifiers::SHIFT
+                                | KeyModifiers::CONTROL
+                                | KeyModifiers::SUPER
+                                | KeyModifiers::META,
+                        ) =>
+                    {
                         let at = models.at;
                         self.choose(at);
                     }
@@ -109,7 +188,11 @@ impl Session {
                         models.step(page.min(left), count);
                     }
                     _ => {
-                        if typed_query(&mut models.query, key) {
+                        if !key
+                            .modifiers
+                            .intersects(KeyModifiers::SUPER | KeyModifiers::META)
+                            && typed_query(&mut models.query, key)
+                        {
                             models.searched();
                         }
                     }
@@ -125,14 +208,28 @@ impl Session {
                 };
                 match (to, code) {
                     (Some(to), _) => self.level(to.min(efforts.saturating_sub(1))),
-                    (None, KeyCode::Enter) => self.desk.ui.pick = None,
-                    (None, KeyCode::Char('c' | 't')) if ctrl => self.desk.ui.pick = None,
+                    (None, KeyCode::Enter) => {
+                        self.desk.ui.pick = None;
+                        self.effort_at = None;
+                    }
+                    (None, KeyCode::Char('c' | 't')) if ctrl => {
+                        self.desk.ui.pick = None;
+                        self.effort_at = None;
+                    }
                     // What is typed is for the message: the menu closes on it.
                     (None, KeyCode::Char(_)) if !ctrl => {
                         self.desk.ui.pick = None;
+                        self.effort_at = None;
                         return self.key(key);
                     }
-                    _ => {}
+                    // Other keys are the box's too (Backspace deletes
+                    // there, PageUp scrolls): the menu closes and the
+                    // key is replayed there, not swallowed here.
+                    (None, _) => {
+                        self.desk.ui.pick = None;
+                        self.effort_at = None;
+                        return self.key(key);
+                    }
                 }
             }
         }
@@ -158,9 +255,20 @@ impl Session {
             Spot::Waiting(id) | Spot::Hold(id) => self.hold(id),
             Spot::Rush(id) => self.rush(id),
             Spot::Unqueue(id) => {
-                let ui = &mut self.desk.ui;
-                ui.waiting
-                    .retain(|waiting| waiting.id != id || waiting.held);
+                // A held row leaves the line too: what is being
+                // changed is left as it was (the saved draft back in
+                // the box), and the row goes, as Enter on an emptied
+                // held message leaves it.
+                let held = self
+                    .desk
+                    .ui
+                    .waiting
+                    .iter()
+                    .any(|waiting| waiting.id == id && waiting.held);
+                if held {
+                    self.desk.keep();
+                }
+                self.desk.ui.waiting.retain(|waiting| waiting.id != id);
             }
             Spot::Model => self.models(),
             Spot::Effort => self.effort(),

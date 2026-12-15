@@ -20,6 +20,7 @@
 //! one.
 
 use std::borrow::Cow;
+use std::collections::VecDeque;
 use std::io::{self, IsTerminal};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -35,7 +36,7 @@ use ratatui::crossterm::event::{
 };
 use serde_json::{json, Value};
 
-use crate::agent::{Agent, Launch, Told};
+use crate::agent::{Agent, Launch, Outcome, Told};
 use crate::chat::{self, Chat, KILL, REWIND, STEER};
 use crate::clipboard::{self, Clip};
 use crate::connect::Spot;
@@ -129,10 +130,10 @@ enum Came {
     /// The clipboard was read: its image, or why there is none; and the
     /// paste that asked, a file's name, written when the clipboard does
     /// not hold that file.
-    Clip(Result<Clip, String>, Option<String>, Instant),
+    Clip(Result<Clip, String>, Option<String>, Instant, u64),
     /// The images a paste named (or the clipboard's) were read and coded:
     /// each as it is, or why it is not one, in the order they were pasted.
-    Images(Vec<Result<Attached, String>>),
+    Images(Vec<Result<Attached, String>>, u64),
     /// The terminal can no longer be read.
     Gone,
 }
@@ -169,12 +170,20 @@ impl Tell {
 
 /// What the images read on a thread of its own are made of.
 enum Job {
-    /// The image files a paste named, in their order, and whether the agent
-    /// expects large ones shrunk.
-    Paths(Vec<PathBuf>, bool),
-    /// The bytes the clipboard held, and the name they are to carry.
-    Bytes(String, Vec<u8>, bool),
+    /// The image files a paste named, in their order, whether the agent
+    /// expects large ones shrunk, and the draft generation that asked:
+    /// a read that finishes for a draft since sent or left behind is
+    /// not attached to whatever draft is there now.
+    Paths(Vec<PathBuf>, bool, u64),
+    /// The bytes the clipboard held, the name they are to carry, whether
+    /// the agent expects large ones shrunk, and that generation.
+    Bytes(String, Vec<u8>, bool, u64),
 }
+
+/// The most frames held for an agent that stopped reading, to go when
+/// it reads again: past them a frame is refused and said in the open,
+/// not recorded as sent and lost.
+const PENDING_MOST: usize = 64;
 
 /// The most image reads that may wait for the one thread that does them. A
 /// clipboard job carries the whole image, so an unbounded queue is memory the
@@ -266,6 +275,18 @@ struct Session {
     /// `session/close` is under way: a leave asked of the same session while
     /// its answer is waited for does not ask it again.
     closing: bool,
+    /// Frames the agent's writer has not taken yet, in their order with
+    /// the run they belong to: recorded as sent only once taken.
+    pending_out: VecDeque<(u64, Value)>,
+    /// A frame not sent was already said in the open for this stretch.
+    out_warned: bool,
+    /// The draft generation image reads ask for: sent, left behind by a
+    /// new conversation or cleared, a read that finishes after is not
+    /// attached to the draft that replaced it.
+    attach_gen: u64,
+    /// Where the effort menu's arrows have taken the level, ahead of
+    /// the agent's answer: repeated arrows keep walking from here.
+    effort_at: Option<usize>,
 }
 
 /// What the session reads on threads of their own, while it does.
@@ -280,6 +301,9 @@ struct Reading {
     /// reads them one at a time, in the order they were pasted, and ends with
     /// the session (its queue goes with it).
     images: Option<mpsc::SyncSender<Job>>,
+    /// That thread, kept so one that died is seen and replaced rather
+    /// than refusing every later paste for good.
+    images_thread: Option<JoinHandle<()>>,
 }
 
 impl Session {
@@ -298,12 +322,91 @@ impl Session {
     }
 
     /// A frame to the agent: the conversation reads it.
+    /// A frame to the agent: the conversation reads it once the agent's
+    /// writer has taken it, never before. A frame its full queue
+    /// refused waits here in its order and is tried again as the loop
+    /// goes (and before the next frame), said in the open the first
+    /// time; one whose agent is gone is not sent and is said there too.
+    /// With no agent (the screen's own state in tests) it is read at
+    /// once, as before.
     pub(super) fn out(&mut self, frame: &Value) {
-        let now = self.now();
-        self.chat.sent(now, frame);
-        if let Some(agent) = &self.agent {
-            agent.send(frame);
+        if self.agent.is_none() {
+            let now = self.now();
+            self.chat.sent(now, frame);
+            return;
         }
+        self.flush_out();
+        if self.pending_out.len() >= PENDING_MOST {
+            self.out_notice(frame, 2);
+            return;
+        }
+        let run = self.run;
+        self.pending_out.push_back((run, frame.clone()));
+        self.flush_out();
+    }
+
+    /// Sends what waits for the agent, in order, as far as its writer
+    /// takes it: each frame is read by the conversation when taken.
+    pub(super) fn flush_out(&mut self) {
+        loop {
+            let Some((run, frame)) = self.pending_out.front().cloned() else {
+                return;
+            };
+            if run != self.run {
+                // Another agent's frame: it goes nowhere now.
+                self.pending_out.pop_front();
+                continue;
+            }
+            let outcome = match &self.agent {
+                Some(agent) => agent.send(&frame),
+                None => return,
+            };
+            match outcome {
+                Outcome::Sent => {
+                    self.pending_out.pop_front();
+                    self.out_warned = false;
+                    let now = self.now();
+                    self.chat.sent(now, &frame);
+                }
+                Outcome::Full => {
+                    self.out_notice(&frame, 0);
+                    return;
+                }
+                Outcome::Gone => {
+                    self.pending_out.pop_front();
+                    self.out_notice(&frame, 1);
+                }
+            }
+        }
+    }
+
+    /// A frame was not sent: says so where it can be seen at once, not
+    /// only in what is kept for the agent's death. `kind`: 0 kept for
+    /// an agent that stopped reading, 1 its agent is gone, 2 the held
+    /// frames themselves are full.
+    fn out_notice(&mut self, frame: &Value, kind: u8) {
+        if self.out_warned {
+            return;
+        }
+        self.out_warned = true;
+        let method = frame
+            .get("method")
+            .and_then(Value::as_str)
+            .unwrap_or("agent");
+        let text = match kind {
+            1 => format!("A frame for the agent ({method}) was not sent: the agent is gone."),
+            2 => format!(
+                "The agent is not reading: a frame for it ({method}) was not sent, and too many already wait to hold it."
+            ),
+            _ => format!(
+                "The agent is not reading: a frame for it ({method}) was not sent yet; it goes when the agent reads again."
+            ),
+        };
+        let now = self.now();
+        self.chat.told(now, &text);
+        self.said.push(text);
+        let extra = self.said.len().saturating_sub(SAID);
+        self.said.drain(..extra);
     }
 
     pub(super) fn ask(&mut self, method: &str, params: &Value) -> i64 {
@@ -323,6 +426,15 @@ impl Session {
     /// not with the handshake, which says hello more than once.
     pub(super) fn begin(&mut self) {
         self.chat = Chat::default();
+        // A new agent starts the saying fresh: what the last one's
+        // errors said, its unsent frames and its menu do not carry
+        // over to be laid at this one's door.
+        self.said.clear();
+        self.pending_out.clear();
+        self.out_warned = false;
+        self.attach_gen = self.attach_gen.wrapping_add(1);
+        self.effort_at = None;
+        self.desk.ui.pick = None;
         let id = self.ask(
             "initialize",
             &json!({
@@ -363,15 +475,29 @@ impl Session {
 /// session's queue is dropped.
 fn reading(jobs: &mpsc::Receiver<Job>, tell: &Tell) {
     while let Ok(job) = jobs.recv() {
-        let read = match job {
-            Job::Paths(paths, shrinks) => (paths.into_iter())
-                .map(|path| message::read(&path, shrinks))
-                .collect(),
-            Job::Bytes(name, bytes, shrinks) => {
-                vec![message::attach(&name, &bytes, shrinks)]
+        let (read, gen) = match job {
+            Job::Paths(paths, shrinks, gen) => {
+                // Only as many as a message carries are read and coded:
+                // past them is said, not encoded into memory and
+                // thrown away at the draft.
+                let total = paths.len();
+                let mut read: Vec<Result<Attached, String>> = (paths.into_iter())
+                    .take(MOST)
+                    .map(|path| message::read(&path, shrinks))
+                    .collect();
+                if total > MOST {
+                    read.push(Err(format!(
+                        "A message carries {MOST} images at most: {} more were not read.",
+                        total - MOST
+                    )));
+                }
+                (read, gen)
+            }
+            Job::Bytes(name, bytes, shrinks, gen) => {
+                (vec![message::attach(&name, &bytes, shrinks)], gen)
             }
         };
-        if !tell.send(Came::Images(read)) {
+        if !tell.send(Came::Images(read, gen)) {
             return;
         }
     }
@@ -388,7 +514,16 @@ fn reader(tell: Tell) -> std::thread::JoinHandle<()> {
             // slower shutdown.
             let read = match event::poll(Duration::from_millis(1000)) {
                 Ok(false) => continue,
-                Ok(true) => event::read(),
+                Ok(true) => {
+                    // The session is leaving: what is typed from here
+                    // is the shell's, once the screen is given back.
+                    // It is not read, so it stays in the terminal for
+                    // the shell rather than being read and dropped.
+                    if tell.leaving() {
+                        break;
+                    }
+                    event::read()
+                }
                 Err(error) => Err(error),
             };
             let Ok(event) = read else {
@@ -404,9 +539,12 @@ fn reader(tell: Tell) -> std::thread::JoinHandle<()> {
 
 /// A key that edits `query`; answers whether it changed what is written.
 fn typed_query(query: &mut Draft, key: KeyEvent) -> bool {
-    let was = query.text().to_string();
+    // An edit that changes a field's text changes its length (the keys
+    // that only move the caret do not): comparing lengths keeps a long
+    // paste from being copied whole at every keystroke.
+    let was = query.text().len();
     desk::edit(query, key, false);
-    query.text() != was
+    query.text().len() != was
 }
 
 impl Session {
@@ -420,15 +558,39 @@ impl Session {
     /// is refused rather than queued without a bound, since a clipboard job
     /// holds the whole image.
     fn read_images(&mut self, job: Job) -> bool {
-        let jobs = self.reading.images.get_or_insert_with(|| {
-            let (jobs, queue) = mpsc::sync_channel(READING_MOST);
-            let tell = self.tell.clone();
-            std::thread::spawn(move || reading(&queue, &tell));
-            jobs
-        });
-        // The thread is gone only if the session is: then nothing is read, and
-        // a full queue is a paste the reader has not caught up with.
-        jobs.try_send(job).is_ok()
+        let mut job = job;
+        // At most one respawn per call: a reader that died (or whose
+        // queue reports it gone) is replaced and the job tried again.
+        for _ in 0..2 {
+            let died =
+                (self.reading.images_thread.as_ref()).is_some_and(|thread| thread.is_finished());
+            if died {
+                self.reading.images = None;
+                if let Some(thread) = self.reading.images_thread.take() {
+                    let _ = thread.join();
+                }
+            }
+            if self.reading.images.is_none() {
+                let (jobs, queue) = mpsc::sync_channel(READING_MOST);
+                let tell = self.tell.clone();
+                let thread = std::thread::spawn(move || reading(&queue, &tell));
+                self.reading.images = Some(jobs);
+                self.reading.images_thread = Some(thread);
+            }
+            let sender = self.reading.images.as_ref().expect("just spawned");
+            match sender.try_send(job) {
+                Ok(()) => return true,
+                Err(mpsc::TrySendError::Full(_)) => return false,
+                Err(mpsc::TrySendError::Disconnected(returned)) => {
+                    job = returned;
+                    self.reading.images = None;
+                    if let Some(thread) = self.reading.images_thread.take() {
+                        let _ = thread.join();
+                    }
+                }
+            }
+        }
+        false
     }
 }
 
@@ -451,6 +613,10 @@ fn new_session(start: Start, agent: Agent, tell: Tell, comes: Receiver<Came>, ui
         pending_side: None,
         comes,
         closing: false,
+        pending_out: VecDeque::new(),
+        out_warned: false,
+        attach_gen: 0,
+        effort_at: None,
         start,
         asked: 0,
         clock: Instant::now(),
@@ -498,6 +664,10 @@ pub fn run(start: Start) -> i32 {
     let mut terminal = match desk::enter() {
         Ok(terminal) => terminal,
         Err(error) => {
+            // The agent is already started: put it down as `stop`
+            // would, rather than abandoning it when this process
+            // goes (or keeping a live agent if the caller goes on).
+            let _ = agent.stop(Duration::from_millis(500));
             eprintln!("Error: {error}");
             return 1;
         }
@@ -511,30 +681,57 @@ pub fn run(start: Start) -> i32 {
         ui.wait(Message::of(text));
     }
     let mut session = new_session(start, agent, tell, comes, ui);
-    session.begin();
-    session.list();
-    let played = session.play(&mut terminal);
-    // The terminal is the shell's again before the agent is waited for.
+    // A panic in the loop (a draw, a frame) takes the ordinary way
+    // out below — terminal given back, the conversation closed on
+    // purpose, the reader and the agents waited for — and is then
+    // raised again, rather than skipping that cleanup on the unwind.
+    let played = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        session.begin();
+        session.list();
+        session.play(&mut terminal)
+    }));
+    let (played, panicked) = match played {
+        Ok(played) => (played, None),
+        Err(payload) => (Ok(()), Some(payload)),
+    };
+    // The terminal stops being read first: what is typed from here is
+    // the shell's, and the reader leaves it there unread. Then the
+    // terminal is the shell's again before the agent is waited for.
+    left.store(true, Ordering::Release);
     desk::leave();
     // The conversation is closed on purpose while what the agent says still
     // reaches the queue: `session/close`'s answer comes through it.
     session.let_go();
-    // Nothing drains the queue from here on: the terminal stops being read, and
-    // the queue itself goes, so every sender still waiting for room is handed
-    // its frame back instead of parking the joins below — the terminal's
-    // reader, then the agents let go of.
-    left.store(true, Ordering::Release);
+    // Nothing drains the queue from here on, and the queue itself goes
+    // with `session`, so every sender still waiting for room is handed
+    // its frame back instead of parking the joins below — the
+    // terminal's reader, then the agents let go of.
     let Session {
         leaving,
         failed,
         chat,
         ..
     } = session;
-    let _ = reader.join();
+    let mut reader = Some(reader);
+    while reader.as_ref().is_some_and(|reader| !reader.is_finished()) {
+        if desk::signalled() != 0 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    if reader.as_ref().is_some_and(|reader| reader.is_finished()) {
+        let _ = reader.take().expect("present").join();
+    }
     farewell(leaving.into_iter().map(|leaving| leaving.thread));
-    if let Some(lines) = failed {
-        for line in lines {
-            eprintln!("{line}");
+    let failed_lines = failed;
+    if let Some(payload) = panicked {
+        std::panic::resume_unwind(payload);
+    }
+    if let Some(lines) = failed_lines {
+        for line in &lines {
+            // The agent's own words, made safe for this terminal:
+            // nothing it wrote reaches the shell raw.
+            eprintln!("{}", crate::text::clean(&*crate::acp::prose(line)));
         }
         return 1;
     }
@@ -562,21 +759,37 @@ pub fn run(start: Start) -> i32 {
 }
 
 /// The agents let go of, each on its thread `going`, save their kernel
-/// and exit: the session waits for them. A wait that lasts is told. An
-/// interrupt meanwhile ends this process only: the agents, each in its own
-/// process group, save all the same.
+/// and exit: the session waits for them. A wait that lasts is told. A
+/// signal meanwhile is not waited out: the handler only records it, so
+/// the wait ends and the process answers with the signal's code — the
+/// threads are left to the process's exit, which closes the agents'
+/// inputs as their own way out.
 fn farewell(going: impl Iterator<Item = JoinHandle<bool>>) {
+    let threads: Vec<JoinHandle<bool>> = going.collect();
     let (done, waits) = mpsc::channel::<()>();
     let teller = std::thread::spawn(move || {
         if waits.recv_timeout(EXIT_QUIET) == Err(RecvTimeoutError::Timeout) {
-            eprintln!("Waiting for the agent to save its kernel…");
+            eprintln!("Waiting for the agent to save its kernel\u{2026}");
         }
     });
-    for thread in going {
-        let _ = thread.join();
+    let mut interrupted = false;
+    loop {
+        if threads.iter().all(|thread| thread.is_finished()) {
+            break;
+        }
+        if desk::signalled() != 0 {
+            interrupted = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
     }
     let _ = done.send(());
     let _ = teller.join();
+    if !interrupted {
+        for thread in threads {
+            let _ = thread.join();
+        }
+    }
 }
 
 /// The images of a head message with the ones already written, the most a
