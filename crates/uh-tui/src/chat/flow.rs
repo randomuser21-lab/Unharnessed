@@ -190,8 +190,10 @@ impl Chat {
                 .map(|block| block.text)
         });
         if let Some(text) = text {
-            // As it was written: the links of its mentions are the agent's.
-            let text = clean(without_links(&text));
+            // As it was written, links aside: the links of its mentions
+            // are the agent's, the rest is the user's own text, kept
+            // verbatim for the same reason `message` keeps it.
+            let text = without_links(&text).to_string();
             match &mut turn.prompt {
                 Some(prompt) if !prompt.is_empty() => {
                     prompt.push('\n');
@@ -209,7 +211,18 @@ impl Chat {
         match wire::field(frame, "method") {
             Some(wire::SESSION_UPDATE) => {
                 if let Some(update) = params.get("update") {
-                    self.update(now, update);
+                    // A frame of a session this screen no longer holds
+                    // (stale after `anew` and a new session opened) makes
+                    // no turn here: once the held session is known, a
+                    // different `sessionId` on the frame is not ours.
+                    // Before it is known (a load replaying) all are read.
+                    let stale = matches!(
+                        (self.session.as_deref(), wire::field(params, "sessionId")),
+                        (Some(held), Some(frame)) if held != frame
+                    );
+                    if !stale {
+                        self.update(now, update);
+                    }
                 }
             }
             Some(wire::KERNEL_CHANGED) => {
