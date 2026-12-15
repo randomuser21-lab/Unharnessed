@@ -22,18 +22,47 @@ const ROWS_MAX: usize = 18;
 /// is the parent of the folder the session file sits in (see
 /// `SessionManager::get_session_artifact_dir`).
 fn plan_path(id: &str, file: &str) -> Option<PathBuf> {
+    // The id is joined as a directory name: one a forged id writes as
+    // `../x` or an absolute path must not read another session's plan.
+    uh_core::session::validate_session_id(id).ok()?;
     let session_dir = Path::new(file).parent()?;
     let root = session_dir.parent()?;
     Some(root.join("session-artifacts").join(id).join(PLAN_FILE_NAME))
 }
 
+/// How a read of the mirror came out: a plan, no plan there yet, or a
+/// plan there that could not be read whole.
+enum Outcome {
+    Good(TodoState),
+    Absent,
+    Broken,
+}
+
+fn outcome(saved: Option<&(String, String)>) -> Outcome {
+    match saved {
+        None => Outcome::Absent,
+        Some((id, file)) => {
+            let Some(path) = plan_path(id, file) else {
+                return Outcome::Broken;
+            };
+            match std::fs::read_to_string(&path) {
+                Ok(text) => parse_plan_md(&text).map_or(Outcome::Broken, Outcome::Good),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Outcome::Absent,
+                Err(_) => Outcome::Broken,
+            }
+        }
+    }
+}
+
 /// The current plan, read back from the session's `plan.md` mirror; `None`
 /// when nothing is saved yet, the file is absent, or it does not parse.
 #[must_use]
+#[allow(dead_code)] // kept for the read path's callers and tests; `Panel` reads via `outcome`
 pub(crate) fn read(saved: Option<&(String, String)>) -> Option<TodoState> {
-    let (id, file) = saved?;
-    let text = std::fs::read_to_string(plan_path(id, file)?).ok()?;
-    parse_plan_md(&text)
+    match outcome(saved) {
+        Outcome::Good(state) => Some(state),
+        Outcome::Absent | Outcome::Broken => None,
+    }
 }
 
 /// The plan as the session holds it: the last good read, and when the next
@@ -78,9 +107,28 @@ impl Panel {
         if !self.stale && self.of.as_ref() == saved {
             return;
         }
-        self.stale = false;
+        let same = self.of.as_ref() == saved;
+        match outcome(saved) {
+            Outcome::Good(state) => {
+                self.state = Some(state);
+                self.stale = false;
+            }
+            Outcome::Absent => {
+                self.state = None;
+                self.stale = false;
+            }
+            Outcome::Broken => {
+                // Unreadable is not absent: keep the last good read of
+                // this session and stay stale, so the plan returns on
+                // its own when the file is whole again. Another
+                // session's last good is never shown for this one.
+                if !same {
+                    self.state = None;
+                }
+                self.stale = true;
+            }
+        }
         self.of = saved.cloned();
-        self.state = read(saved);
     }
 
     /// The plan as last read; `None` when nothing is saved or nothing parsed.
@@ -92,11 +140,19 @@ impl Panel {
 
 /// The panel's rows: a heading per phase in ascending order, then its steps
 /// in their kept order, each marked `[ ]`, `[~]` or `[x]` as it stands.
+#[allow(dead_code)] // the panel draws `marked`; tests read the rows plain
 fn rows(state: &TodoState, wide: usize) -> Vec<Row> {
+    marked(state, wide).0
+}
+
+/// `rows` with the first in-progress row's index, when there is one: the
+/// panel opens its window on what is under way, not on the first steps.
+fn marked(state: &TodoState, wide: usize) -> (Vec<Row>, Option<usize>) {
     let mut rows = Vec::new();
+    let mut in_progress: Option<usize> = None;
     if state.items.is_empty() {
         rows.push(Row::of(fit(glyphs("No plan yet.", Ink::muted(), 0), wide)));
-        return rows;
+        return (rows, None);
     }
     let phase = |item: &TodoItem| item.phase.unwrap_or(1);
     let mut phases: Vec<u32> = state.items.iter().map(phase).collect();
@@ -114,16 +170,20 @@ fn rows(state: &TodoState, wide: usize) -> Vec<Row> {
                 TodoStatus::InProgress => ("[~]", Ink::accent()),
                 TodoStatus::Done => ("[x]", Ink::faint()),
             };
+            if item.status == TodoStatus::InProgress && in_progress.is_none() {
+                in_progress = Some(rows.len());
+            }
             let mut row = glyphs(&format!("{mark} "), ink, 0);
+            let text = crate::acp::prose(&item.text);
             row.extend(glyphs(
-                &format!("({}) {}", item.id, item.text),
+                &format!("({}) {}", item.id, text),
                 Ink::text(),
                 0,
             ));
             rows.push(Row::of(fit(row, wide)));
         }
     }
-    rows
+    (rows, in_progress)
 }
 
 /// Draws the plan over the last rows of the column `area` gives (its left,
@@ -139,12 +199,20 @@ pub(crate) fn draw(
     let wide = WIDE_MAX
         .min(usize::from(column))
         .max(WIDE_MIN.min(usize::from(column)));
-    let rows = rows(
+    let (rows, in_progress) = marked(
         state.unwrap_or(&TodoState::default()),
         wide.saturating_sub(4),
     );
     let shown = rows.len().min(room).min(ROWS_MAX);
-    float::panel(canvas, area, wide, &rows[..shown])
+    // The window opens on the step under way when the plan runs past it:
+    // the first rows alone would hide the phase in progress for good.
+    let first = match in_progress {
+        Some(at) if rows.len() > shown => (at + 1)
+            .saturating_sub(shown)
+            .min(rows.len() - shown),
+        _ => 0,
+    };
+    float::panel(canvas, area, wide, &rows[first..first + shown])
 }
 
 #[cfg(test)]
@@ -272,5 +340,69 @@ mod tests {
         saved.0 = "nosuchsession".to_string();
         assert_eq!(read(Some(&saved)), None);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // How the panel can fail, listed before the code: a harness tag in a
+    // step's text reaching the screen; a long plan's in-progress phase
+    // below the first window never shown; a mirror gone unreadable
+    // erasing the last good plan until reopened; a forged session id
+    // walking out of session-artifacts.
+    #[test]
+    fn the_panel_shows_what_is_under_way_and_keeps_its_last_good() {
+        let tag = "<acp tokens=\"1\" type=\"assistant\">m00001</acp>";
+        let mut state = TodoState {
+            items: (1..=29)
+                .map(|id| item(id, &format!("step{id}"), TodoStatus::Pending, Some(1)))
+                .collect(),
+            next_id: 31,
+        };
+        state.items.push(item(
+            30,
+            &format!("{tag}do the last step"),
+            TodoStatus::InProgress,
+            Some(2),
+        ));
+        let rows = rows(&state, 60);
+        let shown: Vec<String> = rows.iter().map(|row| glyphs_text(&row.glyphs)).collect();
+        let joined = shown.concat();
+        assert!(!joined.contains("acp"), "{joined}");
+        assert!(joined.contains("do the last step"), "{joined}");
+
+        let mut canvas = Canvas::new(88, 30);
+        draw(&mut canvas, Some(&state), (0, 0, 30, 88));
+        let shown = canvas.text(0, 0, 88, 30);
+        assert!(shown.contains("do the last step"), "{shown}");
+
+        // The mirror breaks, then is whole again: the last good plan
+        // stands through the break and is replaced after.
+        let (root, saved) = saved_session("keepgood", None);
+        let mirror = root.join("session-artifacts").join("sess").join("plan.md");
+        let mut panel = Panel::default();
+        panel.refresh(Some(&saved));
+        let first = panel.state().expect("the plan as written").items[0].text.clone();
+        std::fs::write(&mirror, [0xff_u8]).unwrap();
+        panel.changed();
+        panel.refresh(Some(&saved));
+        assert_eq!(
+            panel.state().map(|state| state.items[0].text.as_str()),
+            Some(first.as_str()),
+            "the last good plan stands while the mirror is unreadable"
+        );
+        std::fs::write(
+            &mirror,
+            "# Plan\n\n## Phase 1\n- [ ] (1) restored step\n",
+        )
+        .unwrap();
+        panel.refresh(Some(&saved));
+        assert_eq!(
+            panel.state().map(|state| state.items[0].text.as_str()),
+            Some("restored step")
+        );
+        let _ = std::fs::remove_dir_all(&root);
+
+        for forged in ["../x", "a/b", "/abs", "..", ""] {
+            assert_eq!(plan_path(forged, "/r/sessions/sess.jsonl"), None, "{forged:?}");
+        }
+        assert!(plan_path("sess", "/r/sessions/sess.jsonl").is_some());
     }
 }
