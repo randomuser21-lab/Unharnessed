@@ -14,6 +14,12 @@ pub(crate) const MOST: usize = 10;
 /// The base64 payload the agent takes of an image while `images.autoResize`
 /// is on (`crates/uh-daemon/src/acp/prompt.rs`).
 const LARGEST: usize = 4_500_000;
+/// One byte past the largest image that payload takes: its bytes in base64
+/// are `ceil(length / 3) * 4`, so the largest taken is `(LARGEST / 4) * 3`
+/// when `LARGEST` is a multiple of four, and one past it is never taken
+/// (nor a byte past the next group boundary when it is not). Reading only
+/// this far while images are expected shrunk is enough to tell.
+const SHRUNK_MOST: u64 = (LARGEST as u64 / 4) * 3 + 1;
 /// The largest file read as an image, in bytes: no image past it is read,
 /// held, or coded, from a file or off the clipboard alike.
 pub(crate) const READ_MOST: u64 = 64 * 1024 * 1024;
@@ -92,7 +98,18 @@ fn refused(length: usize, shrinks: bool, read_most: u64, largest: usize) -> bool
                 .is_none_or(|coded| coded > largest))
 }
 
+/// Why an image of `length` bytes is refused while the agent expects large
+/// images shrunk, as [`attach`] refuses it.
+fn shrunk_refusal(name: &str, length: usize) -> String {
+    let mega = length as f64 / 1e6;
+    format!("{name} is too large to send ({mega:.1} MB): shrink it first.")
+}
+
 pub(crate) fn attach(name: &str, bytes: &[u8], shrinks: bool) -> Result<Attached, String> {
+    // The name is shown on the screen and sent as the image's label: a tag
+    // in it is harness metadata, never part of either.
+    let shown = crate::acp::prose(name);
+    let name: &str = &shown;
     let Some(mime) = kind(bytes) else {
         return Err(format!("{name} is not a PNG, JPEG, GIF or WebP image."));
     };
@@ -100,10 +117,7 @@ pub(crate) fn attach(name: &str, bytes: &[u8], shrinks: bool) -> Result<Attached
         return Err(format!("{name} is too large to send."));
     }
     if shrinks && refused(bytes.len(), true, READ_MOST, LARGEST) {
-        let mega = bytes.len() as f64 / 1e6;
-        return Err(format!(
-            "{name} is too large to send ({mega:.1} MB): shrink it first."
-        ));
+        return Err(shrunk_refusal(name, bytes.len()));
     }
     let data = base64(bytes);
     Ok(Attached {
@@ -119,43 +133,77 @@ pub(crate) fn attach(name: &str, bytes: &[u8], shrinks: bool) -> Result<Attached
 ///
 /// A sentence to show: the file cannot be read, or [`attach`] refused it.
 pub(crate) fn read(path: &Path, shrinks: bool) -> Result<Attached, String> {
+    use std::io::Read as _;
     let name = path.file_name().map_or_else(
         || path.display().to_string(),
         |name| name.to_string_lossy().into_owned(),
     );
-    let name = crate::text::clean(&name);
-    // No image a provider reads is that large: it is not read to find out.
-    if std::fs::metadata(path).is_ok_and(|file| file.len() > READ_MOST) {
-        return Err(format!("{name} is too large to send."));
+    let cleaned = crate::text::clean(&name);
+    // As in `attach`: no tag of the harness shows in the name, in the
+    // errors below any more than in the image it becomes.
+    let shown = crate::acp::prose(&cleaned);
+    let name: &str = &shown;
+    // What the path is, before it is opened: only a regular file is read.
+    // A FIFO or a device opened here would hold the one reader thread
+    // indefinitely, every image after it waiting unread and unsaid. A
+    // path that cannot be measured (gone, or no leave to measure it) is
+    // opened below, whose error says which. A regular file past what is
+    // taken is refused here, from its measured length: it is not read
+    // whole only to be refused for its size.
+    if let Ok(file) = std::fs::metadata(path) {
+        if !file.is_file() {
+            return Err(format!("{name} is not a file."));
+        }
+        if file.len() > READ_MOST {
+            return Err(format!("{name} is too large to send."));
+        }
+        if shrinks {
+            match usize::try_from(file.len()) {
+                Ok(length) if refused(length, true, READ_MOST, LARGEST) => {
+                    return Err(shrunk_refusal(name, length));
+                }
+                _ => {}
+            }
+        }
     }
-    // Read no more than the largest, one byte past it to tell: a file
-    // that grew since it was measured is not read whole to find out.
-    use std::io::Read as _;
+    // Read no more than the largest taken, one byte past it to tell: a
+    // file that grew since it was measured is not read whole to find out.
     let file = std::fs::File::open(path).map_err(|error| match error.kind() {
-        std::io::ErrorKind::NotFound if staged(path) => {
+        std::io::ErrorKind::NotFound if staged(path) && cfg!(target_os = "macos") => {
             format!("{name} was gone before it could be read: macOS had already put it away.")
         }
-        std::io::ErrorKind::PermissionDenied => {
+        std::io::ErrorKind::PermissionDenied if cfg!(target_os = "macos") => {
             format!("{name} could not be read: macOS does not let it be.")
+        }
+        std::io::ErrorKind::PermissionDenied => {
+            format!("{name} could not be read: permission was refused.")
         }
         _ => format!("{name} could not be read."),
     })?;
     let mut bytes = Vec::new();
-    file.take(READ_MOST + 1)
+    let most = if shrinks { SHRUNK_MOST } else { READ_MOST + 1 };
+    file.take(most)
         .read_to_end(&mut bytes)
         .map_err(|_| format!("{name} could not be read."))?;
-    attach(&name, &bytes, shrinks)
+    attach(name, &bytes, shrinks)
 }
 
 /// What an image without a name of its own is called: `Image 1`, or the
 /// number after the highest of those `taken`.
 #[must_use]
 pub(crate) fn unnamed(taken: &[Attached]) -> String {
-    let highest = (taken.iter())
+    let numbered: Vec<usize> = (taken.iter())
         .filter_map(|image| image.name.strip_prefix(NUMBERED)?.parse::<usize>().ok())
-        .max()
-        .unwrap_or(0);
-    format!("{NUMBERED}{}", highest + 1)
+        .collect();
+    let highest = numbered.iter().copied().max().unwrap_or(0);
+    // One past the highest, as ever; a highest of `usize::MAX` has no one
+    // past it, so the first number not taken is used instead of wrapping
+    // (or panicking, where overflow checks are on).
+    let mut next = highest.checked_add(1).unwrap_or(1);
+    while numbered.contains(&next) {
+        next = next.checked_add(1).unwrap_or(1);
+    }
+    format!("{NUMBERED}{next}")
 }
 
 /// Whether `path` is a screenshot macOS still holds: the file its
@@ -202,7 +250,17 @@ pub(crate) fn dropped(text: &str, home: Option<&Path>) -> Option<Vec<PathBuf>> {
     if words.is_empty() {
         return None;
     }
-    words.iter().map(|word| path(word, home)).collect()
+    // Every word is read as a path first, so one that is none still
+    // refuses the paste; only then is the count capped, at the most a
+    // message carries. Past it is never read off the disk: the files
+    // are, each of them, read and coded whole before any later keeping
+    // of the first few, which a paste of dozens would cost in full.
+    let mut paths: Vec<PathBuf> = words
+        .iter()
+        .map(|word| path(word, home))
+        .collect::<Option<Vec<_>>>()?;
+    paths.truncate(MOST);
+    Some(paths)
 }
 
 /// The path a word of a paste is, when it is an image's.
@@ -551,7 +609,94 @@ mod tests {
         assert!(refused(101, true, 100, 4_000), "past it, shrunk");
         assert!(!refused(30, true, 100, 40), "base64 of 30 is 40");
         assert!(refused(31, true, 100, 40), "base64 of 31 is 44");
-        assert!(!refused(31, false, 100, 40), "unshrunk under the read limit");
-        assert!(refused(usize::MAX, true, 100, 40), "no overflow wraps under");
+        assert!(
+            !refused(31, false, 100, 40),
+            "unshrunk under the read limit"
+        );
+        assert!(
+            refused(usize::MAX, true, 100, 40),
+            "no overflow wraps under"
+        );
+    }
+    // How a paste of more images than a message carries could fail: every
+    // file read and coded whole before the extras are dropped at keeping
+    // time; a paste past the most that is no paste of images at all taken
+    // for one because its tail was cut unseen.
+    #[test]
+    fn a_paste_past_the_most_reads_only_the_most_a_message_carries() {
+        let text = (0..12)
+            .map(|at| format!("/tmp/shot{at}.png"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let paths = dropped(&text, None).expect("a paste of images");
+        assert_eq!(paths.len(), MOST);
+        assert_eq!(paths[0].display().to_string(), "/tmp/shot0.png");
+        assert_eq!(paths[MOST - 1].display().to_string(), "/tmp/shot9.png");
+        let text = format!("{text} not-a-path");
+        assert_eq!(dropped(&text, None), None);
+    }
+
+    // How an unnamed image could be numbered wrong: a taken name at the
+    // largest number there is, wrapping to a name already there or
+    // panicking where overflow checks are on.
+    #[test]
+    fn an_unnamed_image_past_the_largest_number_takes_a_free_number() {
+        let taken = |names: Vec<String>| {
+            (names.into_iter())
+                .map(|name| Attached {
+                    name,
+                    mime: "image/png".to_string(),
+                    data: "".into(),
+                })
+                .collect::<Vec<_>>()
+        };
+        let largest = format!("Image {}", usize::MAX);
+        assert_eq!(unnamed(&taken(vec![largest])), "Image 1");
+        let largest = format!("Image {}", usize::MAX);
+        assert_eq!(
+            unnamed(&taken(vec![largest, "Image 1".to_string()])),
+            "Image 2"
+        );
+    }
+
+    // How an image's name could show a tag: its file called with one in
+    // it, whole, shown on the chip and sent as its label.
+    #[test]
+    fn an_image_name_carries_no_tag() {
+        let tag = format!("<{} tokens=\"1\" type=\"user\">m00001<{}>", "acp", "/acp");
+        let name = format!("a{tag}b.png");
+        let bytes = b"\x89PNG\r\n\x1a\nrest";
+        let attached = attach(&name, bytes, false).expect("an image");
+        assert_eq!(attached.name, "ab.png");
+        let refused = attach(&name, b"hello", false).unwrap_err();
+        assert!(refused.starts_with("ab.png is not"), "{refused}");
+    }
+
+    // How a file dropped as an image could be read wrong: a folder where
+    // an image was expected read as one; a large image read whole before
+    // its size refuses it while images are expected shrunk, with a
+    // plainer refusal than the one `attach` gives from its bytes.
+    #[test]
+    fn a_file_that_is_no_regular_file_or_past_the_shrunk_limit_is_refused_unread() {
+        let folder =
+            std::env::temp_dir().join(format!("uh-tui-message-read-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let refused = read(&folder, false).unwrap_err();
+        let folder_name = folder.file_name().unwrap().to_string_lossy().into_owned();
+        assert_eq!(refused, format!("{folder_name} is not a file."));
+        let path = folder.join("big.png");
+        let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+        bytes.resize(3_400_000, 0);
+        std::fs::write(&path, &bytes).unwrap();
+        let refused = read(&path, true).unwrap_err();
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert!(
+            refused.starts_with("big.png is too large to send (3.4 MB): shrink it first."),
+            "{refused}"
+        );
+        assert!(
+            read(&path, true).is_err(),
+            "the file is gone with its folder"
+        );
     }
 }

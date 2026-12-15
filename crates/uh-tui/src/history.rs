@@ -23,6 +23,10 @@ use crate::view::{Screen, Ui};
 pub(crate) const DELETE: &str = "_unharnessed/sessions/delete";
 /// From this many conversations on, a field filters them.
 const SEARCH_FROM: usize = 8;
+/// The most of a title kept for the screen and the filter: a title a
+/// foreign agent sends whole is cut here, once, rather than measured
+/// and lower-cased again at every frame.
+const TITLE_MOST: usize = 512;
 
 /// One saved conversation.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -30,6 +34,10 @@ pub(crate) struct Saved {
     pub id: String,
     /// The start of its first message.
     pub title: Option<String>,
+    /// Its title lower-cased once, as the filter reads it (the untitled
+    /// fell-back included): the search does not lower-case every title
+    /// again at every frame.
+    pub lower: String,
     /// When its file was last written, in seconds since 1970.
     pub updated: Option<i64>,
     /// Its file, which an agent starts on.
@@ -49,27 +57,75 @@ pub(crate) fn rows(result: &Value) -> Vec<SessionListEntry> {
         .collect()
 }
 
-/// The conversations a `session/list` answered, in its order.
+/// The conversations a `session/list` answered, in its order: a repeated
+/// id or a repeated file (a session file copied within its folder) is
+/// kept once, the first of them as listed.
 #[must_use]
 pub(crate) fn listed(result: &Value) -> Vec<Saved> {
-    (rows(result).into_iter())
-        .filter_map(|row| {
-            // As it was written, on one line: the links of its mentions are the agent's.
-            let title = row
-                .title
-                .map(|title| clean(&one_line(without_links(&title))))
-                .filter(|title| !title.is_empty());
-            // A row without its file is no conversation an agent could open.
-            let meta = row.meta?;
-            Some(Saved {
-                id: row.session_id,
-                title,
-                updated: row.updated_at.as_deref().and_then(seconds),
-                path: meta.unharnessed.path,
-                current: meta.unharnessed.current,
+    let raw = result.get("sessions").and_then(Value::as_array);
+    let mut seen_ids: Vec<String> = Vec::new();
+    let mut seen_paths: Vec<String> = Vec::new();
+    let mut listed: Vec<Saved> = Vec::new();
+    for row in rows(result) {
+        // As it was written, on one line, without its tags: the links of
+        // its mentions are the agent's, and a tag in its first message
+        // is harness metadata, shown on no screen.
+        let title = row
+            .title
+            .map(|title| {
+                let shown = crate::acp::prose(without_links(&title));
+                cut(&clean(&one_line(&shown)))
             })
-        })
-        .collect()
+            .filter(|title| !title.is_empty());
+        // A row without its file is no conversation an agent could open.
+        let Some(meta) = row.meta else { continue };
+        let entry = Saved {
+            lower: title
+                .as_deref()
+                .map_or_else(|| "untitled".to_string(), str::to_lowercase),
+            id: row.session_id,
+            title,
+            updated: row.updated_at.as_deref().and_then(seconds),
+            path: meta.unharnessed.path,
+            current: meta.unharnessed.current,
+        };
+        if seen_ids.contains(&entry.id) || seen_paths.contains(&entry.path) {
+            continue;
+        }
+        seen_ids.push(entry.id.clone());
+        seen_paths.push(entry.path.clone());
+        listed.push(entry);
+    }
+    // Every row left out is the list costing one row, as documented on
+    // `rows`; none left in, from an answer that offered some (or offered
+    // no rows at all), is said where it can be seen, the log, rather
+    // than screenfuls of "no conversation": the caller that holds the
+    // answer can also hold this as the screen's error.
+    if raw.is_none() || (raw.is_some_and(|raw| !raw.is_empty()) && listed.is_empty()) {
+        tracing::warn!(
+            event = "tui_history_unreadable",
+            "the conversations answer held no row that could be read"
+        );
+    }
+    listed
+}
+
+/// `title` cut to its first `TITLE_MOST` characters, at a character's edge.
+fn cut(title: &str) -> String {
+    match title.char_indices().nth(TITLE_MOST) {
+        Some((at, _)) => title[..at].to_string(),
+        None => title.to_string(),
+    }
+}
+
+/// A moment's field of exactly `width` digits, its value: a sign, a
+/// padding past the width, or any other character is not a field the
+/// agent writes.
+fn digits(text: &str, width: usize) -> Option<i64> {
+    if text.len() != width || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    text.parse::<i64>().ok()
 }
 
 /// The seconds since 1970 of a moment the agent wrote
@@ -82,17 +138,32 @@ fn seconds(moment: &str) -> Option<i64> {
     if date.split('-').count() != 3 {
         return None;
     }
-    let mut date = date.splitn(3, '-').map(str::parse::<i64>);
-    let (year, month, day) = (date.next()?.ok()?, date.next()?.ok()?, date.next()?.ok()?);
-    if !(0..=9999).contains(&year) {
+    let mut date = date.splitn(3, '-');
+    let (year, month, day) = (
+        digits(date.next()?, 4)?,
+        digits(date.next()?, 2)?,
+        digits(date.next()?, 2)?,
+    );
+    let (whole, fraction) = match time.split_once('.') {
+        Some((whole, fraction)) => (whole, Some(fraction)),
+        None => (time, None),
+    };
+    // A fraction the agent writes is digits; what follows a point and is
+    // not (or is nothing) is not a moment it wrote either.
+    if fraction.is_some_and(|fraction| {
+        fraction.is_empty() || !fraction.bytes().all(|byte| byte.is_ascii_digit())
+    }) {
         return None;
     }
-    let whole = time.split_once('.').map_or(time, |(whole, _)| whole);
     if whole.split(':').count() != 3 {
         return None;
     }
-    let mut time = whole.splitn(3, ':').map(str::parse::<i64>);
-    let (hour, minute, second) = (time.next()?.ok()?, time.next()?.ok()?, time.next()?.ok()?);
+    let mut time = whole.splitn(3, ':');
+    let (hour, minute, second) = (
+        digits(time.next()?, 2)?,
+        digits(time.next()?, 2)?,
+        digits(time.next()?, 2)?,
+    );
     // The month's length, February's leap day included.
     let length = match month {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
@@ -163,7 +234,7 @@ impl History {
     pub(crate) fn shown<'a>(&self, saved: &'a [Saved]) -> Vec<&'a Saved> {
         let words = self.query.text().trim().to_lowercase();
         (saved.iter())
-            .filter(|chat| words.is_empty() || title(chat).to_lowercase().contains(&words))
+            .filter(|chat| words.is_empty() || chat.lower.contains(&words))
             .collect()
     }
 
@@ -187,7 +258,7 @@ impl History {
     /// The arrows: the chosen row moves `by` rows through those shown.
     pub(crate) fn step(&mut self, by: isize, saved: &[Saved]) {
         let shown = self.shown(saved);
-        let on = self.on(saved).map(|chat| &chat.id);
+        let on = self.on_shown(&shown).map(|chat| &chat.id);
         let at = shown.iter().position(|chat| Some(&chat.id) == on);
         let next = match at {
             Some(at) => at
@@ -339,14 +410,53 @@ pub(crate) fn draw(
                 rows.extend(words(&none, Ink::muted(), 0, inner));
             }
             let on = history.on_shown(&shown).map(|chat| &chat.id);
-            for chat in shown {
+            // Only the rows `connect::page` will show are formed: its rows
+            // begin at the screen's fourth, and `height - 5` of them fit,
+            // the first of them where the cursor left the page. A row
+            // past the window is a blank of the right number, so the
+            // page still counts and scrolls by the whole list. With an
+            // error under the list the window would have to count its
+            // rows too, and every row is formed as before.
+            let room = usize::from(canvas.height.saturating_sub(5));
+            let first_row = rows.len();
+            let last_row = first_row + shown.len();
+            let most = last_row.saturating_sub(room);
+            let mut first = history.cursor.place().0.get().min(most);
+            let chosen_at = history
+                .cursor
+                .place()
+                .1
+                .get()
+                .then(|| shown.iter().position(|chat| Some(&chat.id) == on))
+                .flatten();
+            if let Some(at) = chosen_at {
+                let from = first_row + at;
+                let to = from + 1;
+                if from < first {
+                    first = from;
+                } else if to > first + room {
+                    first = (to - room).min(from);
+                }
+                first = first.min(most);
+            }
+            let window = if chat.history_error.is_none() {
+                (first, (first + room).min(last_row))
+            } else {
+                (first_row, last_row)
+            };
+            for (at, chat) in shown.into_iter().enumerate() {
+                let absolute = first_row + at;
                 let chosen = Some(&chat.id) == on;
                 let over =
                     matches!(&ui.over, Some(Spot::Chat(id) | Spot::Forget(id)) if *id == chat.id);
                 if chosen {
-                    seen = Some((rows.len(), rows.len() + 1));
+                    seen = Some((absolute, absolute + 1));
                 }
-                rows.push(row(chat, history, ui, chosen || over, inner));
+                if window.0 <= absolute && absolute < window.1 {
+                    rows.push(row(chat, history, ui, chosen || over, inner));
+                } else {
+                    rows.push(Row::blank());
+                }
             }
         }
     }
@@ -457,6 +567,7 @@ mod tests {
         Saved {
             id: id.to_string(),
             title: Some(title.to_string()),
+            lower: title.to_lowercase(),
             updated: None,
             path: format!("/s/{id}.jsonl"),
             current,
@@ -491,6 +602,63 @@ mod tests {
         assert_eq!(
             alone.on(&list[..1]).map(|chat| chat.id.as_str()),
             Some("now")
+        );
+    }
+    // How a moment could be read that the agent never wrote: a fraction
+    // of nothing, or of words; a signed or over-padded field, as a year
+    // of `+2026` or `02026`; an hour of one digit.
+    #[test]
+    fn a_moment_only_the_agent_writes_is_read() {
+        for moment in [
+            "2026-11-20T08:15:30.Z",
+            "2026-11-20T08:15:30.garbageZ",
+            "2026-11-20T08:15:30.25.5Z",
+            "+2026-11-20T08:15:30Z",
+            "02026-11-20T08:15:30Z",
+            "2026-+11-20T08:15:30Z",
+            "2026-11-20T8:15:30Z",
+            "2026-11-20T08:15:30+02:00",
+        ] {
+            assert_eq!(seconds(moment), None, "{moment}");
+        }
+        for moment in ["2026-11-20T08:15:30.2Z", "2026-11-20T08:15:30.2500Z"] {
+            assert_eq!(seconds(moment), Some(1_795_162_530), "{moment}");
+        }
+    }
+
+    // How the listed conversations could be read wrong: a title carrying
+    // a tag of the harness shown with it; a conversation listed twice
+    // under one id or one file, both lit as current while the arrows
+    // count only the first; a title sent whole held whole for every
+    // frame's search to lower-case again.
+    #[test]
+    fn the_conversations_are_read_once_and_without_their_tags() {
+        let tag = format!("<{} tokens=\"1\" type=\"user\">m00001<{}>", "acp", "/acp");
+        let long = "word ".repeat(200);
+        let result = json!({ "sessions": [
+            { "sessionId": "a", "title": format!("{tag} Fix the tests"),
+              "_meta": { "unharnessed": { "path": "/s/a.jsonl", "current": true } } },
+            { "sessionId": "a", "title": "A copy under another file",
+              "_meta": { "unharnessed": { "path": "/s/copy.jsonl" } } },
+            { "sessionId": "b", "title": "Another id, the same file",
+              "_meta": { "unharnessed": { "path": "/s/a.jsonl" } } },
+            { "sessionId": "c", "title": format!("Two — {tag} words {long}"),
+              "_meta": { "unharnessed": { "path": "/s/c.jsonl" } } },
+        ] });
+        let saved = listed(&result);
+        let ids: Vec<&str> = saved.iter().map(|chat| chat.id.as_str()).collect();
+        assert_eq!(ids, ["a", "c"]);
+        assert_eq!(saved[0].title.as_deref(), Some("Fix the tests"));
+        assert!(saved[0].current);
+        assert_eq!(
+            saved[1].title.as_deref().unwrap().chars().count(),
+            TITLE_MOST
+        );
+        assert!(saved[1].title.as_deref().unwrap().chars().count() <= TITLE_MOST);
+        assert!(!saved[1].title.as_deref().unwrap().contains("acp"));
+        assert_eq!(
+            saved[1].lower,
+            saved[1].title.as_deref().unwrap().to_lowercase()
         );
     }
 }
